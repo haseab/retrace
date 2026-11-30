@@ -6,9 +6,16 @@ import Shared
 /// Runs on the capture actor, never on main. AX calls have a short messaging timeout;
 /// the wall-clock deadline is best effort because a single system call can overrun it.
 enum AccessibilitySnapshotCollector {
+    /// Self-targeted AX requests invoke AppKit/SwiftUI on the calling thread.
+    /// The capture actor must never walk its own process's accessibility tree.
+    static func isQueryableTarget(pid: pid_t) -> Bool {
+        pid != ProcessInfo.processInfo.processIdentifier
+    }
+
     static func collect(pid: pid_t?, windowID: CGWindowID?, windowBounds: CGRect?, displayBounds: CGRect,
                         width: Int, height: Int, capturedAt: Date, capturedImage: CGImage) -> AccessibilitySnapshot? {
-        guard AXIsProcessTrusted(), let pid, let windowID, let expectedBounds = windowBounds else { return nil }
+        guard let pid, isQueryableTarget(pid: pid), AXIsProcessTrusted(),
+              let windowID, let expectedBounds = windowBounds else { return nil }
         let start = Date()
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
               let targetIndex = windows.firstIndex(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID }) else { return nil }
