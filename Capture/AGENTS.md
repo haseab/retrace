@@ -27,7 +27,7 @@ Capture/
 │   └── FrameDeduplicator.swift    # Pixel-sampling DeduplicationProtocol implementation
 ├── Metadata/
 │   ├── WindowOCRGeometry.swift # Front-to-back visible application-window crop bounds
-│   ├── AccessibilitySnapshotCollector.swift # Bounded capture-time AX reference collection
+│   ├── AccessibilitySnapshotCollector.swift # Bounded capture-time AX references; rejects self-process queries
 │   ├── AccessibilityWindowMatcher.swift # Unique geometry/title window matching
 │   ├── AppInfoProvider.swift      # Get active app info via NSWorkspace
 │   ├── ForegroundWindowSelection.swift # Reject sharing helpers and background processes for attribution
@@ -39,7 +39,7 @@ Capture/
 └── Tests/
     ├── WindowOCRGeometryTests.swift # Fullscreen, overlap, exclusion, scaling and sliver selection checks
     ├── WindowLookupReuseTests.swift # Lookup reuse, failure handling and real graphics/file regression checks
-    ├── AccessibilityWindowMatcherTests.swift # Recorded TextEdit window-selection regression
+    ├── AccessibilityWindowMatcherTests.swift # Window matching and self-process AX rejection regressions
     ├── AccessibilityInspectorTest.swift
     ├── BrowserURLAppleScriptCoordinatorTests.swift
     ├── ExcludedWindowMaskerTests.swift # Pixel coverage and injected render-failure regression coverage

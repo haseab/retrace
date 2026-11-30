@@ -1,8 +1,17 @@
 import XCTest
 import CoreGraphics
+import Darwin
 @testable import Capture
 
 final class AccessibilityWindowMatcherTests: XCTestCase {
+    func testSnapshotCollectorRejectsItsOwnProcess() {
+        XCTAssertFalse(AccessibilitySnapshotCollector.isQueryableTarget(pid: getpid()))
+    }
+
+    func testSnapshotCollectorAllowsAnotherRunningProcess() {
+        XCTAssertTrue(AccessibilitySnapshotCollector.isQueryableTarget(pid: getppid()))
+    }
+
     // Window geometries recorded from the failing live TextEdit capture.
     private let focused = CGRect(x: 338, y: 132, width: 807, height: 1085)
     private let captured = CGRect(x: 309, y: 103, width: 603, height: 505)
