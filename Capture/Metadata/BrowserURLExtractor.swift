@@ -84,6 +84,11 @@ actor BrowserURLAppleScriptCoordinator {
         let expiresAt: Date
     }
 
+    private struct UnresolvedLookupKey: Hashable, Sendable {
+        let window: BrowserURLAppleScriptKey
+        let scriptLabel: String
+    }
+
     private struct BackoffState: Sendable {
         var timeoutFailures: Int = 0
         var deniedFailures: Int = 0
@@ -108,9 +113,11 @@ actor BrowserURLAppleScriptCoordinator {
     }
 
     private let runner: Runner
+    private let clock: @Sendable () -> Date
     private let bootstrapTimeoutSeconds: TimeInterval
     private let normalTimeoutSeconds: TimeInterval
     private let cacheTTLSeconds: TimeInterval
+    private let unresolvedLookupCooldownSeconds: TimeInterval
     private let timeoutBaseBackoffSeconds: TimeInterval
     private let deniedBaseBackoffSeconds: TimeInterval
     private let syntaxBaseBackoffSeconds: TimeInterval
@@ -123,12 +130,14 @@ actor BrowserURLAppleScriptCoordinator {
     private var inFlight: [BrowserURLAppleScriptKey: Task<BrowserURLAppleScriptResult, Never>] = [:]
     private var cache: [BrowserURLAppleScriptKey: CacheEntry] = [:]
     private var backoffByKey: [BrowserURLAppleScriptKey: BackoffState] = [:]
+    private var unresolvedLookups: [UnresolvedLookupKey: Date] = [:]
     private var benchmark = BenchmarkCounters()
 
     init(
         bootstrapTimeoutSeconds: TimeInterval = 45.0,
         normalTimeoutSeconds: TimeInterval = 2.0,
         cacheTTLSeconds: TimeInterval = 3.0,
+        unresolvedLookupCooldownSeconds: TimeInterval = 30.0,
         timeoutBaseBackoffSeconds: TimeInterval = 2.0,
         deniedBaseBackoffSeconds: TimeInterval = 15.0,
         syntaxBaseBackoffSeconds: TimeInterval = 15.0,
@@ -136,11 +145,13 @@ actor BrowserURLAppleScriptCoordinator {
         maxDeniedBackoffSeconds: TimeInterval = 120.0,
         maxSyntaxBackoffSeconds: TimeInterval = 300.0,
         benchmarkLogIntervalSeconds: TimeInterval = 30.0,
+        clock: @escaping @Sendable () -> Date = { Date() },
         runner: @escaping Runner
     ) {
         self.bootstrapTimeoutSeconds = bootstrapTimeoutSeconds
         self.normalTimeoutSeconds = normalTimeoutSeconds
         self.cacheTTLSeconds = cacheTTLSeconds
+        self.unresolvedLookupCooldownSeconds = unresolvedLookupCooldownSeconds
         self.timeoutBaseBackoffSeconds = timeoutBaseBackoffSeconds
         self.deniedBaseBackoffSeconds = deniedBaseBackoffSeconds
         self.syntaxBaseBackoffSeconds = syntaxBaseBackoffSeconds
@@ -149,6 +160,7 @@ actor BrowserURLAppleScriptCoordinator {
         self.maxSyntaxBackoffSeconds = maxSyntaxBackoffSeconds
         self.benchmarkLogIntervalSeconds = benchmarkLogIntervalSeconds
         self.runner = runner
+        self.clock = clock
     }
 
     func execute(
@@ -168,7 +180,8 @@ actor BrowserURLAppleScriptCoordinator {
             pid: pid,
             windowIdentity: normalizedWindowIdentity
         )
-        let now = Date()
+        let unresolvedKey = UnresolvedLookupKey(window: key, scriptLabel: scriptLabel)
+        let now = clock()
         maybeEmitBenchmarkLogIfNeeded(now: now)
         benchmark.attempts += 1
         pruneExpiredEntries(now: now)
@@ -189,6 +202,11 @@ actor BrowserURLAppleScriptCoordinator {
         }
 
         if let nextAllowedAt = backoffByKey[key]?.nextAllowedAt, nextAllowedAt > now {
+            benchmark.cooldownSkips += 1
+            return BrowserURLAppleScriptResult(skippedByCooldown: true)
+        }
+
+        if let expiresAt = unresolvedLookups[unresolvedKey], expiresAt > now {
             benchmark.cooldownSkips += 1
             return BrowserURLAppleScriptResult(skippedByCooldown: true)
         }
@@ -229,6 +247,7 @@ actor BrowserURLAppleScriptCoordinator {
                 expiresAt: now.addingTimeInterval(effectiveCacheTTL)
             )
             backoffByKey.removeValue(forKey: key)
+            unresolvedLookups.removeValue(forKey: unresolvedKey)
             return BrowserURLAppleScriptResult(
                 output: rawOutput,
                 didTimeOut: result.didTimeOut,
@@ -288,6 +307,11 @@ actor BrowserURLAppleScriptCoordinator {
                 backoff.nextAllowedAt = now.addingTimeInterval(delay)
             }
             backoffByKey[key] = backoff
+        } else if !result.skippedByCooldown {
+            // Empty and rejected output (including strict title mismatches) is a
+            // failed lookup too. Keep each method independent so another fallback
+            // can still succeed, and start the cooldown after the script returns.
+            unresolvedLookups[unresolvedKey] = clock().addingTimeInterval(unresolvedLookupCooldownSeconds)
         }
 
         return result
@@ -345,6 +369,7 @@ actor BrowserURLAppleScriptCoordinator {
     }
 
     private func pruneExpiredEntries(now: Date) {
+        unresolvedLookups = unresolvedLookups.filter { $0.value > now }
         cache = cache.filter { _, entry in
             entry.expiresAt > now
         }
