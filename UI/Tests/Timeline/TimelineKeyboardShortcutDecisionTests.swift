@@ -51,24 +51,23 @@ final class TimelineKeyboardShortcutDecisionTests: XCTestCase {
         XCTAssertEqual(TimelineQuickFilter.app.criteria(for: metadata)?.selectedApps, ["com.example.browser"])
     }
 
-    func testQuickFilterToggleComparesDecodedTermsAndRequiresNoOtherFilters() {
-        let metadata = FrameMetadata(windowName: "Research, Notes", browserURL: "https://example.com/page")
-        for filter in [TimelineQuickFilter.url, .windowTitle] {
-            var applied = filter.criteria(for: metadata)!
-            XCTAssertTrue(filter.matches(applied, metadata: metadata))
-            applied.dateRanges = []
-            applied.selectedTags = []
-            XCTAssertTrue(filter.matches(applied, metadata: metadata))
-            if filter == .url {
-                applied.browserUrlFilter = "\"" + metadata.browserURL! + "\""
-            } else {
-                applied.windowNameFilter = "\"" + metadata.windowName! + "\""
-            }
-            XCTAssertTrue(filter.matches(applied, metadata: metadata))
-            applied.selectedApps = ["com.example.browser"]
-            XCTAssertFalse(filter.matches(applied, metadata: metadata))
-            XCTAssertFalse(filter.matches(.none, metadata: metadata))
+    func testActiveQuickFiltersCanBeRemovedWithoutACurrentFrame() async {
+        let viewModel = SimpleTimelineViewModel(coordinator: AppCoordinator())
+        viewModel.filterCriteria = FilterCriteria(selectedApps: ["com.example.browser"],
+            windowNameFilter: "Notes", browserUrlFilter: "https://example.com")
+        viewModel.pendingFilterCriteria = viewModel.filterCriteria
+        viewModel.test_windowFetchHooks.getFramesWithVideoInfo = { _, _, _, _, _ in [] }
+        viewModel.test_windowFetchHooks.getFramesWithVideoInfoBefore = { _, _, _, _ in [] }
+        viewModel.test_windowFetchHooks.getFramesWithVideoInfoAfter = { _, _, _, _ in [] }
+        for filter in TimelineQuickFilter.allCases {
+            viewModel.applyQuickFilter(filter, for: nil, trigger: "test")
+            XCTAssertFalse(filter.isActive(in: viewModel.filterCriteria))
         }
+        XCTAssertTrue(viewModel.activeQuickFilters.isEmpty)
+        // With no frame an inactive filter cannot be enabled.
+        viewModel.applyQuickFilter(.url, for: nil, trigger: "test")
+        XCTAssertTrue(viewModel.activeQuickFilters.isEmpty)
+        await viewModel.test_waitForFilterReload()
     }
 
     func testQuickFiltersAreUnavailableForMissingOrBlankMetadata() {
@@ -78,7 +77,7 @@ final class TimelineKeyboardShortcutDecisionTests: XCTestCase {
         }
     }
 
-    func testQuickFilterSelectionIsIdempotentAndSwitchesCategories() async {
+    func testQuickFiltersCombineAndToggleOffIndependently() async {
         let viewModel = SimpleTimelineViewModel(coordinator: AppCoordinator())
         let metadata = FrameMetadata(appBundleID: "com.example.browser", windowName: "Research Notes", browserURL: "https://example.com/notes")
         let frame = FrameReference(id: FrameID(value: 10), timestamp: Date(timeIntervalSince1970: 1_780_000_000),
@@ -88,14 +87,26 @@ final class TimelineKeyboardShortcutDecisionTests: XCTestCase {
         viewModel.test_windowFetchHooks.getFramesWithVideoInfo = { _, _, _, _, _ in
             [FrameWithVideoInfo(frame: frame, videoInfo: nil, processingStatus: 2)]
         }
-        for filter in [TimelineQuickFilter.app, .url, .windowTitle, .app] {
-            viewModel.applyQuickFilter(filter, for: input, trigger: "test")
-            viewModel.applyQuickFilter(filter, for: input, trigger: "test_repeat")
-            XCTAssertTrue(filter.matches(viewModel.filterCriteria, metadata: metadata))
-            XCTAssertEqual(viewModel.activeQuickFilters, [filter])
-        }
-        await viewModel.test_waitForFilterReload()
+        // Preserve unrelated advanced filters while stacking the three shortcuts.
+        viewModel.filterCriteria.selectedTags = [42]
+        viewModel.pendingFilterCriteria = viewModel.filterCriteria
+        viewModel.applyQuickFilter(.windowTitle, for: input, trigger: "test")
+        viewModel.applyQuickFilter(.url, for: input, trigger: "test")
+        XCTAssertEqual(viewModel.activeQuickFilters, [.url, .windowTitle])
+        viewModel.applyQuickFilter(.app, for: input, trigger: "test")
+        XCTAssertEqual(viewModel.activeQuickFilters, [.app, .url, .windowTitle])
+        XCTAssertEqual(viewModel.filterCriteria.selectedApps, ["com.example.browser"])
+        XCTAssertEqual(viewModel.filterCriteria.browserUrlFilter, TimelineQuickFilter.url.criteria(for: metadata)?.browserUrlFilter)
+        XCTAssertEqual(viewModel.filterCriteria.windowNameFilter, TimelineQuickFilter.windowTitle.criteria(for: metadata)?.windowNameFilter)
+
+        viewModel.applyQuickFilter(.url, for: input, trigger: "test")
+        XCTAssertEqual(viewModel.activeQuickFilters, [.app, .windowTitle])
+        viewModel.applyQuickFilter(.windowTitle, for: input, trigger: "test")
         XCTAssertEqual(viewModel.activeQuickFilters, [.app])
+        viewModel.applyQuickFilter(.app, for: input, trigger: "test")
+        XCTAssertTrue(viewModel.activeQuickFilters.isEmpty)
+        XCTAssertEqual(viewModel.filterCriteria.selectedTags, [42])
+        await viewModel.test_waitForFilterReload()
     }
 
     func testLatestFilterWinsWhenAnEarlierQueryCompletesLate() async {
@@ -115,7 +126,7 @@ final class TimelineKeyboardShortcutDecisionTests: XCTestCase {
             displayedIDs += frames.map { $0.frame.id.value }
         }
         viewModel.test_windowFetchHooks.getFramesWithVideoInfo = { _, _, _, criteria, _ in
-            if criteria.selectedApps != nil {
+            if criteria.selectedApps != nil && criteria.browserUrlFilter == nil {
                 await gate.pause()
                 return [stale]
             }
@@ -129,7 +140,7 @@ final class TimelineKeyboardShortcutDecisionTests: XCTestCase {
         viewModel.applyQuickFilter(.windowTitle, for: input, trigger: "test")
         await gate.release()
         await viewModel.test_waitForFilterReload()
-        XCTAssertEqual(viewModel.activeQuickFilters, [.windowTitle])
+        XCTAssertEqual(viewModel.activeQuickFilters, [.app, .url, .windowTitle])
         XCTAssertEqual(viewModel.frames.map { $0.frame.id.value }, [200])
         XCTAssertFalse(displayedIDs.contains(100), "A superseded query must never replace the tape")
         withExtendedLifetime(observation) {}

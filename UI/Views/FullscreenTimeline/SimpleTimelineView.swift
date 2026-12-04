@@ -8607,6 +8607,7 @@ struct TimelineSegmentContextMenu: View {
     }
 
     private func isQuickFilterAvailable(_ filter: TimelineQuickFilter) -> Bool {
+        if filter.isActive(in: viewModel.filterCriteria) { return true }
         guard let index = viewModel.timelineContextMenuSegmentIndex,
               viewModel.frames.indices.contains(index) else { return false }
         return filter.criteria(for: viewModel.frames[index].frame.metadata) != nil

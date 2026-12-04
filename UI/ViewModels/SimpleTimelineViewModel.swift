@@ -8044,7 +8044,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     // MARK: - Filter Operations
 
-    /// Apply a clicked-frame filter. Selecting it again keeps it applied; clearing is explicit.
+    /// Toggle only the clicked-frame filter category, preserving the other filters.
     func applyQuickFilterForSelectedTimelineSegment(_ filter: TimelineQuickFilter) {
         guard let index = timelineContextMenuSegmentIndex, frames.indices.contains(index) else {
             dismissTimelineContextMenu()
@@ -8063,13 +8063,25 @@ public class SimpleTimelineViewModel: ObservableObject {
         activeQuickFilters.map(\.title).joined(separator: " · ")
     }
 
-    func applyQuickFilter(_ filter: TimelineQuickFilter, for frame: TimelineFrame, trigger: String) {
-        guard let criteria = filter.criteria(for: frame.frame.metadata) else { return }
-        Log.info(PrivacyLogMessage("[TimelineQuickFilter] selection app=\(filter == .app) url=\(filter == .url) title=\(filter == .windowTitle) alreadyApplied=\(filter.matches(filterCriteria, metadata: frame.frame.metadata))"), category: .ui)
-        guard !filter.matches(filterCriteria, metadata: frame.frame.metadata) else { return }
-        if filter == .app {
+    func applyQuickFilter(_ filter: TimelineQuickFilter, for frame: TimelineFrame?, trigger: String) {
+        let removing = filter.isActive(in: filterCriteria)
+        let selected = frame.flatMap { filter.criteria(for: $0.frame.metadata) }
+        // Removal must work even when filtering leaves no current frame.
+        guard removing || selected != nil else { return }
+        var criteria = filterCriteria
+        switch filter {
+        case .app:
+            criteria.selectedApps = removing ? nil : selected?.selectedApps
+            criteria.appFilterMode = .include
+        case .url:
+            criteria.browserUrlFilter = removing ? nil : selected?.browserUrlFilter
+        case .windowTitle:
+            criteria.windowNameFilter = removing ? nil : selected?.windowNameFilter
+        }
+        Log.info(PrivacyLogMessage("[TimelineQuickFilter] toggle app=\(filter == .app) url=\(filter == .url) title=\(filter == .windowTitle) removing=\(removing)"), category: .ui)
+        if filter == .app, let frame {
             beginCmdFQuickFilterLatencyTrace(bundleID: frame.frame.metadata.appBundleID ?? "",
-                action: "apply_app_filter", trigger: trigger, source: frame.frame.source)
+                action: removing ? "clear_app_filter" : "apply_app_filter", trigger: trigger, source: frame.frame.source)
         }
         pendingFilterCriteria = criteria
         applyFilters()
@@ -18204,32 +18216,6 @@ enum TimelineQuickFilter: String, CaseIterable, Sendable {
         case .url: return !(criteria.browserUrlFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         case .windowTitle: return !(criteria.windowNameFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         }
-    }
-
-    @MainActor
-    func matches(_ applied: FilterCriteria, metadata: FrameMetadata) -> Bool {
-        guard var expected = criteria(for: metadata) else { return false }
-        guard TimelineAdvancedFilterDraftState.decodeMetadataFilter(applied.windowNameFilter)
-                == TimelineAdvancedFilterDraftState.decodeMetadataFilter(expected.windowNameFilter),
-              TimelineAdvancedFilterDraftState.decodeMetadataFilter(applied.browserUrlFilter)
-                == TimelineAdvancedFilterDraftState.decodeMetadataFilter(expected.browserUrlFilter) else { return false }
-        var remaining = applied
-        remaining.windowNameFilter = nil
-        remaining.browserUrlFilter = nil
-        expected.windowNameFilter = nil
-        expected.browserUrlFilter = nil
-        if remaining.selectedApps?.isEmpty == true { remaining.selectedApps = nil }
-        if remaining.selectedSources?.isEmpty == true { remaining.selectedSources = nil }
-        if remaining.selectedTags?.isEmpty == true { remaining.selectedTags = nil }
-        if remaining.selectedApps == nil { remaining.appFilterMode = .include }
-        if remaining.selectedTags == nil { remaining.tagFilterMode = .include }
-        if remaining.focusedOnly == false { remaining.focusedOnly = nil }
-        if remaining.effectiveDateRanges.isEmpty {
-            remaining.dateRanges = nil
-            remaining.startDate = nil
-            remaining.endDate = nil
-        }
-        return remaining == expected
     }
 
     @MainActor

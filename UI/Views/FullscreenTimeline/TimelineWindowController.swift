@@ -2262,10 +2262,9 @@ public class TimelineWindowController: NSObject {
 
     private func applyPlayheadFilter(_ filter: TimelineQuickFilter) {
         recordShortcut("opt+" + (filter == .app ? "f" : filter == .url ? "u" : "w"))
-        guard let viewModel = timelineViewModel,
-              let frame = viewModel.currentTimelineFrame else { return }
+        guard let viewModel = timelineViewModel else { return }
         viewModel.dismissTimelineContextMenu()
-        viewModel.applyQuickFilter(filter, for: frame, trigger: filter.shortcut)
+        viewModel.applyQuickFilter(filter, for: viewModel.currentTimelineFrame, trigger: filter.shortcut)
     }
 
     /// Hide or unhide the visible segment block at the current playhead index.
