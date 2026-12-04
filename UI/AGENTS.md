@@ -813,5 +813,6 @@ removed content. This notification precedes potentially deferred video rewrites.
 The tape context menu's Filter submenu offers App (Option+F), URL (Option+U), and
 Window Title (Option+W). Menu actions use the clicked frame; shortcuts use the
 playhead frame. Missing metadata disables the corresponding row. Repeating the
-same sole quick filter clears it. URL/title actions reuse the advanced metadata
-filter encoding and the existing timeline-filter daily metrics.
+same sole quick filter clears it. URL/title actions use quoted literal phrases
+through the advanced metadata filter path and existing timeline-filter daily metrics.
+Quick-filter shortcuts defer to focused text editors.

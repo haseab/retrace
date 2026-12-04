@@ -18212,6 +18212,17 @@ enum TimelineQuickFilter: String, CaseIterable, Sendable {
         remaining.browserUrlFilter = nil
         expected.windowNameFilter = nil
         expected.browserUrlFilter = nil
+        if remaining.selectedApps?.isEmpty == true { remaining.selectedApps = nil }
+        if remaining.selectedSources?.isEmpty == true { remaining.selectedSources = nil }
+        if remaining.selectedTags?.isEmpty == true { remaining.selectedTags = nil }
+        if remaining.selectedApps == nil { remaining.appFilterMode = .include }
+        if remaining.selectedTags == nil { remaining.tagFilterMode = .include }
+        if remaining.focusedOnly == false { remaining.focusedOnly = nil }
+        if remaining.effectiveDateRanges.isEmpty {
+            remaining.dateRanges = nil
+            remaining.startDate = nil
+            remaining.endDate = nil
+        }
         return remaining == expected
     }
 
@@ -18229,9 +18240,9 @@ enum TimelineQuickFilter: String, CaseIterable, Sendable {
         switch self {
         case .app: criteria.selectedApps = [value]
         case .url:
-            criteria.browserUrlFilter = TimelineAdvancedFilterDraftState.encodedMetadataFilter(includeTerms: [value], excludeTerms: [])
+            criteria.browserUrlFilter = TimelineAdvancedFilterDraftState.encodedMetadataFilter(includeTerms: ["\"" + value + "\""], excludeTerms: [])
         case .windowTitle:
-            criteria.windowNameFilter = TimelineAdvancedFilterDraftState.encodedMetadataFilter(includeTerms: [value], excludeTerms: [])
+            criteria.windowNameFilter = TimelineAdvancedFilterDraftState.encodedMetadataFilter(includeTerms: ["\"" + value + "\""], excludeTerms: [])
         }
         return criteria
     }

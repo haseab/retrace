@@ -2189,7 +2189,8 @@ public class TimelineWindowController: NSObject {
         }
     }
 
-    static func quickFilterShortcut(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> TimelineQuickFilter? {
+    static func quickFilterShortcut(keyCode: UInt16, modifiers: NSEvent.ModifierFlags, isTextInputActive: Bool = false) -> TimelineQuickFilter? {
+        guard !isTextInputActive else { return nil }
         guard modifiers.intersection([.command, .shift, .option, .control]) == [.option] else { return nil }
         switch keyCode {
         case 3: return .app
@@ -2884,7 +2885,7 @@ extension TimelineWindowController {
                 }
 
                 // Option+F/U/W quick-filter the playhead app, URL, or window title
-                if Self.quickFilterShortcut(keyCode: event.keyCode, modifiers: modifiers) != nil {
+                if Self.quickFilterShortcut(keyCode: event.keyCode, modifiers: modifiers, isTextInputActive: isTextFieldActive) != nil {
                     _ = self?.handleKeyEvent(event)
                     return nil // Always consume the event to prevent propagation
                 }
@@ -3335,7 +3336,8 @@ extension TimelineWindowController {
         }
 
         // Option+F/U/W toggle the corresponding filter for the current playhead frame
-        if let filter = Self.quickFilterShortcut(keyCode: event.keyCode, modifiers: modifiers) {
+        let quickFilterTextInputActive = window?.firstResponder is NSTextView || window?.firstResponder is NSTextField
+        if let filter = Self.quickFilterShortcut(keyCode: event.keyCode, modifiers: modifiers, isTextInputActive: quickFilterTextInputActive) {
             togglePlayheadFilter(filter)
             return true
         }

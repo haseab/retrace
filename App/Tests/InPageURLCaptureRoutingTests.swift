@@ -1384,6 +1384,28 @@ final class DataAdapterRewindBoundaryTests: XCTestCase {
         XCTAssertEqual(hourValues(hours), [9, 15])
     }
 
+    func testQuotedMetadataFiltersMatchLiteralPhrasesThroughSQLite() async throws {
+        let fixture = try await makeFixture(cutoffDate: .distantPast)
+        let timestamp = Date(timeIntervalSince1970: 1_780_000_000)
+        let title = "Research Notes - Browser_100%"
+        let url = "https://example.com/research_notes?q=100%"
+        let matching = try await seedFrame(in: fixture.retraceDatabase, timestamp: timestamp,
+            bundleID: "com.example.browser", text: "example", source: .native,
+            windowName: title, browserURL: url)
+        _ = try await seedFrame(in: fixture.retraceDatabase, timestamp: timestamp.addingTimeInterval(1),
+            bundleID: "com.example.browser", text: "example", source: .native,
+            windowName: "Unrelated Browser window", browserURL: "https://example.com/other")
+        _ = try await seedFrame(in: fixture.retraceDatabase, timestamp: timestamp.addingTimeInterval(2),
+            bundleID: "com.example.browser", text: "example", source: .native,
+            windowName: "Research Notes - BrowserX100percent", browserURL: "https://example.com/researchXnotes?q=100percent")
+        for filters in [FilterCriteria(windowNameFilter: "\"" + title + "\""),
+                        FilterCriteria(browserUrlFilter: "\"" + url + "\"")] {
+            let results = try await fixture.adapter.getMostRecentFramesWithVideoInfo(limit: 10, filters: filters)
+            XCTAssertEqual(results.map { $0.frame.id }, [matching])
+        }
+        try await close(fixture)
+    }
+
     func testFilteredDistinctCalendarRespectsMetadataFilterAndSourceSelection() async throws {
         let cutoffDate = makeCutoffDate()
         let fixture = try await makeFixture(cutoffDate: cutoffDate)

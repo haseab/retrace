@@ -28,6 +28,12 @@ final class TimelineKeyboardShortcutDecisionTests: XCTestCase {
         XCTAssertNil(TimelineWindowController.quickFilterShortcut(keyCode: 17, modifiers: [.option]))
     }
 
+    func testQuickFilterShortcutsDeferToTextEditors() {
+        for keyCode: UInt16 in [3, 32, 13] {
+            XCTAssertNil(TimelineWindowController.quickFilterShortcut(keyCode: keyCode, modifiers: [.option], isTextInputActive: true))
+        }
+    }
+
     func testQuickFiltersUseMetadataAsOneLiteralIncludeTerm() {
         let metadata = FrameMetadata(
             appBundleID: "com.example.browser",
@@ -37,9 +43,9 @@ final class TimelineKeyboardShortcutDecisionTests: XCTestCase {
         let url = TimelineQuickFilter.url.criteria(for: metadata)
         let title = TimelineQuickFilter.windowTitle.criteria(for: metadata)
         XCTAssertEqual(TimelineAdvancedFilterDraftState.decodeMetadataFilter(url?.browserUrlFilter).includeTerms,
-                       [metadata.browserURL!])
+                       ["\"" + metadata.browserURL! + "\""])
         XCTAssertEqual(TimelineAdvancedFilterDraftState.decodeMetadataFilter(title?.windowNameFilter).includeTerms,
-                       [metadata.windowName!])
+                       ["\"" + metadata.windowName! + "\""])
         XCTAssertNil(url?.selectedApps)
         XCTAssertNil(title?.browserUrlFilter)
         XCTAssertEqual(TimelineQuickFilter.app.criteria(for: metadata)?.selectedApps, ["com.example.browser"])
@@ -50,10 +56,13 @@ final class TimelineKeyboardShortcutDecisionTests: XCTestCase {
         for filter in [TimelineQuickFilter.url, .windowTitle] {
             var applied = filter.criteria(for: metadata)!
             XCTAssertTrue(filter.matches(applied, metadata: metadata))
+            applied.dateRanges = []
+            applied.selectedTags = []
+            XCTAssertTrue(filter.matches(applied, metadata: metadata))
             if filter == .url {
-                applied.browserUrlFilter = metadata.browserURL
+                applied.browserUrlFilter = "\"" + metadata.browserURL! + "\""
             } else {
-                applied.windowNameFilter = metadata.windowName
+                applied.windowNameFilter = "\"" + metadata.windowName! + "\""
             }
             XCTAssertTrue(filter.matches(applied, metadata: metadata))
             applied.selectedApps = ["com.example.browser"]
