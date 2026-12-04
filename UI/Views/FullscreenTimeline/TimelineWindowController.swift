@@ -1731,6 +1731,7 @@ public class TimelineWindowController: NSObject {
 
     /// Hide the timeline overlay
     public func hide(restorePreviousFocus: Bool = true) {
+        Log.info(PrivacyLogMessage("[TimelineKeyRoute] hide requested visible=\(isVisible) keyWindow=\(window?.isKeyWindow == true)"), category: .ui)
         reconcileVisibilityState(reason: "hide")
         guard isVisible, let window = window, !isHiding else { return }
         let hideRequestStartedAt = CFAbsoluteTimeGetCurrent()
@@ -2259,12 +2260,11 @@ public class TimelineWindowController: NSObject {
         return modifiers == [.option, .shift] ? "Option+Shift+L" : nil
     }
 
-    private func togglePlayheadFilter(_ filter: TimelineQuickFilter) {
+    private func applyPlayheadFilter(_ filter: TimelineQuickFilter) {
         recordShortcut("opt+" + (filter == .app ? "f" : filter == .url ? "u" : "w"))
-        guard let viewModel = timelineViewModel,
-              let frame = viewModel.currentTimelineFrame else { return }
+        guard let viewModel = timelineViewModel else { return }
         viewModel.dismissTimelineContextMenu()
-        viewModel.toggleQuickFilter(filter, for: frame, trigger: filter.shortcut)
+        viewModel.applyQuickFilter(filter, for: viewModel.currentTimelineFrame, trigger: filter.shortcut)
     }
 
     /// Hide or unhide the visible segment block at the current playhead index.
@@ -2571,6 +2571,12 @@ public class TimelineWindowController: NSObject {
             defer: false
         )
         window.delegate = self
+        window.onQuickFilterKeyEquivalent = { [weak self, weak window] event in
+            guard let self else { return false }
+            let editing = window?.firstResponder is NSTextView || window?.firstResponder is NSTextField
+            guard Self.quickFilterShortcut(keyCode: event.keyCode, modifiers: event.modifierFlags, isTextInputActive: editing) != nil else { return false }
+            return self.handleKeyEvent(event)
+        }
 
         // Configure window properties
         window.level = .screenSaver
@@ -3059,6 +3065,9 @@ extension TimelineWindowController {
         }
 
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if event.keyCode == 13 && (modifiers == [.option] || modifiers == [.command]) {
+            Log.info(PrivacyLogMessage("[TimelineKeyRoute] W received option=\(modifiers.contains(.option)) command=\(modifiers.contains(.command)) visible=\(isVisible) keyWindow=\(window?.isKeyWindow == true)"), category: .ui)
+        }
         let addTagTrigger = addTagShortcutTrigger(for: event, modifiers: modifiers)
         let addCommentTrigger = addCommentShortcutTrigger(for: event, modifiers: modifiers)
         let isAddTagShortcut = addTagTrigger != nil
@@ -3252,6 +3261,12 @@ extension TimelineWindowController {
             return true
         }
 
+        let quickFilterTextInputActive = window?.firstResponder is NSTextView || window?.firstResponder is NSTextField
+        if let filter = Self.quickFilterShortcut(keyCode: event.keyCode, modifiers: modifiers, isTextInputActive: quickFilterTextInputActive) {
+            applyPlayheadFilter(filter)
+            return true
+        }
+
         // Check if it's the toggle shortcut (uses saved shortcut config)
         let shortcutConfig = loadTimelineShortcut()
         let expectedKeyCode = keyCodeForString(shortcutConfig.key)
@@ -3332,13 +3347,6 @@ extension TimelineWindowController {
         if addCommentTrigger != nil {
             recordShortcut("opt+c")
             openAddCommentComposerAtPlayhead(source: "keyboard_opt_c")
-            return true
-        }
-
-        // Option+F/U/W toggle the corresponding filter for the current playhead frame
-        let quickFilterTextInputActive = window?.firstResponder is NSTextView || window?.firstResponder is NSTextField
-        if let filter = Self.quickFilterShortcut(keyCode: event.keyCode, modifiers: modifiers, isTextInputActive: quickFilterTextInputActive) {
-            togglePlayheadFilter(filter)
             return true
         }
 
@@ -4208,11 +4216,13 @@ extension Notification.Name {
 /// This is required for text fields to receive keyboard input properly
 class KeyableWindow: NSWindow {
     var onEscape: (() -> Void)?
+    var onQuickFilterKeyEquivalent: ((NSEvent) -> Bool)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, onQuickFilterKeyEquivalent?(event) == true { return true }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if event.type == .keyDown, modifiers.isEmpty, event.keyCode == 53 {
             onEscape?()
@@ -4236,11 +4246,13 @@ class KeyableWindow: NSWindow {
 /// menu-bar ownership during launch.
 class KeyablePanel: NSPanel {
     var onEscape: (() -> Void)?
+    var onQuickFilterKeyEquivalent: ((NSEvent) -> Bool)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, onQuickFilterKeyEquivalent?(event) == true { return true }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if event.type == .keyDown, modifiers.isEmpty, event.keyCode == 53 {
             onEscape?()

@@ -1458,6 +1458,20 @@ struct FilterButton: View {
                 }
             }
         }
+        .overlay(alignment: .bottom) {
+            if !viewModel.activeQuickFilters.isEmpty {
+                Text(viewModel.activeQuickFilterLabel)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.black.opacity(0.8)))
+                    .fixedSize()
+                    .offset(y: 26)
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityValue(viewModel.activeQuickFilterLabel)
         .instantTooltip(viewModel.activeFilterCount > 0 && isBadgeHovering ? "Clear filters" : "Filter (⌘⇧F)", isVisible: .constant(isHovering || isBadgeHovering))
     }
 }
