@@ -4840,8 +4840,8 @@ public actor DataAdapter {
         switch parsed {
         case .exactPhrase(let phrase):
             return (
-                clause: "COALESCE(\(columnName), '') \(op) ?",
-                bindValues: ["%\(phrase)%"]
+                clause: "INSTR(LOWER(COALESCE(\(columnName), '')), LOWER(?)) \(negate ? "= 0" : "> 0")",
+                bindValues: [phrase]
             )
         case .tokens(let tokens):
             // Exclusion must reject rows matching any token, so combine NOT LIKE terms with AND.

@@ -8419,6 +8419,8 @@ struct TimelineSegmentContextMenu: View {
     let location: CGPoint
     let containerSize: CGSize
 
+    @State private var showFilterSubmenu = false
+
     // Menu dimensions
     private let menuWidth: CGFloat = 208
     private let menuHeight: CGFloat = 172
@@ -8443,6 +8445,7 @@ struct TimelineSegmentContextMenu: View {
                     selectedTags: selectedTagsForContextMenu,
                     onHoverChanged: { isHovering in
                         viewModel.isHoveringAddTagButton = isHovering
+                        if isHovering { showFilterSubmenu = false }
                         if isHovering && !viewModel.showTagSubmenu {
                             viewModel.recordTagSubmenuOpen(source: "context_menu_hover")
                             withAnimation(.easeOut(duration: 0.15)) {
@@ -8452,6 +8455,7 @@ struct TimelineSegmentContextMenu: View {
                         }
                     }
                 ) {
+                    showFilterSubmenu = false
                     // Toggle on click as well
                     if !viewModel.showTagSubmenu {
                         viewModel.recordTagSubmenuOpen(source: "context_menu_click")
@@ -8468,6 +8472,7 @@ struct TimelineSegmentContextMenu: View {
                     title: "Add Comment",
                     shortcut: "⌥C",
                     onHoverChanged: { isHovering in
+                        if isHovering { showFilterSubmenu = false }
                         // Close tag submenu when hovering over other items
                         if isHovering && viewModel.showTagSubmenu {
                             withAnimation(.easeOut(duration: 0.15)) {
@@ -8485,24 +8490,20 @@ struct TimelineSegmentContextMenu: View {
                     Task { await viewModel.loadCommentsForSelectedTimelineBlock() }
                 }
 
-                // Filter button
+                // Filter submenu shares the tag submenu's hover/click interaction.
                 TimelineMenuButton(
                     icon: "line.3.horizontal.decrease",
-                    title: "Filter App",
-                    shortcut: "⌥F",
-                    onHoverChanged: { isHovering in
-                        // Close submenus when hovering over other items
-                        if isHovering && (viewModel.showTagSubmenu || viewModel.showCommentSubmenu) {
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                viewModel.showTagSubmenu = false
-                                viewModel.showCommentSubmenu = false
-                                viewModel.showNewTagInput = false
-                                viewModel.newTagName = ""
-                            }
-                        }
+                    title: "Filter",
+                    showChevron: true,
+                    onHoverChanged: { hovering in
+                        if hovering { openFilterSubmenu() }
                     }
                 ) {
-                    viewModel.toggleQuickAppFilterForSelectedTimelineSegment()
+                    if showFilterSubmenu {
+                        showFilterSubmenu = false
+                    } else {
+                        openFilterSubmenu()
+                    }
                 }
 
                 // Hide button
@@ -8511,6 +8512,7 @@ struct TimelineSegmentContextMenu: View {
                     title: "Hide",
                     shortcut: "⌥H",
                     onHoverChanged: { isHovering in
+                        if isHovering { showFilterSubmenu = false }
                         // Close submenus when hovering over other items
                         if isHovering && (viewModel.showTagSubmenu || viewModel.showCommentSubmenu) {
                             withAnimation(.easeOut(duration: 0.15)) {
@@ -8536,6 +8538,7 @@ struct TimelineSegmentContextMenu: View {
                     shortcut: "⌫",
                     isDestructive: true,
                     onHoverChanged: { isHovering in
+                        if isHovering { showFilterSubmenu = false }
                         // Close submenus when hovering over other items
                         if isHovering && (viewModel.showTagSubmenu || viewModel.showCommentSubmenu) {
                             withAnimation(.easeOut(duration: 0.15)) {
@@ -8555,6 +8558,26 @@ struct TimelineSegmentContextMenu: View {
             .retraceMenuContainer()
             .position(adjustedPosition)
 
+            if showFilterSubmenu {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(TimelineQuickFilter.allCases, id: \.self) { filter in
+                        TimelineMenuButton(
+                            icon: filter.icon,
+                            title: filter.title,
+                            shortcut: filter.shortcut,
+                            isDisabled: !isQuickFilterAvailable(filter)
+                        ) {
+                            viewModel.toggleQuickFilterForSelectedTimelineSegment(filter)
+                        }
+                    }
+                }
+                .padding(.vertical, 8)
+                .frame(width: 208)
+                .retraceMenuContainer()
+                .position(filterSubmenuPosition)
+                .transition(.opacity)
+            }
+
             // Tag submenu (appears when "Add Tag" is hovered/clicked)
             if viewModel.showTagSubmenu {
                 TagSubmenu(viewModel: viewModel)
@@ -8572,6 +8595,27 @@ struct TimelineSegmentContextMenu: View {
         .animation(.easeOut(duration: 0.15), value: isPresented)
         .animation(.spring(response: 0.2, dampingFraction: 0.8), value: viewModel.showTagSubmenu)
         .animation(.spring(response: 0.2, dampingFraction: 0.8), value: viewModel.showCommentSubmenu)
+    }
+
+    private func openFilterSubmenu() {
+        viewModel.showTagSubmenu = false
+        viewModel.showCommentSubmenu = false
+        viewModel.showNewTagInput = false
+        viewModel.newTagName = ""
+        showFilterSubmenu = true
+    }
+
+    private func isQuickFilterAvailable(_ filter: TimelineQuickFilter) -> Bool {
+        guard let index = viewModel.timelineContextMenuSegmentIndex,
+              viewModel.frames.indices.contains(index) else { return false }
+        return filter.criteria(for: viewModel.frames[index].frame.metadata) != nil
+    }
+
+    private var filterSubmenuPosition: CGPoint {
+        var position = submenuPosition(rowOffset: 110, submenuWidth: 208)
+        let halfHeight: CGFloat = 56
+        position.y = min(max(position.y, edgePadding + halfHeight), containerSize.height - edgePadding - halfHeight)
+        return position
     }
 
     /// Whether menu should appear above the click

@@ -8035,56 +8035,39 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     // MARK: - Filter Operations
 
-    /// Apply or clear a single-app quick filter for the app in the selected timeline context-menu segment.
-    /// Mirrors app quick-filter behavior: first press applies app-only filter, second clears it.
-    public func toggleQuickAppFilterForSelectedTimelineSegment() {
+    /// Uses the same quick-filter path for the clicked segment and keyboard shortcuts.
+    func toggleQuickFilterForSelectedTimelineSegment(_ filter: TimelineQuickFilter) {
         guard let index = timelineContextMenuSegmentIndex,
-              index >= 0,
-              index < frames.count else {
+              frames.indices.contains(index) else {
             dismissTimelineContextMenu()
             return
         }
-
+        let frame = frames[index]
         dismissTimelineContextMenu()
-
-        let bundleID = frames[index].frame.metadata.appBundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !bundleID.isEmpty else {
-            return
-        }
-
-        if isSingleAppOnlyIncludeFilter(filterCriteria, matching: bundleID) {
-            clearAllFilters()
-            return
-        }
-
-        var criteria = FilterCriteria()
-        criteria.selectedApps = Set([bundleID])
-        criteria.appFilterMode = .include
-        pendingFilterCriteria = criteria
-        applyFilters()
+        toggleQuickFilter(filter, for: frame, trigger: "context_menu")
     }
 
-    private func isSingleAppOnlyIncludeFilter(_ criteria: FilterCriteria, matching bundleID: String) -> Bool {
-        guard criteria.appFilterMode == .include,
-              let selectedApps = criteria.selectedApps,
-              selectedApps.count == 1,
-              selectedApps.contains(bundleID) else {
-            return false
+    func toggleQuickFilter(_ filter: TimelineQuickFilter, for frame: TimelineFrame, trigger: String) {
+        guard let criteria = filter.criteria(for: frame.frame.metadata) else { return }
+        let isClearing = filter.matches(filterCriteria, metadata: frame.frame.metadata)
+        if filter == .app {
+            beginCmdFQuickFilterLatencyTrace(
+                bundleID: frame.frame.metadata.appBundleID ?? "",
+                action: isClearing ? "clear_app_filter" : "apply_app_filter",
+                trigger: trigger,
+                source: frame.frame.source
+            )
         }
-
-        let hasNoSources = criteria.selectedSources == nil || criteria.selectedSources?.isEmpty == true
-        let hasNoTags = criteria.selectedTags == nil || criteria.selectedTags?.isEmpty == true
-        let hasNoWindowFilter = criteria.windowNameFilter?.isEmpty ?? true
-        let hasNoBrowserFilter = criteria.browserUrlFilter?.isEmpty ?? true
-
-        return hasNoSources &&
-            criteria.hiddenFilter == .hide &&
-            criteria.commentFilter == .allFrames &&
-            hasNoTags &&
-            criteria.tagFilterMode == .include &&
-            hasNoWindowFilter &&
-            hasNoBrowserFilter &&
-            criteria.effectiveDateRanges.isEmpty
+        if isClearing {
+            clearAllFilters()
+            DashboardViewModel.recordTimelineFilter(
+                coordinator: coordinator,
+                metadata: buildTimelineFilterMetricMetadata()
+            )
+        } else {
+            pendingFilterCriteria = criteria
+            applyFilters()
+        }
     }
 
     /// Check if a frame at a given index is in a hidden segment
@@ -18186,5 +18169,81 @@ public class SimpleTimelineViewModel: ObservableObject {
             oldestTimestamp: oldestLoadedTimestamp,
             newestTimestamp: newestLoadedTimestamp
         )
+    }
+}
+
+/// Quick filters reuse the advanced filter encoding so punctuation stays in one literal term.
+enum TimelineQuickFilter: String, CaseIterable, Sendable {
+    case app, url, windowTitle
+
+    var title: String {
+        switch self {
+        case .app: return "App"
+        case .url: return "URL"
+        case .windowTitle: return "Window Title"
+        }
+    }
+
+    var shortcut: String {
+        switch self {
+        case .app: return "⌥F"
+        case .url: return "⌥U"
+        case .windowTitle: return "⌥W"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .app: return "app"
+        case .url: return "link"
+        case .windowTitle: return "macwindow"
+        }
+    }
+
+    @MainActor
+    func matches(_ applied: FilterCriteria, metadata: FrameMetadata) -> Bool {
+        guard var expected = criteria(for: metadata) else { return false }
+        guard TimelineAdvancedFilterDraftState.decodeMetadataFilter(applied.windowNameFilter)
+                == TimelineAdvancedFilterDraftState.decodeMetadataFilter(expected.windowNameFilter),
+              TimelineAdvancedFilterDraftState.decodeMetadataFilter(applied.browserUrlFilter)
+                == TimelineAdvancedFilterDraftState.decodeMetadataFilter(expected.browserUrlFilter) else { return false }
+        var remaining = applied
+        remaining.windowNameFilter = nil
+        remaining.browserUrlFilter = nil
+        expected.windowNameFilter = nil
+        expected.browserUrlFilter = nil
+        if remaining.selectedApps?.isEmpty == true { remaining.selectedApps = nil }
+        if remaining.selectedSources?.isEmpty == true { remaining.selectedSources = nil }
+        if remaining.selectedTags?.isEmpty == true { remaining.selectedTags = nil }
+        if remaining.selectedApps == nil { remaining.appFilterMode = .include }
+        if remaining.selectedTags == nil { remaining.tagFilterMode = .include }
+        if remaining.focusedOnly == false { remaining.focusedOnly = nil }
+        if remaining.effectiveDateRanges.isEmpty {
+            remaining.dateRanges = nil
+            remaining.startDate = nil
+            remaining.endDate = nil
+        }
+        return remaining == expected
+    }
+
+    @MainActor
+    func criteria(for metadata: FrameMetadata) -> FilterCriteria? {
+        let rawValue: String?
+        switch self {
+        case .app: rawValue = metadata.appBundleID
+        case .url: rawValue = metadata.browserURL
+        case .windowTitle: rawValue = metadata.windowName
+        }
+        guard let value = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty else { return nil }
+        var criteria = FilterCriteria()
+        switch self {
+        case .app: criteria.selectedApps = [value]
+        case .url:
+            criteria.browserUrlFilter = TimelineAdvancedFilterDraftState.encodedMetadataFilter(includeTerms: ["\"" + value + "\""], excludeTerms: [])
+        case .windowTitle:
+            criteria.windowNameFilter = TimelineAdvancedFilterDraftState.encodedMetadataFilter(includeTerms: ["\"" + value + "\""], excludeTerms: [])
+        }
+        return criteria
     }
 }
