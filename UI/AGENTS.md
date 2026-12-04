@@ -807,3 +807,11 @@ MainActor, scoped to the coordinator. Open timelines remove affected union-tape 
 invalidate pinned/PIP and image/overlay work, and refill without resetting filters.
 Invalidate generations before reloading so stale asynchronous results cannot restore
 removed content. This notification precedes potentially deferred video rewrites.
+
+### Timeline quick filters
+
+The tape context menu's Filter submenu offers App (Option+F), URL (Option+U), and
+Window Title (Option+W). Menu actions use the clicked frame; shortcuts use the
+playhead frame. Missing metadata disables the corresponding row. Repeating the
+same sole quick filter clears it. URL/title actions reuse the advanced metadata
+filter encoding and the existing timeline-filter daily metrics.

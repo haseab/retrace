@@ -2189,39 +2189,14 @@ public class TimelineWindowController: NSObject {
         }
     }
 
-    private func isSingleAppOnlyIncludeFilter(_ criteria: FilterCriteria, matching bundleID: String? = nil) -> Bool {
-        guard criteria.appFilterMode == .include,
-              let selectedApps = criteria.selectedApps,
-              selectedApps.count == 1 else {
-            return false
+    static func quickFilterShortcut(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> TimelineQuickFilter? {
+        guard modifiers.intersection([.command, .shift, .option, .control]) == [.option] else { return nil }
+        switch keyCode {
+        case 3: return .app
+        case 32: return .url
+        case 13: return .windowTitle
+        default: return nil
         }
-        if let bundleID {
-            guard selectedApps.contains(bundleID) else { return false }
-        }
-
-        let hasNoSources = criteria.selectedSources == nil || criteria.selectedSources?.isEmpty == true
-        let hasNoTags = criteria.selectedTags == nil || criteria.selectedTags?.isEmpty == true
-        let hasNoWindowFilter = criteria.windowNameFilter?.isEmpty ?? true
-        let hasNoBrowserFilter = criteria.browserUrlFilter?.isEmpty ?? true
-
-        return hasNoSources &&
-            criteria.hiddenFilter == .hide &&
-            criteria.commentFilter == .allFrames &&
-            hasNoTags &&
-            criteria.tagFilterMode == .include &&
-            hasNoWindowFilter &&
-            hasNoBrowserFilter &&
-            criteria.effectiveDateRanges.isEmpty
-    }
-
-    /// Resolve quick app filter trigger key from an NSEvent.
-    /// Supports Option+F.
-    private func quickAppFilterTrigger(for event: NSEvent, modifiers: NSEvent.ModifierFlags) -> String? {
-        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
-        if modifiers == [.option] && (key == "f" || event.keyCode == 3) {
-            return "Option+F"
-        }
-        return nil
     }
 
     /// Resolve add-tag shortcut key from an NSEvent.
@@ -2283,49 +2258,12 @@ public class TimelineWindowController: NSObject {
         return modifiers == [.option, .shift] ? "Option+Shift+L" : nil
     }
 
-    /// Toggle quick app filter for the app at the current playhead.
-    /// First press applies a single-app include filter, second press clears it.
-    private func togglePlayheadAppFilter(trigger: String) {
-        guard let viewModel = timelineViewModel else {
-            return
-        }
-
-        let shortcutMetric = trigger == "Option+F" ? "opt+f" : "cmd+f"
-        recordShortcut(shortcutMetric)
-
-        guard let currentFrame = viewModel.currentTimelineFrame else {
-            return
-        }
-
-        guard let bundleID = currentFrame.frame.metadata.appBundleID, !bundleID.isEmpty else {
-            return
-        }
-
-        if isSingleAppOnlyIncludeFilter(viewModel.filterCriteria, matching: bundleID) {
-            viewModel.beginCmdFQuickFilterLatencyTrace(
-                bundleID: bundleID,
-                action: "clear_app_filter",
-                trigger: trigger,
-                source: currentFrame.frame.source
-            )
-            viewModel.clearAllFilters()
-            return
-        }
-
-        viewModel.beginCmdFQuickFilterLatencyTrace(
-            bundleID: bundleID,
-            action: "apply_app_filter",
-            trigger: trigger,
-            source: currentFrame.frame.source
-        )
-
-        var criteria = FilterCriteria()
-        criteria.selectedApps = Set([bundleID])
-        criteria.appFilterMode = .include
-
-        // Use the same pending+apply path as the filter panel's Apply button.
-        viewModel.pendingFilterCriteria = criteria
-        viewModel.applyFilters()
+    private func togglePlayheadFilter(_ filter: TimelineQuickFilter) {
+        recordShortcut("opt+" + (filter == .app ? "f" : filter == .url ? "u" : "w"))
+        guard let viewModel = timelineViewModel,
+              let frame = viewModel.currentTimelineFrame else { return }
+        viewModel.dismissTimelineContextMenu()
+        viewModel.toggleQuickFilter(filter, for: frame, trigger: filter.shortcut)
     }
 
     /// Hide or unhide the visible segment block at the current playhead index.
@@ -2945,8 +2883,8 @@ extension TimelineWindowController {
                     return nil // Always consume the event to prevent propagation
                 }
 
-                // Option+F to quick-filter by the app at playhead
-                if self?.quickAppFilterTrigger(for: event, modifiers: modifiers) != nil {
+                // Option+F/U/W quick-filter the playhead app, URL, or window title
+                if Self.quickFilterShortcut(keyCode: event.keyCode, modifiers: modifiers) != nil {
                     _ = self?.handleKeyEvent(event)
                     return nil // Always consume the event to prevent propagation
                 }
@@ -3396,9 +3334,9 @@ extension TimelineWindowController {
             return true
         }
 
-        // Option+F to toggle app filter for the current playhead frame
-        if let trigger = quickAppFilterTrigger(for: event, modifiers: modifiers) {
-            togglePlayheadAppFilter(trigger: trigger)
+        // Option+F/U/W toggle the corresponding filter for the current playhead frame
+        if let filter = Self.quickFilterShortcut(keyCode: event.keyCode, modifiers: modifiers) {
+            togglePlayheadFilter(filter)
             return true
         }
 
