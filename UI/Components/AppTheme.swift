@@ -1354,6 +1354,7 @@ public struct RetraceMenuButton: View {
     let title: String
     var shortcut: String? = nil
     var showChevron: Bool = false
+    var isSelected: Bool = false
     var isDestructive: Bool = false
     var isDisabled: Bool = false
     var onHoverChanged: ((Bool) -> Void)? = nil
@@ -1366,6 +1367,7 @@ public struct RetraceMenuButton: View {
         title: String,
         shortcut: String? = nil,
         showChevron: Bool = false,
+        isSelected: Bool = false,
         isDestructive: Bool = false,
         isDisabled: Bool = false,
         onHoverChanged: ((Bool) -> Void)? = nil,
@@ -1375,6 +1377,7 @@ public struct RetraceMenuButton: View {
         self.title = title
         self.shortcut = shortcut
         self.showChevron = showChevron
+        self.isSelected = isSelected
         self.isDestructive = isDestructive
         self.isDisabled = isDisabled
         self.onHoverChanged = onHoverChanged
@@ -1384,7 +1387,7 @@ public struct RetraceMenuButton: View {
     public var body: some View {
         Button(action: action) {
             HStack(spacing: RetraceMenuStyle.iconTextSpacing) {
-                Image(systemName: icon)
+                Image(systemName: isSelected ? "checkmark" : icon)
                     .font(.system(size: RetraceMenuStyle.iconSize, weight: RetraceMenuStyle.fontWeight))
                     .foregroundColor(foregroundColor)
                     .frame(width: RetraceMenuStyle.iconFrameWidth)
@@ -1423,6 +1426,7 @@ public struct RetraceMenuButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityValue(isSelected ? "Applied" : "")
         .disabled(isDisabled)
         .onHover { hovering in
             withAnimation(.easeOut(duration: RetraceMenuStyle.hoverAnimationDuration)) {

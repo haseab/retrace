@@ -8493,7 +8493,7 @@ struct TimelineSegmentContextMenu: View {
                 // Filter submenu shares the tag submenu's hover/click interaction.
                 TimelineMenuButton(
                     icon: "line.3.horizontal.decrease",
-                    title: "Filter",
+                    title: viewModel.activeQuickFilters.isEmpty ? "Filter" : "Filter: " + viewModel.activeQuickFilterLabel,
                     showChevron: true,
                     onHoverChanged: { hovering in
                         if hovering { openFilterSubmenu() }
@@ -8565,9 +8565,10 @@ struct TimelineSegmentContextMenu: View {
                             icon: filter.icon,
                             title: filter.title,
                             shortcut: filter.shortcut,
+                            isSelected: filter.isActive(in: viewModel.filterCriteria),
                             isDisabled: !isQuickFilterAvailable(filter)
                         ) {
-                            viewModel.toggleQuickFilterForSelectedTimelineSegment(filter)
+                            viewModel.applyQuickFilterForSelectedTimelineSegment(filter)
                         }
                     }
                 }

@@ -78,6 +78,79 @@ final class TimelineKeyboardShortcutDecisionTests: XCTestCase {
         }
     }
 
+    func testQuickFilterSelectionIsIdempotentAndSwitchesCategories() async {
+        let viewModel = SimpleTimelineViewModel(coordinator: AppCoordinator())
+        let metadata = FrameMetadata(appBundleID: "com.example.browser", windowName: "Research Notes", browserURL: "https://example.com/notes")
+        let frame = FrameReference(id: FrameID(value: 10), timestamp: Date(timeIntervalSince1970: 1_780_000_000),
+            segmentID: AppSegmentID(value: 10), frameIndexInSegment: 0, metadata: metadata)
+        let input = TimelineFrame(frame: frame, videoInfo: nil, processingStatus: 2)
+        viewModel.frames = [input]
+        viewModel.test_windowFetchHooks.getFramesWithVideoInfo = { _, _, _, _, _ in
+            [FrameWithVideoInfo(frame: frame, videoInfo: nil, processingStatus: 2)]
+        }
+        for filter in [TimelineQuickFilter.app, .url, .windowTitle, .app] {
+            viewModel.applyQuickFilter(filter, for: input, trigger: "test")
+            viewModel.applyQuickFilter(filter, for: input, trigger: "test_repeat")
+            XCTAssertTrue(filter.matches(viewModel.filterCriteria, metadata: metadata))
+            XCTAssertEqual(viewModel.activeQuickFilters, [filter])
+        }
+        await viewModel.test_waitForFilterReload()
+        XCTAssertEqual(viewModel.activeQuickFilters, [.app])
+    }
+
+    func testLatestFilterWinsWhenAnEarlierQueryCompletesLate() async {
+        let viewModel = SimpleTimelineViewModel(coordinator: AppCoordinator())
+        let metadata = FrameMetadata(appBundleID: "com.example.browser", windowName: "Research Notes", browserURL: "https://example.com/notes")
+        func frame(_ id: Int64) -> FrameReference {
+            FrameReference(id: FrameID(value: id), timestamp: Date(timeIntervalSince1970: 1_780_000_000),
+                segmentID: AppSegmentID(value: id), frameIndexInSegment: 0, metadata: metadata)
+        }
+        let input = TimelineFrame(frame: frame(10), videoInfo: nil, processingStatus: 2)
+        let stale = FrameWithVideoInfo(frame: frame(100), videoInfo: nil, processingStatus: 2)
+        let latest = FrameWithVideoInfo(frame: frame(200), videoInfo: nil, processingStatus: 2)
+        let gate = QuickFilterQueryGate()
+        viewModel.frames = [input]
+        var displayedIDs: [Int64] = []
+        let observation = viewModel.$frames.dropFirst().sink { frames in
+            displayedIDs += frames.map { $0.frame.id.value }
+        }
+        viewModel.test_windowFetchHooks.getFramesWithVideoInfo = { _, _, _, criteria, _ in
+            if criteria.selectedApps != nil {
+                await gate.pause()
+                return [stale]
+            }
+            return [latest]
+        }
+        viewModel.test_windowFetchHooks.getFramesWithVideoInfoBefore = { _, _, _, _ in [] }
+        viewModel.test_windowFetchHooks.getFramesWithVideoInfoAfter = { _, _, _, _ in [] }
+        viewModel.applyQuickFilter(.app, for: input, trigger: "test")
+        await gate.waitUntilEntered()
+        viewModel.applyQuickFilter(.url, for: input, trigger: "test")
+        viewModel.applyQuickFilter(.windowTitle, for: input, trigger: "test")
+        await gate.release()
+        await viewModel.test_waitForFilterReload()
+        XCTAssertEqual(viewModel.activeQuickFilters, [.windowTitle])
+        XCTAssertEqual(viewModel.frames.map { $0.frame.id.value }, [200])
+        XCTAssertFalse(displayedIDs.contains(100), "A superseded query must never replace the tape")
+        withExtendedLifetime(observation) {}
+    }
+
+    func testOptionWPanelKeyEquivalentIsConsumedWithoutClosing() throws {
+        let panel = KeyablePanel(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        var handled = 0
+        panel.onQuickFilterKeyEquivalent = { event in
+            guard TimelineWindowController.quickFilterShortcut(keyCode: event.keyCode, modifiers: event.modifierFlags) != nil else { return false }
+            handled += 1
+            return true
+        }
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.option],
+            timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "∑", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13))
+        XCTAssertTrue(panel.performKeyEquivalent(with: event))
+        XCTAssertEqual(handled, 1)
+        XCTAssertFalse(TimelineWindowController.shouldDismissTimelineWithCommandW(keyCode: 13, charactersIgnoringModifiers: "w", modifiers: [.option]))
+    }
+
     func testFrameTextScanShortcutRequiresCommandShiftO() {
         XCTAssertTrue(TimelineWindowController.isFrameTextScanShortcut(keyCode: 31, modifiers: [.command, .shift]))
         XCTAssertFalse(TimelineWindowController.isFrameTextScanShortcut(keyCode: 31, modifiers: [.command]))
@@ -257,5 +330,28 @@ final class TimelineKeyboardShortcutDecisionTests: XCTestCase {
         XCTAssertFalse(didOpen)
         XCTAssertTrue(viewModel.isSearchOverlayVisible)
         XCTAssertEqual(viewModel.searchViewModel.searchQuery, "crash")
+    }
+}
+
+private actor QuickFilterQueryGate {
+    private var entered = false
+    private var entryWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+    func pause() async {
+        entered = true
+        entryWaiter?.resume()
+        entryWaiter = nil
+        await withCheckedContinuation { releaseWaiter = $0 }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { entryWaiter = $0 }
+    }
+
+    func release() {
+        releaseWaiter?.resume()
+        releaseWaiter = nil
     }
 }

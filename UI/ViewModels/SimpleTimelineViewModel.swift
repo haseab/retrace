@@ -5318,7 +5318,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     private func reloadFramesAroundTimestamp(
         _ timestamp: Date,
         cmdFTrace: CmdFQuickFilterLatencyTrace? = nil,
-        refreshPresentation: Bool = true
+        refreshPresentation: Bool = true,
+        filterRevision: UInt64? = nil
     ) async {
         let reloadStart = CFAbsoluteTimeGetCurrent()
         Log.debug("[DataSourceChange] reloadFramesAroundTimestamp() starting for timestamp: \(timestamp)", category: .ui)
@@ -5348,6 +5349,10 @@ public class SimpleTimelineViewModel: ObservableObject {
                 filters: filterCriteria,
                 reason: "reloadFramesAroundTimestamp"
             )
+            guard isCurrentFilterReload(filterRevision) else {
+                setLoadingState(false, reason: "filterReload.superseded")
+                return
+            }
             let queryElapsedMs = (CFAbsoluteTimeGetCurrent() - queryStart) * 1000
             Log.debug("[DataSourceChange] Fetched \(framesWithVideoInfo.count) frames from data adapter", category: .ui)
 
@@ -5421,7 +5426,7 @@ public class SimpleTimelineViewModel: ObservableObject {
                 let fallbackStart = CFAbsoluteTimeGetCurrent()
                 // Hand off loading ownership so fallback can run loadMostRecentFrame instead of being skipped.
                 setLoadingState(false, reason: "reloadFramesAroundTimestamp.fallbackHandoff")
-                await loadMostRecentFrame(refreshPresentation: refreshPresentation)
+                await loadMostRecentFrame(refreshPresentation: refreshPresentation, filterRevision: filterRevision)
                 logCmdFPlayheadState("reload.fallbackComplete", trace: cmdFTrace, targetTimestamp: timestamp)
                 if let cmdFTrace {
                     let fallbackElapsedMs = (CFAbsoluteTimeGetCurrent() - fallbackStart) * 1000
@@ -5442,6 +5447,10 @@ public class SimpleTimelineViewModel: ObservableObject {
                 return
             }
         } catch {
+            guard isCurrentFilterReload(filterRevision) else {
+                setLoadingState(false, reason: "filterReload.supersededError")
+                return
+            }
             Log.error("[DataSourceChange] Failed to reload frames: \(error)", category: .ui)
             if let cmdFTrace {
                 let totalElapsedMs = (CFAbsoluteTimeGetCurrent() - cmdFTrace.startedAt) * 1000
@@ -8035,39 +8044,35 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     // MARK: - Filter Operations
 
-    /// Uses the same quick-filter path for the clicked segment and keyboard shortcuts.
-    func toggleQuickFilterForSelectedTimelineSegment(_ filter: TimelineQuickFilter) {
-        guard let index = timelineContextMenuSegmentIndex,
-              frames.indices.contains(index) else {
+    /// Apply a clicked-frame filter. Selecting it again keeps it applied; clearing is explicit.
+    func applyQuickFilterForSelectedTimelineSegment(_ filter: TimelineQuickFilter) {
+        guard let index = timelineContextMenuSegmentIndex, frames.indices.contains(index) else {
             dismissTimelineContextMenu()
             return
         }
         let frame = frames[index]
         dismissTimelineContextMenu()
-        toggleQuickFilter(filter, for: frame, trigger: "context_menu")
+        applyQuickFilter(filter, for: frame, trigger: "context_menu")
     }
 
-    func toggleQuickFilter(_ filter: TimelineQuickFilter, for frame: TimelineFrame, trigger: String) {
+    var activeQuickFilters: [TimelineQuickFilter] {
+        TimelineQuickFilter.allCases.filter { $0.isActive(in: filterCriteria) }
+    }
+
+    var activeQuickFilterLabel: String {
+        activeQuickFilters.map(\.title).joined(separator: " · ")
+    }
+
+    func applyQuickFilter(_ filter: TimelineQuickFilter, for frame: TimelineFrame, trigger: String) {
         guard let criteria = filter.criteria(for: frame.frame.metadata) else { return }
-        let isClearing = filter.matches(filterCriteria, metadata: frame.frame.metadata)
+        Log.info(PrivacyLogMessage("[TimelineQuickFilter] selection app=\(filter == .app) url=\(filter == .url) title=\(filter == .windowTitle) alreadyApplied=\(filter.matches(filterCriteria, metadata: frame.frame.metadata))"), category: .ui)
+        guard !filter.matches(filterCriteria, metadata: frame.frame.metadata) else { return }
         if filter == .app {
-            beginCmdFQuickFilterLatencyTrace(
-                bundleID: frame.frame.metadata.appBundleID ?? "",
-                action: isClearing ? "clear_app_filter" : "apply_app_filter",
-                trigger: trigger,
-                source: frame.frame.source
-            )
+            beginCmdFQuickFilterLatencyTrace(bundleID: frame.frame.metadata.appBundleID ?? "",
+                action: "apply_app_filter", trigger: trigger, source: frame.frame.source)
         }
-        if isClearing {
-            clearAllFilters()
-            DashboardViewModel.recordTimelineFilter(
-                coordinator: coordinator,
-                metadata: buildTimelineFilterMetricMetadata()
-            )
-        } else {
-            pendingFilterCriteria = criteria
-            applyFilters()
-        }
+        pendingFilterCriteria = criteria
+        applyFilters()
     }
 
     /// Check if a frame at a given index is in a hidden segment
@@ -8679,34 +8684,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         // Save filter criteria to cache immediately
         saveFilterCriteria()
 
-        // Reload timeline with filters, preserving current position if possible
-        Task {
-            if let timestamp = timestampToPreserve {
-                // Try to reload frames around the same timestamp (with new filters)
-                // If no frames match, reloadFramesAroundTimestamp will fall back to loadMostRecentFrame
-                logCmdFPlayheadState("applyFilters.reloadDispatch", trace: cmdFTrace, targetTimestamp: timestamp)
-                await reloadFramesAroundTimestamp(timestamp, cmdFTrace: cmdFTrace)
-            } else {
-                // No current position, fall back to most recent
-                if let cmdFTrace {
-                    Log.warning("[CmdFPerf][\(cmdFTrace.id)] No current timestamp available after action=\(cmdFTrace.action), falling back to loadMostRecentFrame()", category: .ui)
-                }
-                await loadMostRecentFrame()
-                logCmdFPlayheadState("applyFilters.fallbackComplete", trace: cmdFTrace)
-                if let cmdFTrace {
-                    let totalElapsedMs = (CFAbsoluteTimeGetCurrent() - cmdFTrace.startedAt) * 1000
-                    Log.recordLatency(
-                        "timeline.cmdf.quick_filter.fallback_total_ms",
-                        valueMs: totalElapsedMs,
-                        category: .ui,
-                        summaryEvery: 5,
-                        warningThresholdMs: 300,
-                        criticalThresholdMs: 700
-                    )
-                    Log.info("[CmdFPerf][\(cmdFTrace.id)] Fallback loadMostRecentFrame() complete total=\(String(format: "%.1f", totalElapsedMs))ms", category: .ui)
-                }
-            }
-        }
+        scheduleFilterReload(at: timestampToPreserve, trace: cmdFTrace)
     }
 
     /// Clear all pending filters
@@ -8734,34 +8712,46 @@ public class SimpleTimelineViewModel: ObservableObject {
         clearFilterState()
         logCmdFPlayheadState("clearFilters.cleared", trace: cmdFTrace, targetTimestamp: timestampToPreserve)
 
-        // Reload timeline without filters, preserving current position
-        Task {
-            if let timestamp = timestampToPreserve {
-                // Reload frames around the same timestamp (without filters)
-                logCmdFPlayheadState("clearFilters.reloadDispatch", trace: cmdFTrace, targetTimestamp: timestamp)
-                await reloadFramesAroundTimestamp(timestamp, cmdFTrace: cmdFTrace)
-            } else {
-                // No current position, fall back to most recent
-                if let cmdFTrace {
-                    Log.warning("[CmdFPerf][\(cmdFTrace.id)] No current timestamp available after action=\(cmdFTrace.action), falling back to loadMostRecentFrame()", category: .ui)
+        scheduleFilterReload(at: timestampToPreserve, trace: cmdFTrace)
+    }
+
+    private var filterReloadRevision: UInt64 = 0
+    private var pendingFilterReload: (revision: UInt64, timestamp: Date?, trace: CmdFQuickFilterLatencyTrace?, startedAt: CFAbsoluteTime)?
+    private var filterReloadTask: Task<Void, Never>?
+
+    /// Join one serial worker and replace its pending request with the latest selection.
+    private func scheduleFilterReload(at timestamp: Date?, trace: CmdFQuickFilterLatencyTrace?) {
+        filterReloadRevision &+= 1
+        pendingFilterReload = (filterReloadRevision, timestamp, trace, CFAbsoluteTimeGetCurrent())
+        guard filterReloadTask == nil else { return }
+        filterReloadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.filterReloadTask = nil }
+            while let request = self.pendingFilterReload {
+                self.pendingFilterReload = nil
+                if self.isInitialLoadInProgress { await self.waitForInFlightMostRecentLoad() }
+                guard request.revision == self.filterReloadRevision else { continue }
+                if let timestamp = request.timestamp {
+                    await self.reloadFramesAroundTimestamp(timestamp, cmdFTrace: request.trace, filterRevision: request.revision)
+                } else {
+                    await self.loadMostRecentFrame(filterRevision: request.revision)
                 }
-                await loadMostRecentFrame()
-                logCmdFPlayheadState("clearFilters.fallbackComplete", trace: cmdFTrace)
-                if let cmdFTrace {
-                    let totalElapsedMs = (CFAbsoluteTimeGetCurrent() - cmdFTrace.startedAt) * 1000
-                    Log.recordLatency(
-                        "timeline.cmdf.quick_filter.fallback_total_ms",
-                        valueMs: totalElapsedMs,
-                        category: .ui,
-                        summaryEvery: 5,
-                        warningThresholdMs: 300,
-                        criticalThresholdMs: 700
-                    )
-                    Log.info("[CmdFPerf][\(cmdFTrace.id)] Fallback loadMostRecentFrame() complete total=\(String(format: "%.1f", totalElapsedMs))ms", category: .ui)
+                if request.revision == self.filterReloadRevision {
+                    Log.recordLatency("timeline.filter.apply_ms", valueMs: (CFAbsoluteTimeGetCurrent() - request.startedAt) * 1000, category: .ui, summaryEvery: 5, warningThresholdMs: 300, criticalThresholdMs: 1000)
+                    Log.info(PrivacyLogMessage("[TimelineQuickFilter] reload finished revision=\(request.revision) frames=\(self.frames.count)"), category: .ui)
                 }
             }
         }
     }
+
+    private func isCurrentFilterReload(_ revision: UInt64?) -> Bool {
+        guard let revision else { return true }
+        return revision == filterReloadRevision
+    }
+
+    #if DEBUG
+    func test_waitForFilterReload() async { await filterReloadTask?.value }
+    #endif
 
     /// Clear all applied/pending filters without triggering a reload.
     /// Used by hidden-cache expiration so the next refresh runs unfiltered.
@@ -8785,6 +8775,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Clear filter state without triggering a reload
     /// Used by goToNow() which handles its own reload
     private func clearFilterState() {
+        filterReloadRevision &+= 1
+        pendingFilterReload = nil
         filterCriteria = .none
         pendingFilterCriteria = .none
         Log.debug("[Filter] Cleared all filters", category: .ui)
@@ -9575,7 +9567,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// - Parameter clickStartTime: Optional start time from dashboard tab click for end-to-end timing
     public func loadMostRecentFrame(
         clickStartTime _: CFAbsoluteTime? = nil,
-        refreshPresentation: Bool = true
+        refreshPresentation: Bool = true,
+        filterRevision: UInt64? = nil
     ) async {
         // Coalesce concurrent startup loads (e.g., TimelineWindowController.prepareWindow + SimpleTimelineView.onAppear).
         // Joining avoids skipping a caller and makes the load semantics deterministic.
@@ -9615,6 +9608,11 @@ public class SimpleTimelineViewModel: ObservableObject {
                 filters: filterCriteria,
                 reason: "loadMostRecentFrame"
             )
+
+            guard isCurrentFilterReload(filterRevision) else {
+                setLoadingState(false, reason: "filterReload.supersededMostRecent")
+                return
+            }
 
             guard !framesWithVideoInfo.isEmpty else {
                 // No frames found - check if filters are active
@@ -18197,6 +18195,14 @@ enum TimelineQuickFilter: String, CaseIterable, Sendable {
         case .app: return "app"
         case .url: return "link"
         case .windowTitle: return "macwindow"
+        }
+    }
+
+    func isActive(in criteria: FilterCriteria) -> Bool {
+        switch self {
+        case .app: return !(criteria.selectedApps?.isEmpty ?? true)
+        case .url: return !(criteria.browserUrlFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        case .windowTitle: return !(criteria.windowNameFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         }
     }
 
