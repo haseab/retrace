@@ -542,6 +542,22 @@ final class StorageManagerTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
+    func testDiskSpaceMonitorDoesNotReuseCapacityAfterDirectoryRemoval() throws {
+        let root = makeTempRoot()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Prime Foundation's real URL resource cache, then invalidate the backing path.
+        _ = try DiskSpaceMonitor.availableBytes(at: root)
+        try FileManager.default.removeItem(at: root)
+
+        XCTAssertThrowsError(try DiskSpaceMonitor.availableBytes(at: root)) { error in
+            guard case StorageError.fileReadFailed = error else {
+                return XCTFail("Expected a filesystem read failure, got \(error)")
+            }
+        }
+    }
+
     func testMakeBGRADataPreservesImageRowOrdering() throws {
         let width = 2
         let height = 2
