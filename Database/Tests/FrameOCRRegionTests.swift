@@ -33,7 +33,7 @@ final class FrameOCRRegionTests: XCTestCase {
         try await runner.runMigrations()
         try await runner.runMigrations()
         let version = try await runner.getCurrentVersion()
-        XCTAssertEqual(version, 21)
+        XCTAssertEqual(version, 22)
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
         XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT displayID,isFocused,redactionReason,capture_trigger,encodedAt FROM frame WHERE id=1", -1, &statement, nil), SQLITE_OK)

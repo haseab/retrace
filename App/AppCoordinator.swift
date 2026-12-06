@@ -15,6 +15,7 @@ import CryptoKit
 
 public enum OCRPowerSettingsNotification {
     public static let didChange = Notification.Name("PowerSettingsDidChange")
+    public static let didApply = Notification.Name("PowerSettingsDidApply")
 }
 
 public enum RecordingUnexpectedStopNotification {
@@ -1898,6 +1899,9 @@ public actor AppCoordinator {
         } else {
             Log.warning("[AppCoordinator] processingQueue is nil, cannot apply power config", category: .app)
         }
+
+        await services.semanticIndexer?.settingsDidChange()
+        NotificationCenter.default.post(name: OCRPowerSettingsNotification.didApply, object: nil)
 
         Log.info(
             "[AppCoordinator] Applied power settings: ocrEnabled=\(ocrEnabled), level=\(processingLevel), workers=\(workerCount), priority=\(taskPriority), maxFPS=\(maxFPS), preferBgProcessing=\(preferBackground), pauseOnBattery=\(pauseOnBattery), pauseOnLowPowerMode=\(pauseOnLowPowerMode), isLowPowerModeEnabled=\(isLowPowerModeEnabled), power=\(powerSource)",
@@ -3936,11 +3940,13 @@ public actor AppCoordinator {
 
     /// Advanced search with filters
     /// Routes to DataAdapter which prioritizes Rewind data source
-    public nonisolated func search(query: SearchQuery) async throws -> SearchResults {
+    public nonisolated func search(query: SearchQuery, rerank: Bool = true) async throws -> SearchResults {
         // Try DataAdapter first (routes to Rewind if available)
         if let adapter = await services.dataAdapter {
             do {
-                return try await adapter.search(query: query)
+                let results = try await adapter.search(query: query, rerank: rerank)
+                recordSemanticSearchMetricIfNeeded(for: results)
+                return results
             } catch {
                 Log.warning(
                     "[AppCoordinator] DataAdapter search failed, falling back to FTS: \(error)",
@@ -3951,6 +3957,347 @@ public actor AppCoordinator {
 
         // Fallback to native FTS search
         return try await services.search.search(query: query)
+    }
+
+    public nonisolated func refineSearchResults(_ results: SearchResults) async -> SearchResults {
+        guard let adapter = await services.dataAdapter else { return results }
+        return await adapter.refineSearchResults(results)
+    }
+
+    // MARK: - Semantic Search
+
+    /// Records, for every first page searched with semantic search able to run, how many results came from
+    /// meaning alone (zero included, so the share of searches it helped can be worked out).
+    private nonisolated func recordSemanticSearchMetricIfNeeded(for results: SearchResults) {
+        guard results.query.cursor == nil, results.query.offset == 0,
+              ServiceContainer.isSemanticSearchUsable else { return }
+        let semanticOnly = results.results.filter(\.isSemanticOnly).count
+        let fields: [String: Any] = [
+            "mode": results.query.mode.rawValue,
+            "keywordResults": results.results.count - semanticOnly,
+            "semanticOnlyResults": semanticOnly
+        ]
+        let metadata = Self.metricMetadata(fields)
+        Task {
+            try? await self.recordMetricEvent(metricType: .semanticSearchResults, metadata: metadata)
+        }
+    }
+
+    /// The result check (prototype) for a page of results already on screen: what it decides about each result
+    /// found by meaning alone, as each answer comes in. Empty when there is nothing to check. When it ends, how
+    /// many results it was asked about, answered for and left out is recorded as a daily metric.
+    public nonisolated func semanticCheckEvents(for results: SearchResults) -> AsyncStream<SemanticCheckEvent> {
+        AsyncStream { continuation in
+            let work = Task {
+                guard let adapter = await self.services.dataAdapter else {
+                    continuation.finish()
+                    return
+                }
+                var asked = 0, answered = 0, rejected = 0
+                let started = Date()
+                for await event in adapter.semanticCheckEvents(for: results) {
+                    switch event {
+                    case .started(let count):
+                        asked = count
+                    case .decided(_, _, let isKept):
+                        answered += 1
+                        if !isKept { rejected += 1 }
+                    }
+                    continuation.yield(event)
+                }
+                if asked > 0 {
+                    let metadata = Self.metricMetadata([
+                        "asked": asked,
+                        "answered": answered,
+                        "rejected": rejected,
+                        "ms": Int(Date().timeIntervalSince(started) * 1000)
+                    ])
+                    try? await self.recordMetricEvent(metricType: .semanticSearchCheck, metadata: metadata)
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in work.cancel() }
+        }
+    }
+
+    public nonisolated var isSemanticRerankEnabled: Bool {
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        return defaults.bool(forKey: TextRerankSettings.enabledKey)
+    }
+
+    public func semanticRerankAvailability() async -> Bool {
+        await services.textReranker != nil
+    }
+
+    public nonisolated func setSemanticRerankEnabled(_ enabled: Bool) {
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        guard defaults.bool(forKey: TextRerankSettings.enabledKey) != enabled else { return }
+        defaults.set(enabled, forKey: TextRerankSettings.enabledKey)
+        Task {
+            if !enabled {
+                let reranker = await self.services.textReranker
+                reranker?.shutdown()
+            }
+            try? await self.recordMetricEvent(metricType: .semanticSearchRerankToggled, metadata: enabled ? "on" : "off")
+        }
+    }
+
+    /// Looking for the helper checks several places on disk. It is part of the build, so it can't appear or
+    /// go away while the app runs: the answer is worked out once and kept.
+    private static let hasSemanticSearchHelper = ServiceContainer.hasSemanticSearchHelper
+
+    /// Whether this build can run the embedding model (the helper is built only when llama.cpp was).
+    /// The first read in a process touches the disk: on the main thread, await
+    /// `semanticSearchAvailabilityInBuild()` instead.
+    public nonisolated var isSemanticSearchAvailableInBuild: Bool {
+        Self.hasSemanticSearchHelper
+    }
+
+    /// `isSemanticSearchAvailableInBuild`, worked out off the caller's thread.
+    public nonisolated func semanticSearchAvailabilityInBuild() async -> Bool {
+        Self.hasSemanticSearchHelper
+    }
+
+    public nonisolated var isSemanticSearchEnabled: Bool {
+        SemanticSearchSettings.isEnabled
+    }
+
+    /// Turns semantic search on or off. The indexer notices within a few seconds: turning it off frees the
+    /// vectors in memory and stops the model; stored vectors are kept until `removeSemanticIndex()`.
+    /// Setting the position it already has does nothing (and records nothing).
+    public nonisolated func setSemanticSearchEnabled(_ enabled: Bool) {
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        guard defaults.bool(forKey: SemanticSearchSettings.enabledDefaultsKey) != enabled else { return }
+        defaults.set(enabled, forKey: SemanticSearchSettings.enabledDefaultsKey)
+        Task {
+            try? await self.recordMetricEvent(metricType: .semanticSearchToggled, metadata: enabled ? "on" : "off")
+        }
+    }
+
+    /// The position of the screenshots switch. Screenshots are indexed only while semantic search is also on.
+    public nonisolated var isSemanticImagesEnabled: Bool {
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        return defaults.bool(forKey: SemanticSearchSettings.imagesEnabledDefaultsKey)
+    }
+
+    /// Turns embedding of screenshots on or off (it only runs while semantic search itself is on).
+    /// Setting the position it already has does nothing (and records nothing).
+    public nonisolated func setSemanticImagesEnabled(_ enabled: Bool) {
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        guard defaults.bool(forKey: SemanticSearchSettings.imagesEnabledDefaultsKey) != enabled else { return }
+        defaults.set(enabled, forKey: SemanticSearchSettings.imagesEnabledDefaultsKey)
+        Task {
+            try? await self.recordMetricEvent(
+                metricType: .semanticSearchToggled,
+                metadata: enabled ? "images_on" : "images_off"
+            )
+        }
+    }
+
+    /// The models semantic search can download: the text model (always needed) and the image encoder.
+    public enum SemanticModel: String, Sendable {
+        case text
+        case imageEncoder
+
+        var info: ModelManager.ModelInfo {
+            switch self {
+            case .text: return ModelManager.embeddingModel
+            case .imageEncoder: return ModelManager.imageEncoderModel
+            }
+        }
+    }
+
+    public nonisolated func isSemanticModelDownloaded(_ model: SemanticModel = .text) async -> Bool {
+        await services.modelManager.isVerifiedModelDownloaded(model.info)
+    }
+
+    /// Size of a model download for the Settings description, in megabytes as Finder shows them
+    /// (1 MB = 1,000,000 bytes).
+    public nonisolated func semanticModelSizeMB(_ model: SemanticModel = .text) -> Int {
+        model.info.sizeMB
+    }
+
+    /// Downloads a model (once; callers asking for the same model at the same time share one download).
+    /// `progress` is called with 0…1 a few times a second, on any thread.
+    /// Cancelling the calling task throws `CancellationError`, which is not a failure: it is recorded as
+    /// `<model>_cancelled`.
+    public nonisolated func downloadSemanticModel(
+        _ model: SemanticModel = .text,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        do {
+            _ = try await services.modelManager.downloadModel(model.info) { update in
+                progress(update.percentage)
+            }
+            try? await recordMetricEvent(metricType: .semanticModelDownload, metadata: "\(model.rawValue)_succeeded")
+        } catch {
+            let cancelled = ModelManager.isCancellation(error)
+            try? await recordMetricEvent(
+                metricType: .semanticModelDownload,
+                metadata: "\(model.rawValue)_\(cancelled ? "cancelled" : "failed")"
+            )
+            throw cancelled ? CancellationError() : error
+        }
+    }
+
+    private nonisolated func warmSmarterSearchReranker(_ reranker: any TextReranking) async throws {
+        try await withTaskCancellationHandler {
+            _ = try await reranker.scores(query: "prepare local relevance", documents: ["local relevance preparation"])
+            try Task.checkCancellation()
+        } onCancel: { reranker.shutdown() }
+    }
+
+    public nonisolated func prepareSmarterSearchReranker(progress: @escaping @Sendable (Double) -> Void) async throws {
+        if let reranker = await services.textReranker {
+            progress(1)
+            do { try await warmSmarterSearchReranker(reranker) }
+            catch { await services.clearTextReranker(); throw error }
+            return
+        }
+        guard await services.bundledRerankerAvailable() else {
+            throw CocoaError(.executableNotLoadable)
+        }
+        let assets = try ServiceContainer.rerankerAssets()
+        let total = assets.reduce(Int64(0)) { $0 + $1.sizeBytes }
+        var completed: Int64 = 0
+        for asset in assets {
+            let before = completed
+            _ = try await services.modelManager.downloadModel(asset) { update in
+                progress(Double(before + Int64(update.percentage * Double(asset.sizeBytes))) / Double(max(1, total)))
+            }
+            completed += asset.sizeBytes
+            progress(Double(completed) / Double(max(1, total)))
+        }
+        await services.configureBundledTextReranker()
+        guard let reranker = await services.textReranker else { throw CocoaError(.executableNotLoadable) }
+        do { try await warmSmarterSearchReranker(reranker) }
+        catch { await services.clearTextReranker(); throw error }
+    }
+
+    /// Only canonical downloaded model files are removed. External developer runtimes and recordings are kept.
+    public nonisolated func removeSmarterSearchData() async throws {
+        setSemanticRerankEnabled(false)
+        setSemanticImagesEnabled(false)
+        setSemanticSearchEnabled(false)
+        await services.clearTextReranker()
+        try await removeSemanticIndex()
+        for model in [ModelManager.embeddingModel, ModelManager.imageEncoderModel] {
+            if await services.modelManager.getModelStatus(model).isValid { try await services.modelManager.deleteModel(model) }
+        }
+        for asset in try ServiceContainer.rerankerAssets() {
+            if await services.modelManager.getModelStatus(asset).isValid { try await services.modelManager.deleteModel(asset) }
+        }
+        recordSmarterSearchAction("data_removed")
+    }
+
+    private var coverageReadTask: Task<SemanticCoverage, Error>?
+    private var coverageSnapshot: (at: Date, value: SemanticCoverage)?
+    private var lastCoverageIndexState: SemanticIndexStatus.State?
+    private var coverageRevision: UInt64 = 0
+
+    private func cachedSmarterSearchCoverage() async throws -> SemanticCoverage {
+        // Match the shared System Monitor cadence; concurrent callers still join one database read.
+        if let coverageSnapshot, Date().timeIntervalSince(coverageSnapshot.at) < 1 { return coverageSnapshot.value }
+        if let coverageReadTask { return try await coverageReadTask.value }
+        let revision = coverageRevision
+        let task = Task(priority: .utility) { try await self.services.database.semanticCoverage() }
+        coverageReadTask = task
+        defer { if revision == coverageRevision { coverageReadTask = nil } }
+        let value = try await task.value
+        if revision == coverageRevision { coverageSnapshot = (Date(), value) }
+        return value
+    }
+
+    private func invalidateSmarterSearchCoverage() {
+        coverageRevision &+= 1
+        coverageSnapshot = nil
+        coverageReadTask?.cancel()
+        coverageReadTask = nil
+    }
+
+    private func noteCoverageIndexState(_ state: SemanticIndexStatus.State) {
+        if state != lastCoverageIndexState, state == .upToDate || state == .off { coverageSnapshot = nil }
+        lastCoverageIndexState = state
+    }
+
+    public nonisolated func smarterSearchCoverage() async throws -> SemanticCoverage {
+        try await cachedSmarterSearchCoverage()
+    }
+
+    public nonisolated func smarterSearchStorageEstimate() async throws -> SmarterSearchStorageEstimate {
+        let coverage = try await services.database.semanticCoverage()
+        var missing: Int64 = 0
+        for model in [SemanticModel.text, .imageEncoder] {
+            if !(await isSemanticModelDownloaded(model)) { missing += model.info.sizeBytes }
+        }
+        if !(await semanticRerankAvailability()), await services.bundledRerankerAvailable() {
+            for asset in try ServiceContainer.rerankerAssets() {
+                if !(await services.modelManager.getModelStatus(asset).isValid) { missing += asset.sizeBytes }
+            }
+        }
+        let directory = AppPaths.expandedStorageRoot
+        let attributes = try FileManager.default.attributesOfFileSystem(forPath: directory)
+        let free = (attributes[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
+        // Match the Dashboard's recent storage estimate, including durable DB growth.
+        // Both sources perform their I/O asynchronously outside the UI render path.
+        let now = Date()
+        let calendar = Calendar.current
+        let firstDay = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now))!
+        let monthlyRecordingBytes: Int64?
+        do {
+            async let videoBytes = services.storage.getStorageUsedForDateRange(from: firstDay, to: now)
+            async let databaseDays = getDailyDBStorageEstimatedBytes(from: firstDay, to: now)
+            let (videos, database) = try await (videoBytes, databaseDays)
+            let total = videos + database.reduce(Int64(0)) { $0 + $1.value }
+            monthlyRecordingBytes = Int64((Double(total) / 7 * 30).rounded())
+        } catch {
+            monthlyRecordingBytes = nil
+            Log.warning("Unable to estimate existing recording storage growth", category: .app)
+        }
+        return SmarterSearchStorageEstimate(coverage: coverage, missingModelBytes: missing,
+            freeBytes: free, rerankerReady: await services.bundledRerankerAvailable(),
+            bundledRuntimeBytes: await services.bundledRerankerBytes(), monthlyRecordingBytes: monthlyRecordingBytes)
+    }
+
+    public nonisolated func recordSmarterSearchAction(_ action: String) {
+        // Callers supply fixed action names only; no query, title or file-path metadata.
+        Task { try? await self.recordMetricEvent(metricType: .smarterSearchPreparation, metadata: action) }
+    }
+
+    /// Indexing progress, or `.off` before services are up.
+    public nonisolated func semanticSearchStatus() async -> SemanticIndexStatus {
+        guard let indexer = await services.semanticIndexer else {
+            return SemanticIndexStatus(state: .off, embeddedFrames: 0, indexedFrames: 0)
+        }
+        let status = await indexer.status()
+        await noteCoverageIndexState(status.state)
+        return status
+    }
+
+    /// Deletes every stored vector and frees the ones in memory. With semantic search still on, indexing starts over.
+    public nonisolated func removeSemanticIndex() async throws {
+        // Indexing is stopped first and resumed after, so a batch in flight can't write vectors back.
+        let indexer = await services.semanticIndexer
+        await indexer?.stopAndWait()
+        do {
+            try await services.database.deleteAllFrameEmbeddings(kind: nil)
+            await invalidateSmarterSearchCoverage()
+            await services.semanticSearch?.unload()
+            await indexer?.start()
+            try? await recordMetricEvent(metricType: .semanticIndexRemoved, metadata: "succeeded")
+        } catch {
+            await indexer?.start()
+            try? await recordMetricEvent(metricType: .semanticIndexRemoved, metadata: "failed")
+            throw error
+        }
+    }
+
+    /// Loads the vectors and the model ahead of a search, so the first query doesn't wait for them.
+    public nonisolated func prepareSemanticSearch() {
+        guard SemanticSearchSettings.isEnabled else { return }
+        Task(priority: .userInitiated) {
+            await services.semanticSearch?.prepareForSearch()
+        }
     }
 
     // MARK: - Frame Retrieval

@@ -304,6 +304,21 @@ public struct SearchFilterBar: View {
                 )
             }
 
+            FilterChip(
+                icon: "text.magnifyingglass",
+                label: textRerankingIsActive ? "Text reranking: On" : "Text reranking: Off",
+                isActive: textRerankingIsActive,
+                isOpen: false,
+                showChevron: false
+            ) {
+                viewModel.closeDropdownsSignal += 1
+                viewModel.setTextRerankingEnabled(!viewModel.isTextRerankingEnabled)
+            }
+            .disabled(viewModel.searchMode != .relevant || !viewModel.coordinator.isSemanticRerankEnabled)
+            .accessibilityLabel("Text reranking")
+            .accessibilityValue(textRerankingIsActive ? "On" : "Off")
+            .help("Reorder results using recorded text and window titles. Turn off to keep the original keyword and meaning order. Applies to this window in Relevance order; requires Smarter Search text reranking enabled in Settings.")
+
             // Advanced metadata filters (window name + browser URL)
             FilterChip(
                 icon: "slider.horizontal.3",
@@ -569,6 +584,11 @@ public struct SearchFilterBar: View {
     }
 
     // MARK: - Computed Properties
+
+    private var textRerankingIsActive: Bool {
+        viewModel.searchMode == .relevant && viewModel.isTextRerankingEnabled
+            && viewModel.coordinator.isSemanticRerankEnabled
+    }
 
     private var dateFilterLabel: String {
         let ranges = viewModel.effectiveDateRanges

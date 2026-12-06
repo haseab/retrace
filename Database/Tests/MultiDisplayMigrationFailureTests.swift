@@ -74,7 +74,7 @@ final class MultiDisplayMigrationFailureTests: XCTestCase {
         let start = ContinuousClock.now
         try await MigrationRunner(db: db).runMigrations()
         let duration = start.duration(to: .now)
-        XCTAssertEqual(try scalar(db, "SELECT MAX(version) FROM schema_migrations"), 21)
+        XCTAssertEqual(try scalar(db, "SELECT MAX(version) FROM schema_migrations"), 22)
         XCTAssertEqual(try scalar(db, "SELECT COUNT(*) FROM frame WHERE displayID=0 AND isFocused=1 AND redactionReason='private window' AND encodedAt=createdAt+100"), Int64(rows))
         try await MigrationRunner(db: db).runMigrations()
         XCTAssertEqual(try scalar(db, "SELECT COUNT(*) FROM schema_migrations WHERE version=21"), 1)
@@ -115,7 +115,7 @@ final class MultiDisplayMigrationFailureTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(gate.ticks, 5)
         try assertRolledBack(db, rows: 5_000)
         try await MigrationRunner(db: db).runMigrations()
-        XCTAssertEqual(try scalar(db, "SELECT MAX(version) FROM schema_migrations"), 21)
+        XCTAssertEqual(try scalar(db, "SELECT MAX(version) FROM schema_migrations"), 22)
     }
 }
 

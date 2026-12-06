@@ -214,6 +214,8 @@ final class SettingsShellViewModel: ObservableObject {
             searchableText: ["app filter", "skip ocr", "ocr apps", "filter apps", "power saving"]),
         SettingsSearchEntry(id: "tags.manageTags", tab: .tags, cardTitle: "Manage Tags", cardIcon: "tag",
             searchableText: ["manage tags", "create tag", "delete tag", "tag name", "organize"]),
+        SettingsSearchEntry(id: "advanced.semanticSearch", tab: .advanced, cardTitle: "Smarter Search", cardIcon: "sparkle.magnifyingglass",
+            searchableText: ["smarter search", "embeddings", "reranker", "Ettin", "Gemma", "semantic search", "search by meaning", "embeddings", "natural language", "model download", "index"]),
         SettingsSearchEntry(id: "advanced.multiMonitorRecording", tab: .advanced, cardTitle: "Multi-Monitor Recording", cardIcon: "display.2",
             searchableText: ["record multiple monitors simultaneously", "record all displays", "multi monitor", "multiple displays", "simultaneous recording"]),
         SettingsSearchEntry(id: "advanced.cache", tab: .advanced, cardTitle: "Cache", cardIcon: "externaldrive",

@@ -205,6 +205,7 @@ public struct SettingsView: View {
     @AppStorage(menuBarCaptureFeedbackDefaultsKey, store: settingsStore) var showMenuBarCaptureFeedback = SettingsDefaults.showMenuBarCaptureFeedback
 
     // MARK: OCR Power Settings
+    @AppStorage(SemanticSearchSettings.enabledDefaultsKey, store: settingsStore) var smarterSearchEnabled = false
     @AppStorage("ocrEnabled", store: settingsStore) var ocrEnabled = SettingsDefaults.ocrEnabled
     @AppStorage("ocrOnlyWhenPluggedIn", store: settingsStore) var ocrOnlyWhenPluggedIn = SettingsDefaults.ocrOnlyWhenPluggedIn
     @AppStorage("ocrPauseInLowPowerMode", store: settingsStore) var ocrPauseInLowPowerMode = SettingsDefaults.ocrPauseInLowPowerMode

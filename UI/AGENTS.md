@@ -89,6 +89,8 @@ UI/
 │           ├── PowerSettingsView.swift
 │           ├── TagManagementSettingsView.swift
 │           ├── AdvancedSettingsView.swift
+│           ├── SemanticSearchSettingsView.swift # Semantic Search card (Advanced tab + settings search); observes the shared SemanticSearchSettingsModel
+│           ├── SmarterSearchViews.swift # Consent sheet, model details, announcement and System Monitor card
 │           ├── SettingsFeedbackActions.swift
 │           ├── SettingsUtilityActions.swift
 │           └── SettingsLaunchAndResetActions.swift
@@ -146,7 +148,8 @@ UI/
 │       ├── PrivacySettingsViewModel.swift
 │       ├── PowerSettingsViewModel.swift
 │       ├── TagsSettingsViewModel.swift
-│       └── AdvancedSettingsViewModel.swift
+│       ├── AdvancedSettingsViewModel.swift
+│       └── SemanticSearchSettingsModel.swift # One per AppCoordinator, outlives the card: switches, download-then-enable, reset, status polling pace
 └── Tests/
     ├── Support/PreviewCacheMaintenanceTests.swift # Real-image/disk cleanup, invalidation, accounting, crop identity and queue-budget regressions
     ├── BuildInfoAndUpdaterTests.swift    # Build metadata formatting + updater version fallback tests
@@ -164,6 +167,7 @@ UI/
     ├── SearchViewModelAvailableAppsTests.swift # Search app-list merge/deduplication coverage
     ├── SpotlightSearchOverlayRecentEntryAppMapTests.swift # Recent entry app-name map deduplication coverage
     ├── Search/SearchPaginationCancellationTests.swift # Search stale-pagination cancellation coverage on mode/sort changes
+    ├── Search/SearchLoadMoreDeduplicationTests.swift # A later page repeating frames already shown: no repeats, no stalled scrolling
     ├── DashboardAppUsageDateRangeTests.swift # Dashboard date/time range normalization and cache coverage
     ├── DashboardRevealSchedulerTests.swift # Activation/URL ordering, cancellation, and later Dock reopen coverage
     ├── DateRangePresetShortcutTests.swift # Date/time parsing, round-trip formatting, full-day bounds, and preset shortcuts
@@ -175,6 +179,7 @@ UI/
     ├── MenuBar/                          # Menu bar interaction tests
     ├── Search/                           # Search/deeplink/overlay XCTestCase files
     ├── Settings/                         # Settings-focused XCTestCase files, including shell/view-model coverage
+    │   └── SemanticSearchSettingsModelTests.swift # Download-then-enable without a card, stop/reset, metrics-neutral reset, status polling pace
     ├── Support/                          # Shared XCTest helpers and support-only tests
     │   └── FocusableTextInputSupportTests.swift # Borderless text-input keyboard shortcut, right-click deferral, and menu-filter coverage
     ├── SystemMonitor/                    # System monitor XCTestCase files
@@ -763,6 +768,29 @@ You depend on:
 8. Add UI tests for behaviorally significant flows when warranted
 
 Focus on getting the timeline + search working first before polishing dashboard/settings.
+
+The Semantic Search card includes optional Ettin 68M relevance reranking after
+a verified runtime is configured. Its switch is shared through
+`SemanticSearchSettingsModel`, disabled until semantic search and model availability
+are ready, and reports user changes through the coordinator daily metrics.
+
+UI/Views/Settings/Sections/SmarterSearchViews.swift contains the shared opt-in confirmation, model details, blue Dashboard announcement, and native System Monitor preparation card. The shared settings model owns consent, storage estimates and pause state. Power Settings couples embedding scheduling to the existing OCR controls when enabled.
+Closing the Smart Search confirmation (X or Escape) leaves the announcement visible. Only the announcement's own X persists dismissal; Settings can still reopen setup.
+The opt-in `SemanticSearchSettingsModelTests.testInteractiveSmarterSearchPreview` hosts the native components in an isolated XCTest window with sample history and mocked downloads. It does not initialize production services. Computer-use verification still requires actual observed interaction evidence; creating this window alone is not a visual pass.
+
+Dashboard observes the shared Smart Search preparation state while visible. Its active status hint opens System Monitor at the stable Smarter Search progress anchor. Model download rows retain verified completion across stage changes and pauses; progress navigation records the fixed `progress_opened` daily-metrics action.
+
+Smarter Search monitors refresh on OCRPowerSettingsNotification.didApply, so power-setting changes do not wait for the paused-card polling interval.
+
+Native Settings commands route to the dashboard settings page through LaunchMenuRouting. The Settings scene uses NativeSettingsRouteView to close and redirect restored or externally opened native windows; it must never contain an empty placeholder. UI/Tests/Settings/NativeSettingsRoutingTests.swift exercises the real AppKit window close and coalesced navigation behavior.
+
+System Monitor owns the one-second Smarter Search refresh while visible. Shared settings-model reads join one in-flight task, and only monitor ticks update activity counts, accumulated into 30 one-minute bars like OCR; Dashboard/Settings polling resumes when the monitor closes. Coverage cache freshness matches the monitor cadence.
+
+Smarter Search renders minute activity with the same ActivityBarChart used by OCR and encoding, including empty bars, time axis, scaling and hover details. Its dated history is provided by the shared settings model.
+
+Search refinement is cancelled by explicit navigation, selection, dismissal or a new query, never by passive result-area hover. Existing local reranking metrics distinguish presentation requests, publication and discard from backend scoring outcomes.
+
+SearchFilterBar exposes a per-window Text reranking on/off chip in Relevance order. Switching cancels pending refinement and re-runs retrieval to restore the original hybrid order when off. Global consent/settings still apply; local control changes use fixed semantic_search_rerank control metrics.
 
 ## Privacy controls
 

@@ -71,6 +71,7 @@ UI/BuildMetadata.generated.swift
 !AGENTS.md
 !CONTRIBUTING.md
 !AI_ISSUE_TEMPLATE.md
+!THIRD_PARTY_NOTICES.md
 !*/README.md
 !*/AGENTS.md
 
@@ -120,3 +121,10 @@ scripts/release.sh
 releases/
 .build_codex_check/
 local/
+
+# llama.cpp built for the semantic search helper (scripts/build_llama_embedding.sh)
+Vendors/llamacpp/
+
+# Generated, relocatable local reranker runtime (release build input).
+Search/Reranker/Runtime/
+Vendors/ettin-build/

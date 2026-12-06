@@ -4,7 +4,7 @@
 
 Retrace is a local-first screen recording and search application for macOS, inspired by Rewind AI. It captures screens, extracts text via OCR, and makes everything searchable—all locally on-device.
 
-**Status**: Core screen capture (CGWindowListCapture), OCR (Vision), full-text search (FTS5), HEVC encoding, and Rewind import are working. Audio transcription and vector search are planned for future releases.
+**Status**: Core screen capture (CGWindowListCapture), OCR (Vision), full-text search (FTS5), HEVC encoding, and Rewind import are working. Semantic search over OCR text and, optionally, screenshots (EmbeddingGemma 2 on llama.cpp) is implemented behind Settings toggles, off by default. Audio transcription is planned for a future release.
 
 ---
 
@@ -45,7 +45,12 @@ swift test --filter testSpecificMethod
 
 # Clean build artifacts
 rm -rf .build/
+
+# Optional: build llama.cpp so the next swift build includes RetraceEmbeddingHelper (semantic search)
+scripts/build_llama_embedding.sh
 ```
+
+`Package.swift` adds the `RetraceEmbeddingHelper` target only when `Vendors/llamacpp/lib/libllamacpp.a` exists. SwiftPM caches the evaluated manifest and does not notice that file appearing or disappearing, so `scripts/build_llama_embedding.sh` clears SwiftPM's manifest cache each time it runs. If the helper target is missing although the library is there, run the script again.
 
 ---
 
@@ -64,9 +69,17 @@ retrace/
 ├── SECURITY.md                  # Private vulnerability reporting policy
 ├── README.md                    # Human-readable project overview
 ├── CONTRIBUTING.md              # Contribution guidelines
+├── THIRD_PARTY_NOTICES.md       # Licence notices: llama.cpp, code ported from DigUp, the EmbeddingGemma 2 model
 ├── Package.swift                # Swift Package Manager configuration
 ├── scripts/                     # Build/release/validation scripts
 │   ├── create-release.sh        # Signed Release archive/export helper
+│   ├── validate_metal_bf16.py # Real-kernel BF16 regression and embedding parity check
+│   ├── patches/llama-metal-bf16-language.patch # Match BF16 runtime support to Metal shader language
+│   ├── dev_app_identity.py # Pins and verifies the Dev bundle/code-signing identifier
+│   ├── build_ettin_runtime.py # Freezes the standalone local reranker runtime
+│   ├── sign_ettin_runtime.sh # Signs nested generated runtime code before release
+│   ├── setup_ettin_reranker.py # Optional pinned Ettin 68M runtime/model preparation
+│   ├── build_llama_embedding.sh # Builds pinned llama.cpp (library + llama-server) into Vendors/llamacpp, then clears SwiftPM's manifest cache
 │   ├── check_no_nanoseconds_sleep.sh # Guardrail for Task.sleep(nanoseconds:)
 │   ├── validate_sleep_wake_stability.sh # Sleep/wake soak validation workflow
 │   └── validate_darkwake_watchdog.sh # Automated darkwake watchdog regression validation
@@ -99,6 +112,8 @@ retrace/
 │       ├── CaptureProtocol.swift
 │       ├── ProcessingProtocol.swift
 │       ├── SearchProtocol.swift
+│       ├── TextReranking.swift    # Local raw-score text reranking protocol and settings
+│       ├── SemanticSearchProtocol.swift # Semantic search settings, EmbeddingStoreProtocol, SemanticMatch, index status
 │       └── MigrationProtocol.swift
 │
 ├── Database/                    # SQLite + FTS5 storage
@@ -109,9 +124,9 @@ retrace/
 │   ├── FTSManager.swift         # Full-text search management
 │   ├── IDMappingService.swift   # ID mapping between sources
 │   ├── Schema.swift             # Current schema definition
-│   ├── Migrations/              # Schema migration scripts (through V21_MultiDisplaySupport.swift)
-│   ├── Queries/                 # Query implementations, including FrameOCRRegionQueries.swift
-│   └── Tests/                  # Includes RetentionVideoDeletionTests (real SQLite guard/failure cases)
+│   ├── Migrations/              # Through V22_FrameEmbeddings.swift, following production V20/V21
+│   ├── Queries/                 # Includes EmbeddingQueries.swift, DisplayQueries.swift and FrameOCRRegionQueries.swift
+│   └── Tests/                   # Real SQLite migrations, embedding lifecycle and retention guards
 │
 ├── Storage/                     # File I/O, HEVC encoding
 │   ├── AGENTS.md
@@ -153,7 +168,11 @@ retrace/
 │   ├── IngestionManager.swift   # Search index ingestion
 │   ├── QueryParser/             # Query parsing (app:, date:, -exclude)
 │   ├── Ranking/                 # Result ranking implementation
-│   ├── VectorSearchTODO/        # Planned for Release 2 (excluded from build)
+│   ├── Reranker/                # Bundled local Ettin helper and pinned asset checksums
+│   ├── Semantic/                # Semantic search: helper client, vector index, image sizing, service, background indexer
+│   │   ├── EttinReranker.swift   # Bounded local Metal OCR/title reranker
+│   │   └── SemanticCheckService.swift # Optional local decision-model result checker (prototype)
+│   ├── VectorSearchTODO/        # Earlier Nomic-based prototype, superseded by Semantic/ (excluded from build)
 │   └── Tests/
 │
 ├── Migration/                   # Import from other apps
@@ -167,7 +186,7 @@ retrace/
 │   ├── FeedbackRecentMetricSupport.swift # Shared feedback-export metric models and sanitization helpers
 │   ├── ServiceContainer.swift   # Dependency injection container
 │   ├── AppLifecycle.swift       # App lifecycle management
-│   ├── ModelManager.swift       # Model management
+│   ├── ModelManager.swift       # Model downloads (EmbeddingGemma 2 text model + image encoder, pinned checksums, progress)
 │   ├── OnboardingManager.swift  # First-run onboarding flow
 │   ├── RetentionDeletionJournal.swift # Durable retries for database-first video deletion
 │   ├── RetentionManager.swift   # Data retention policies
@@ -178,12 +197,18 @@ retrace/
 │       ├── DiagnosticLoggingTests.swift # Background log writes, bounded buffering, flush, summaries and release suppression
 │       ├── PrivacyProtectionTests.swift # Logging privacy, permanent pixel removal, and redaction mode defaults
 │       ├── MasterKeyManagerTests.swift
+│       ├── ModelManagerDownloadTests.swift # One download per model file, cancellation, checksum and cleanup (real files)
+│       ├── SemanticSearchAdapterTests.swift # Semantic matches through DataAdapter.search (+ env-gated live test)
 │       ├── ServiceContainerRewindCutoffTests.swift # Rewind cutoff defaults and latest-frame probe coverage
 │       ├── TestLogger.swift
 │       ├── TimelineStillDiskWriterTests.swift
 │       ├── CaptureJournalPipelineTests.swift # WAL-before-encoding and real recovery coverage
 │       ├── RecordingDatabaseFailureTests.swift # Real recording pipeline with an injected metadata insert failure
 │       └── UnexpectedRecordingStopHeuristicTests.swift # Watchdog and automatic write-recovery pipeline integration coverage
+│
+├── Sources/
+│   ├── CLlamaEmbedding/         # Module map for the llama.cpp static library in Vendors/llamacpp
+│   └── RetraceEmbeddingHelper/  # Embedding model (text + image encoder) as a child process; built only when llama.cpp is (SwiftPM; the Xcode target always builds it)
 │
 └── UI/                          # SwiftUI interface
     ├── AGENTS.md
@@ -200,6 +225,7 @@ retrace/
     │   └── ProcessMonitorModels.swift # System Monitor snapshot/models + ranking helpers
     ├── ViewModels/              # View models (Dashboard, Search, Timeline, Feedback, Settings)
     │   └── Settings/            # Settings-specific view models and extracted helper logic
+    │       └── SemanticSearchSettingsModel.swift # Shared model for the Semantic Search card: switches, downloads, index status
     ├── Views/
     │   ├── Dashboard/           # App usage analytics views and confirmed bulk segment hide/delete actions
     │   ├── FullscreenTimeline/  # Timeline scrubbing & playback (includes PIPThumbnailView.swift)
@@ -228,7 +254,7 @@ retrace/
 | **STORAGE**    | `Storage/`    | `Storage/AGENTS.md`    | File I/O, HEVC video encoding (working, not optimized), encryption |
 | **CAPTURE**    | `Capture/`    | `Capture/AGENTS.md`    | CGWindowListCapture API, frame deduplication, metadata extraction  |
 | **PROCESSING** | `Processing/` | `Processing/AGENTS.md` | Vision OCR, Accessibility API (no audio transcription yet)         |
-| **SEARCH**     | `Search/`     | `Search/AGENTS.md`     | Query parsing, FTS5 queries, result ranking (no vector search yet) |
+| **SEARCH**     | `Search/`     | `Search/AGENTS.md`     | Query parsing, FTS5 queries, result ranking, semantic search       |
 | **MIGRATION**  | `Migration/`  | `Migration/AGENTS.md`  | Import from Rewind AI (Rewind only, others planned)                |
 | **APP**        | `App/`        | —                      | Coordinator, DI container, data adapter, lifecycle management      |
 | **UI**         | `UI/`         | `UI/AGENTS.md`         | SwiftUI interface (timeline, dashboard, settings, search)          |
@@ -330,6 +356,17 @@ DATABASE Module:
 SEARCH Module:
   Input:  Query string (with filters: app:, date:, -exclude)
   Output: SearchResult[] with frameId + snippet + highlighting
+
+SEMANTIC SEARCH (optional, off by default):
+  Indexing: SemanticIndexer walks indexed frames (newest first, then history), per kind:
+            text       OCR text + window title            (tens of ms a frame)
+            image      the screenshot, once OCR is done and any redaction is burned in   (0.24–0.34 s a frame measured, on power)
+            → RetraceEmbeddingHelper (EmbeddingGemma 2 on llama.cpp, separate process)
+            → 256-dim float16 vector per frame and kind in frame_embedding
+  Query:    SemanticSearchService embeds the query, scores every vector (held in memory around searches), returns
+            frames that stand out
+            → DataAdapter.search applies the query's filters and adds them to page 1 of the results
+              (Relevance order: reciprocal rank fusion with the keyword order; date order: after the keyword matches)
 ```
 
 ### Database Relationships
@@ -379,7 +416,7 @@ frame (1) ──< (1) doc_segment >── (1) searchRanking_content
 | Database            | SQLite + FTS5           | Full-text search built-in              |
 | Encryption          | CryptoKit (AES-256-GCM) | Optional on-device encryption          |
 | Audio Transcription | whisper.cpp             | Planned (bundled but disabled)         |
-| Vector Search       | llama.cpp               | Planned (prepared but not active)      |
+| Semantic Search     | EmbeddingGemma 2 on llama.cpp | Optional; llama.cpp built by scripts/build_llama_embedding.sh; helper built by SwiftPM when that library exists (always by the Xcode project) |
 
 ---
 
@@ -513,7 +550,39 @@ Then check which path actually executes and fix the right code.
 
 ---
 
-_This file follows the AGENTS.md standard for AI agent guidance. Last updated: 2026-04-14_
+_This file follows the AGENTS.md standard for AI agent guidance. Last updated: 2026-12-06_
+
+## Isolated local experiments
+
+`local/decision-rerank/` is an ignored local-only experiment with its own AGENTS.md.
+It compares saved 256-dimensional image retrieval with local decision scores,
+without changing production preferences or recording databases. Setup, workers,
+measurements and local review artifacts remain separate from application behavior.
+
+`local/corpus-benchmark/` contains the ignored full-corpus benchmark coordinator.
+The opt-in `SemanticSearchLiveTests.testFullCorpusBenchmark` exercises copied
+database indexing and DataAdapter retrieval without production preferences.
+
+Optional Ettin 68M reranking uses `Shared/Protocols/TextReranking.swift`,
+`Search/Semantic/EttinReranker.swift` and bundled `Search/Reranker/` resources.
+`Search/Tests/EttinRerankerTests.swift` checks pipe scores and an opt-in pinned
+Metal integration. Setup uses `scripts/setup_ettin_reranker.py`; it downloads
+public pinned assets separately from local inference and can register an existing
+verified runtime. Settings exposes the optional switch after runtime preparation.
+
+Smarter Search consent and storage estimates use shared SemanticCoverage, SmarterSearchStorageEstimate and SmarterSearchSettings in Shared/Protocols/SemanticSearchProtocol.swift. scripts/build_ettin_runtime.py freezes an optional relocatable Ettin helper into ignored Search/Reranker/Runtime resources before release; setup weights remain pinned and separately downloaded.
+
+`scripts/sign_ettin_runtime.sh` signs generated nested reranker code before the release archive. `create-release.sh` now requires a packaged standalone runtime; developer-only Python registration is not a release fallback.
+
+SemanticIndexStatus includes the current recording batch date. SemanticCoverage distinguishes historical coverage from newly captured frames using the accepted activation cutoff. The adapter exposes optional UI refinement separately from initial retrieval; CLI/default search retains synchronous refinement behavior.
+
+`local/dev-deployment/` holds ignored Dev packaging and date-range copy tools. Its generated source copy uses a separate development namespace, preferences, storage root and instance lock. Dev installation preserves the prior app, leaves capture paused and keeps model setup behind consent.
+
+Retrace Dev uses `io.retrace.app.dev` for both its bundle and code-signing identifiers. `scripts/dev_app_identity.py` is the canonical pin: Dev packaging must use its `sign` command and verify the result before installation. Keep the existing signing certificate stable across updates; never derive a signing identifier from a binary UUID or use ad-hoc signing for Dev updates.
+
+App integration explicitly supplies the reranker enablement callback from its app preference source; Shared fallback and Settings reads both use standard preferences if the named suite cannot be created. The callback continues to honor both Smart Search and reranking switches.
+
+
 
 ### Privacy protection modes and diagnostics
 

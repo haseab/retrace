@@ -108,7 +108,8 @@ actor MigrationRunner {
             V18_DailyMetricsRecencyIndex(),
             V19_FrameEncodedAt(),
             V20_PartialProcessingStatusIndex(),
-            V21_MultiDisplaySupport()
+            V21_MultiDisplaySupport(),
+            V22_FrameEmbeddings()
         ]
     }
 
