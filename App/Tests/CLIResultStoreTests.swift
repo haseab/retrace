@@ -127,6 +127,15 @@ final class CLIServiceSearchIntegrationTests: XCTestCase {
         let segmentID: Int64
     }
 
+    private actor TrackingReranker: TextReranking {
+        private(set) var calls = 0
+        func scores(query: String, documents: [String]) async throws -> [Double] {
+            calls += 1
+            return documents.map { $0.contains("older chrome") ? 10 : 0 }
+        }
+        nonisolated func shutdown() {}
+    }
+
     func testSearchUsesSeededDatabaseFiltersAndStoresNormalizedResults() async throws {
         let tempDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -165,7 +174,7 @@ final class CLIServiceSearchIntegrationTests: XCTestCase {
 
         let database = await services.database
         let baseDate = Date(timeIntervalSince1970: 1_776_100_000)
-        _ = try await seedFrameRecord(
+        let older = try await seedFrameRecord(
             in: database,
             timestamp: baseDate,
             bundleID: "com.google.Chrome",
@@ -277,6 +286,35 @@ final class CLIServiceSearchIntegrationTests: XCTestCase {
         XCTAssertNil(ocr.queue)
         XCTAssertNil(ocr.encoding)
         XCTAssertTrue(ocr.framesProcessedPerMinute.isEmpty) // Seeded frames are older than the ten-minute window.
+        let configuredAdapter = await services.dataAdapter
+        let adapter = try XCTUnwrap(configuredAdapter)
+        await adapter.setSemanticSearch(nil)
+        let reranker = TrackingReranker()
+        await adapter.setTextReranker(reranker, isEnabled: { true })
+        let parser = CLIArgumentParser()
+        guard case .search(let offRequest) = try parser.parse(arguments: ["search", "needle", "--rerank", "off"]),
+              case .search(let onRequest) = try parser.parse(arguments: ["search", "needle", "--rerank", "on"]) else {
+            return XCTFail("Expected search requests")
+        }
+        let off = try await service.search(offRequest)
+        let callsWhileOff = await reranker.calls
+        XCTAssertEqual(callsWhileOff, 0)
+        XCTAssertFalse(off.query.rerank)
+        let on = try await service.search(onRequest)
+        let callsWhileOn = await reranker.calls
+        XCTAssertEqual(callsWhileOn, 1)
+        XCTAssertTrue(on.query.rerank)
+        XCTAssertEqual(on.results.first?.frameID, older.frameID.value)
+        let offAgain = try await service.search(offRequest)
+        let callsAfterOffAgain = await reranker.calls
+        XCTAssertEqual(callsAfterOffAgain, 1)
+        XCTAssertEqual(offAgain.results.map(\.frameID), off.results.map(\.frameID))
+        XCTAssertNil(serviceDefaults.object(forKey: TextRerankSettings.enabledKey))
+        let queryJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(offAgain.query)) as? [String: Any])
+        XCTAssertEqual(queryJSON["rerank"] as? Bool, false)
+        let metrics = try await coordinator.getRecentMetricEvents(limit: 100)
+        XCTAssertTrue(metrics.contains { $0.details["command"] == "search" && $0.details["rerankRequested"] == "false" })
+        XCTAssertTrue(metrics.contains { $0.details["command"] == "search" && $0.details["rerankRequested"] == "true" })
         await service.shutdown()
 
     }

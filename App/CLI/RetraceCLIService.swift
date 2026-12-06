@@ -299,7 +299,7 @@ public actor RetraceCLIService {
         // Unlike the UI, a terminal command has no search-open event to warm the model.
         // Await preparation so the first command can include meaning matches.
         await coordinator.prepareSemanticSearchForCLI()
-        let searchResults = try await coordinator.search(query: searchQuery)
+        let searchResults = try await coordinator.search(query: searchQuery, rerank: request.rerank)
 
         try? await coordinator.recordMetricEvent(
             metricType: .searches,
@@ -324,7 +324,8 @@ public actor RetraceCLIService {
             payload: [
                 "source": "cli",
                 "resultCount": searchResults.results.count,
-                "hasFilters": request.filterCount > 0
+                "hasFilters": request.filterCount > 0,
+                "rerankRequested": request.rerank
             ]
         )
 
@@ -348,6 +349,7 @@ public actor RetraceCLIService {
                 text: request.queryText,
                 exact: request.exact,
                 limit: request.limit,
+                rerank: request.rerank,
                 sort: request.sort,
                 filters: CLISearchFiltersOutput(
                     appBundleIDs: resolvedIncludeApps,
@@ -591,11 +593,17 @@ public actor RetraceCLIService {
             return CLIHelpOutput(
                 topicPath: topic,
                 summary: "Content-first retrieval across OCR, titles, URLs, comments, and tags.",
-                usage: "retrace search <query...> [filters]",
+                usage: "retrace search <query...> [--rerank on|off] [filters]",
+                notes: [
+                    "Text reranking defaults to on for Relevance order, using the configured, enabled Ettin 68M model. Unavailable models keep retrieval order.",
+                    "Ettin scores OCR and titles, not screenshot pixels. Text reranking can deprioritize strong image matches; compare --rerank off for visual descriptions.",
+                    "--rerank changes only this command, not app settings or Smarter Search opt-in. query.rerank reports the requested setting, not proof that inference ran."
+                ],
                 options: searchOptionHelp(includeLimit: true),
                 examples: [
                     "retrace search \"form 5472\" --range 2024-01-01..2024-12-31",
-                    "retrace search 'verification code' --url openai.com --window login"
+                    "retrace search 'verification code' --url openai.com --window login",
+                    "retrace search 'blue bicycle' --rerank off"
                 ]
             )
         case ["jump"]:
@@ -2972,6 +2980,7 @@ public actor RetraceCLIService {
         ]
 
         if includeLimit {
+            options.append(CLIHelpOptionOutput(flag: "--rerank", valueName: "on|off", description: "Request Ettin text reranking (default: on). Text scores can deprioritize strong image matches; off preserves hybrid retrieval order."))
             options.append(CLIHelpOptionOutput(flag: "--limit", valueName: "n", description: "Limit returned results."))
         }
 
@@ -3151,7 +3160,7 @@ public actor RetraceCLIService {
     }
 
     private func recordCLICommandMetric(command: String, payload: [String: Any]) async throws {
-        let safeKeys: Set<String> = ["source", "key", "changed", "entryCount", "resultCount", "limit", "offset", "filterCount", "hasWebsiteFilter", "hasQueueStats", "hasEncodingStats", "frameID", "byteCount"]
+        let safeKeys: Set<String> = ["source", "key", "changed", "entryCount", "resultCount", "limit", "offset", "filterCount", "rerankRequested", "hasWebsiteFilter", "hasQueueStats", "hasEncodingStats", "frameID", "byteCount"]
         let safePayload = payload.filter { safeKeys.contains($0.key) }
         let metadata = Self.metricMetadata(safePayload.merging(["command": command]) { _, new in new })
         if isInitialized {

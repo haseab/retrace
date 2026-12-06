@@ -225,7 +225,7 @@ enum FeedbackRecentMetricSupport {
         case .cliCommandInvoked:
             return allowlistedDetails(
                 from: payload,
-                keys: ["command", "source", "resultCount", "hasFilters", "outcome"]
+                keys: ["command", "source", "resultCount", "hasFilters", "rerankRequested", "outcome"]
             )
         case .conferencePrivacy:
             return allowlistedDetails(

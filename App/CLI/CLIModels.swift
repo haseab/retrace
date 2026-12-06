@@ -115,6 +115,7 @@ public struct CLISearchRequest: Sendable, Equatable {
     public let hiddenFilter: HiddenFilter
     public let sort: CLISearchSort
     public let limit: Int
+    public let rerank: Bool
 
     public init(
         queryText: String,
@@ -131,7 +132,8 @@ public struct CLISearchRequest: Sendable, Equatable {
         commentFilter: CommentFilter = .allFrames,
         hiddenFilter: HiddenFilter = .hide,
         sort: CLISearchSort = .relevance,
-        limit: Int = 50
+        limit: Int = 50,
+        rerank: Bool = true
     ) {
         self.queryText = queryText
         self.exact = exact
@@ -148,6 +150,7 @@ public struct CLISearchRequest: Sendable, Equatable {
         self.hiddenFilter = hiddenFilter
         self.sort = sort
         self.limit = limit
+        self.rerank = rerank
     }
 
     public var filterCount: Int {
@@ -2144,6 +2147,8 @@ public struct CLISearchQueryOutput: Codable, Sendable, Equatable {
     public let text: String
     public let exact: Bool
     public let limit: Int
+    /// Requested text reranking; disabled or unavailable models still fall back to retrieval order.
+    public let rerank: Bool
     public let sort: CLISearchSort
     public let filters: CLISearchFiltersOutput
 
@@ -2151,12 +2156,14 @@ public struct CLISearchQueryOutput: Codable, Sendable, Equatable {
         text: String,
         exact: Bool,
         limit: Int,
+        rerank: Bool = true,
         sort: CLISearchSort,
         filters: CLISearchFiltersOutput
     ) {
         self.text = text
         self.exact = exact
         self.limit = limit
+        self.rerank = rerank
         self.sort = sort
         self.filters = filters
     }

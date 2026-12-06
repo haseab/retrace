@@ -46,6 +46,47 @@ final class CLIArgumentParserTests: XCTestCase {
         XCTAssertEqual(request.limit, 25)
     }
 
+    func testSearchAcceptsRerankOnAndOff() throws {
+        let parser = CLIArgumentParser()
+        for value in ["on", "off"] {
+            guard case .search(let request) = try parser.parse(arguments: ["search", "garden tutorial", "--rerank", value]) else {
+                return XCTFail("Expected search command")
+            }
+            XCTAssertEqual(request.rerank, value == "on")
+        }
+    }
+
+    func testSearchDefaultsToTextRerankingOn() throws {
+        guard case .search(let request) = try CLIArgumentParser().parse(arguments: ["search", "garden tutorial"]) else {
+            return XCTFail("Expected search command")
+        }
+        XCTAssertTrue(request.rerank)
+    }
+
+    func testSearchHelpIncludesRerankButOpenHelpDoesNot() async throws {
+        let suite = "CLIRerankHelpTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = RetraceCLIService(defaults: defaults, coordinatorFactory: {
+            XCTFail("Help must not initialize recording services")
+            throw CLIError.usage("Unexpected initialization")
+        })
+        let search = try await service.help(CLIHelpRequest(topicPath: ["search"]))
+        XCTAssertTrue(search.options.contains { $0.flag == "--rerank" && $0.valueName == "on|off" })
+        let open = try await service.help(CLIHelpRequest(topicPath: ["open"]))
+        XCTAssertFalse(open.options.contains { $0.flag == "--rerank" })
+    }
+
+    func testSearchRejectsInvalidOrMissingRerankValue() throws {
+        let parser = CLIArgumentParser()
+        XCTAssertThrowsError(try parser.parse(arguments: ["search", "garden tutorial", "--rerank", "maybe"])) {
+            XCTAssertEqual($0 as? CLIError, .invalidValue(option: "--rerank", value: "maybe"))
+        }
+        XCTAssertThrowsError(try parser.parse(arguments: ["search", "garden tutorial", "--rerank"])) {
+            XCTAssertEqual($0 as? CLIError, .missingValue("--rerank"))
+        }
+    }
+
     func testSearchRejectsMoreThanFiveRanges() throws {
         let parser = CLIArgumentParser()
 

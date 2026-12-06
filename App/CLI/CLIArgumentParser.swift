@@ -80,6 +80,7 @@ public struct CLIArgumentParser {
     private func parseSearch(arguments: [String]) throws -> CLISearchRequest {
         var cursor = ArgumentCursor(arguments: arguments)
 
+        var rerank = true
         var exact = false
         var includeApps: [String] = []
         var excludeApps: [String] = []
@@ -98,6 +99,13 @@ public struct CLIArgumentParser {
 
         while let argument = cursor.next() {
             switch argument {
+            case "--rerank":
+                let value = try cursor.requireValue(for: argument)
+                switch value {
+                case "on": rerank = true
+                case "off": rerank = false
+                default: throw CLIError.invalidValue(option: argument, value: value)
+                }
             case "--exact":
                 exact = true
             case "--app":
@@ -165,7 +173,8 @@ public struct CLIArgumentParser {
             commentFilter: commentFilter,
             hiddenFilter: hiddenFilter,
             sort: sort,
-            limit: limit
+            limit: limit,
+            rerank: rerank
         )
     }
 

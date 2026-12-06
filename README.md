@@ -318,6 +318,14 @@ background indexing. Image export requires the app to be running. Relative expor
 paths resolve from your terminal's current directory; existing files require
 `--overwrite`.
 
+Use `retrace search "blue bicycle" --rerank off` to keep hybrid retrieval order,
+or `--rerank on` (the default) to request the configured, enabled Ettin text reranker.
+Ettin scores OCR and window titles, not screenshot pixels. It can therefore move
+strong image matches lower; agents should compare both orders for visual queries.
+This flag affects only the current command and does not change app settings or
+enable Smarter Search. The JSON `query.rerank` field records the request; models
+that are unavailable or disabled still fall back to retrieval order.
+
 `status` and `inspect` provide database information. Live app recording, OCR queue,
 and encoder state are currently unavailable and are explicitly marked that way.
 Process/memory information describes the CLI; power information describes the machine.
