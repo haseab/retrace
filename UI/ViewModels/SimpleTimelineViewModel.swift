@@ -305,6 +305,8 @@ public struct TimelineFrame: Identifiable, Equatable {
     public let videoInfo: FrameVideoInfo?
     /// Processing status: 0=pending, 1=processing, 2=completed, 3=failed, 4=not yet readable
     public let processingStatus: Int
+    /// Secondary display payloads associated with this frame's timestamp.
+    public let secondaryFrames: [SecondaryDisplayFrameInfo]
     public let videoCurrentTime: Double?
     public let scrollY: Double?
 
@@ -313,13 +315,15 @@ public struct TimelineFrame: Identifiable, Equatable {
         videoInfo: FrameVideoInfo?,
         processingStatus: Int,
         videoCurrentTime: Double? = nil,
-        scrollY: Double? = nil
+        scrollY: Double? = nil,
+        secondaryFrames: [SecondaryDisplayFrameInfo] = []
     ) {
         self.frame = frame
         self.videoInfo = videoInfo
         self.processingStatus = processingStatus
         self.videoCurrentTime = videoCurrentTime
         self.scrollY = scrollY
+        self.secondaryFrames = secondaryFrames
     }
 
     public init(frameWithVideoInfo: FrameWithVideoInfo) {
@@ -628,7 +632,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     nonisolated private static let captureMousePositionKey = "captureMousePosition"
 
     private static func isInPageURLCollectionEnabled() -> Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         guard defaults.object(forKey: inPageURLCollectionExperimentalKey) != nil else {
             return false
         }
@@ -636,7 +640,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     private static func isMousePositionCaptureEnabled() -> Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         guard defaults.object(forKey: captureMousePositionKey) != nil else {
             return true
         }
@@ -648,6 +652,10 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// All loaded frames with their preloaded video info
     @Published public var frames: [TimelineFrame] = [] {
         didSet {
+            if oldValue.indices.contains(currentIndex),
+               oldValue[currentIndex].frame != currentTimelineFrame?.frame {
+                resetFrameTextScan()
+            }
             let didChangeIdentity = frames.count != oldValue.count
                 || frames.first?.frame.id != oldValue.first?.frame.id
                 || frames.last?.frame.id != oldValue.last?.frame.id
@@ -688,10 +696,15 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     /// Current index in the frames array - THE SINGLE SOURCE OF TRUTH
-    /// Everything else (currentFrame, currentVideoInfo, currentTimestamp) derives from this
+    /// Selects the tape anchor; pinned presentation resolves one complete frame at that timestamp.
     @Published public var currentIndex: Int = 0 {
         didSet {
             if currentIndex != oldValue {
+                if isPrimaryDisplayPinned {
+                    invalidatePinnedPrimaryFrame()
+                    schedulePIPUpdate()
+                }
+                resetFrameTextScan()
                 endInPageURLHoverTracking()
                 cancelPresentationOverlayTasks()
                 clearCurrentFrameOverlayPresentation()
@@ -733,6 +746,9 @@ public class SimpleTimelineViewModel: ObservableObject {
                     }
                 }
 
+                // Keep primary display selection aligned with segment boundaries
+                // for all index changes (including direct index assignment paths).
+                syncPrimaryDisplaySelection()
                 updateDeferredTrimAnchorForCurrentSelectionIfNeeded()
             }
         }
@@ -749,10 +765,14 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Whether the timeline is in "live mode" showing a live screenshot
     /// When true, the liveScreenshot is displayed instead of historical frames
     /// Exits to historical frames on first scroll/navigation
-    @Published public var isInLiveMode: Bool = false
+    @Published public var isInLiveMode: Bool = false {
+        didSet { if isInLiveMode != oldValue { resetFrameTextScan() } }
+    }
 
     /// The live screenshot captured at timeline launch (only used when isInLiveMode == true)
-    @Published public var liveScreenshot: NSImage?
+    @Published public var liveScreenshot: NSImage? {
+        didSet { if liveScreenshot !== oldValue { resetFrameTextScan() } }
+    }
 
     /// Whether live OCR is currently being processed on the live screenshot
     @Published public var isLiveOCRProcessing: Bool = false
@@ -828,6 +848,10 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
     }
 
+    /// Whether the pointer is currently over the floating multi-display stack.
+    /// Used by the window controller to avoid hijacking stack scroll events.
+    @Published public var isDisplayStackHovering = false
+
     /// Currently selected frame index (for deletion, etc.) - nil means no selection
     @Published public var selectedFrameIndex: Int? = nil
 
@@ -877,11 +901,14 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     enum PhraseLevelRedactionTooltipState: Equatable {
         case queued
+        case permanent
         case reveal
         case hide
 
         var title: String {
             switch self {
+            case .permanent:
+                return "Permanently redacted"
             case .queued:
                 return "Queued..."
             case .reveal:
@@ -893,6 +920,8 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         var tooltipText: String {
             switch self {
+            case .permanent:
+                return "Permanently redacted"
             case .queued:
                 return "Queued..."
             case .reveal:
@@ -904,7 +933,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         var isInteractive: Bool {
             switch self {
-            case .queued:
+            case .queued, .permanent:
                 return false
             case .reveal, .hide:
                 return true
@@ -1026,6 +1055,16 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Whether the hint banner has already been shown for the current drag session
     private var hasShownHintThisDrag: Bool = false
 
+    // MARK: - Timeline HUD Toast State
+
+    /// Global top-center HUD toast message (shared feedback channel).
+    @Published public var timelineHUDToastMessage: String?
+
+    /// Controls visibility of the global top-center HUD toast.
+    @Published public var showTimelineHUDToast: Bool = false
+
+    /// Auto-dismiss task for global HUD toast.
+    private var timelineHUDToastDismissTask: Task<Void, Never>?
     // MARK: - Controls Hidden Restore Guidance State
 
     /// Whether to show the top-center restore guidance after hiding controls with Cmd+H.
@@ -1182,7 +1221,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Whether to show frame IDs in debug mode (read from UserDefaults)
     public var showFrameIDs: Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         return defaults.bool(forKey: "showFrameIDs")
     }
 
@@ -1314,7 +1353,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Whether video controls are enabled (read from UserDefaults)
     public var showVideoControls: Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         return defaults.bool(forKey: "showVideoControls")
     }
 
@@ -1355,6 +1394,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         guard previousSpeed != speed else { return }
 
         playbackSpeed = speed
+        presentTimelineHUDToast(message: "Speed \(speed == 1 ? "1x" : "\(Int(speed))x")")
         if isPlaying {
             // Reschedule timer with new interval
             playbackTimer?.invalidate()
@@ -1396,7 +1436,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     public func toggleFrameIDBadgeVisibilityFromDevMenu() {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let isEnabled = !defaults.bool(forKey: "showFrameIDs")
         defaults.set(isEnabled, forKey: "showFrameIDs")
         DashboardViewModel.recordDeveloperSettingToggle(
@@ -1406,6 +1446,179 @@ public class SimpleTimelineViewModel: ObservableObject {
             isEnabled: isEnabled
         )
     }
+
+    enum FrameTextScanState: Equatable {
+        case idle, scanning, ready, empty, failed, protected
+    }
+
+    @Published private(set) var frameTextScanState: FrameTextScanState = .idle
+    private var frameTextScanTask: Task<Void, Never>?
+    private var frameTextScanRequestID = UUID()
+    private var manualScanHasOverlay = false
+
+    var canScanCurrentFrameText: Bool {
+        isInLiveMode ? liveScreenshot != nil : currentTimelineFrame != nil
+    }
+
+    private func resetFrameTextScan() {
+        frameTextScanTask?.cancel()
+        frameTextScanTask = nil
+        frameTextScanRequestID = UUID()
+        frameTextScanState = .idle
+        manualScanHasOverlay = false
+    }
+
+    private var frameTextScanProtectionEnabled: Bool {
+#if DEBUG
+        if let override = test_dragStartStillOCRHooks.phraseProtectionEnabled { return override() }
+#endif
+        return PhraseRedactionMode.isEnabled(
+            in: UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        )
+    }
+
+    private func canPublishUnprotectedFrameTextScan(_ frame: TimelineFrame) async throws -> Bool {
+        // A native frame's pixels are unsafe until its privacy rewrite has settled.
+        if frame.frame.source == .native, frameTextScanProtectionEnabled {
+            let status = try await fetchOCRStatusForPresentation(frameID: frame.frame.id)
+            guard status.state == .completed else { return false }
+        }
+        let nodes = try await fetchAllOCRNodesForPresentation(
+            frameID: frame.frame.id, source: frame.frame.source
+        )
+        return !nodes.contains(where: \.isRedacted)
+    }
+
+    private func blockFrameTextScanForProtection(source: String) {
+        if manualScanHasOverlay {
+            manualScanHasOverlay = false
+            clearTextSelection()
+            clearHyperlinkMatches()
+            setOCRNodes([])
+            loadOCRNodes()
+        }
+        frameTextScanState = .protected
+        recordFrameTextScan(source: source, outcome: "protected")
+    }
+
+    /// On-demand, session-only OCR. Saved nodes and the search index are never changed.
+    func scanCurrentFrameText(source: String = "button") {
+        guard canScanCurrentFrameText, frameTextScanState != .scanning else { return }
+        stopPlayback()
+        frameTextScanTask?.cancel()
+        cancelDragStartStillFrameOCR(reason: "manual scan")
+        liveOCRDebounceTask?.cancel()
+        let requestID = UUID()
+        frameTextScanRequestID = requestID
+        let frame = currentTimelineFrame
+        let live = isInLiveMode
+        let image = live ? liveScreenshot : displayableCurrentImage
+        frameTextScanState = .scanning
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        recordFrameTextScan(source: source, outcome: "started")
+
+        frameTextScanTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                if !live, let frame {
+                    // Consult saved metadata even when the timeline overlay has not loaded yet.
+                    let allowed = try await self.canPublishUnprotectedFrameTextScan(frame)
+                    guard self.frameTextScanRequestID == requestID, !Task.isCancelled else { return }
+                    if !allowed {
+                        self.blockFrameTextScanForProtection(source: source)
+                        return
+                    }
+                }
+                let cgImage: CGImage
+                if let image {
+                    let snapshot = FrameTextScanImage(image: image)
+                    cgImage = try await Task.detached(priority: .userInitiated) {
+                        guard let result = snapshot.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                            throw CocoaError(.fileReadCorruptFile)
+                        }
+                        return result
+                    }.value
+                } else if let frame {
+                    let data = try await self.loadFrameData(frame)
+                    cgImage = try await Task.detached(priority: .userInitiated) {
+                        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                              let result = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                            throw CocoaError(.fileReadCorruptFile)
+                        }
+                        return result
+                    }.value
+                } else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+                guard self.frameTextScanRequestID == requestID, !Task.isCancelled else { return }
+                let regions = try await self.recognizeTextFromCGImageForDragStartStillOCR(cgImage)
+                guard self.frameTextScanRequestID == requestID, !Task.isCancelled else { return }
+                if !live, let frame {
+                    // Protection may have changed while decoding or recognizing earlier pixels.
+                    let allowed = try await self.canPublishUnprotectedFrameTextScan(frame)
+                    guard self.frameTextScanRequestID == requestID, !Task.isCancelled else { return }
+                    if !allowed {
+                        self.blockFrameTextScanForProtection(source: source)
+                        return
+                    }
+                }
+                let resultFrameID = live ? Int64(-1) : frame?.frame.id.value ?? -1
+                if !regions.isEmpty {
+                    self.ocrNodesLoadTask?.cancel()
+                    self.ocrStatusPollingTask?.cancel()
+                    self.clearTextSelection()
+                    self.clearHyperlinkMatches()
+                    self.manualScanHasOverlay = true
+                    self.setOCRNodes(regions.enumerated().map { index, region in
+                        OCRNodeWithText(
+                            id: index, frameId: resultFrameID,
+                            x: region.bounds.minX, y: region.bounds.minY,
+                            width: region.bounds.width, height: region.bounds.height, text: region.text
+                        )
+                    })
+                    self.ocrStatus = .completed
+                }
+                self.frameTextScanState = regions.isEmpty ? .empty : .ready
+                self.recordFrameTextScan(source: source, outcome: regions.isEmpty ? "no_text" : "succeeded")
+                Log.recordLatency(
+                    "timeline.manual_ocr.total_ms", valueMs: (CFAbsoluteTimeGetCurrent() - startedAt) * 1000,
+                    category: .ui, summaryEvery: 10, warningThresholdMs: 500, criticalThresholdMs: 1500
+                )
+                // Keep the result legible before returning the button to its normal action.
+                try await Task.sleep(for: .seconds(2), clock: .continuous)
+                guard self.frameTextScanRequestID == requestID else { return }
+                self.frameTextScanState = .idle
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.frameTextScanRequestID == requestID, !Task.isCancelled else { return }
+                self.frameTextScanState = .failed
+                self.recordFrameTextScan(source: source, outcome: "failed")
+                Log.error("[Timeline-OCR] Manual scan failed: \(error)", category: .ui)
+            }
+        }
+    }
+
+    // NSImage is captured once and only read by the background conversion task.
+    private struct FrameTextScanImage: @unchecked Sendable {
+        let image: NSImage
+    }
+
+    private func recordFrameTextScan(source: String, outcome: String) {
+        UIMetricsRecorder.recordDictionary(
+            coordinator: coordinator, type: .timelineTextScan,
+            payload: ["source": source, "outcome": outcome, "live": isInLiveMode]
+        )
+    }
+
+#if DEBUG
+    func waitForFrameTextScan() async {
+        // Await recognition, leaving the brief success feedback visible to assertions.
+        for _ in 0..<1000 where frameTextScanState == .scanning {
+            try? await Task.sleep(for: .milliseconds(10), clock: .continuous)
+        }
+    }
+#endif
 
     /// Reprocess OCR for the current frame (developer tool)
     /// Clears existing OCR data and re-enqueues the frame for processing
@@ -1913,6 +2126,868 @@ public class SimpleTimelineViewModel: ObservableObject {
         pendingFilterCriteria != filterCriteria
     }
 
+    /// Timeline loads should default to focused stream in native multi-display mode.
+    /// Rewind remains visible because it aliases frames as focused.
+    ///
+    /// In pinned mode we intentionally keep a union timeline (do NOT force displayID)
+    /// so scrubbing span is not reduced to the pinned display's sparse frame count.
+    /// The pinned primary view is resolved via carry-forward nearest-frame logic.
+    private func applyingDisplayPolicy(to filters: FilterCriteria?) -> FilterCriteria {
+        var result = filters ?? FilterCriteria()
+        guard isMultiDisplayEnabled || availableDisplayIDs.count > 1 else { return result }
+        if isPrimaryDisplayPinned, primaryDisplayID != 0 {
+            result.displayID = nil
+            result.focusedOnly = nil
+        } else if result.focusedOnly == nil {
+            result.focusedOnly = true
+        }
+        return result
+    }
+
+    private var effectiveTimelineFilters: FilterCriteria {
+        var effective = filterCriteria
+        if isPrimaryDisplayPinned, primaryDisplayID != 0 {
+            // Keep union tape while pinned, otherwise sparse displays collapse timeline length.
+            // Clearing displayID preserves full scrubbing range across active displays.
+            effective.displayID = nil
+            // Show full stream while pinned (not only globally-focused frames).
+            effective.focusedOnly = nil
+        } else if isMultiDisplayEnabled, effective.focusedOnly == nil {
+            // Default tape remains focused stream only in active multi-display mode.
+            effective.focusedOnly = true
+        }
+        return effective
+    }
+
+    // MARK: - Multi-Display State (PIP for secondary displays)
+
+    /// Display IDs that have frames in the current time range
+    @Published public var availableDisplayIDs: [UInt32] = []
+
+    /// The display ID currently shown fullscreen.
+    /// Default: follows active display for current segment.
+    /// Override: per-segment swap or global pin.
+    @Published public var primaryDisplayID: UInt32 = 0
+
+    /// Whether primary display selection is pinned by user swap (persistent until changed).
+    @Published public var isPrimaryDisplayPinned: Bool = false
+
+    /// Resolve pixels and every frame-scoped action together. The tape keeps its
+    /// union timestamp; a sparse pinned display may carry an older frame forward.
+    @Published private var pinnedPrimaryFrame: TimelineFrame?
+    private var pinnedPrimaryAnchorID: FrameID?
+    private var pinnedPrimaryResolutionGeneration: UInt64 = 0
+
+    private func invalidatePinnedPrimaryFrame() {
+        presentationWorkGeneration &+= 1
+        pinnedPrimaryResolutionGeneration &+= 1
+        pinnedPrimaryFrame = nil
+        pinnedPrimaryAnchorID = nil
+        resetFrameTextScan()
+        cancelPresentationOverlayTasks()
+        cancelForegroundFrameLoad(reason: "primary display changed")
+        clearCurrentFrameOverlayPresentation()
+        clearCurrentImagePresentation()
+        clearWaitingFallbackImage()
+    }
+
+    private func resolvePinnedPrimaryFrame() async {
+        guard isPrimaryDisplayPinned, let anchor = currentTapeFrame else { return }
+        let displayID = primaryDisplayID
+        guard anchor.frame.metadata.displayID != displayID else { return }
+        let generation = pinnedPrimaryResolutionGeneration
+        let resolved: FrameWithVideoInfo?
+        #if DEBUG
+        if let lookup = test_frameOverlayLoadHooks.getNearestDisplayFrame {
+            resolved = try? await lookup(displayID, anchor.frame.timestamp)
+        } else {
+            resolved = try? await coordinator.getNearestFrame(displayID: displayID, before: anchor.frame.timestamp)
+        }
+        #else
+        resolved = try? await coordinator.getNearestFrame(displayID: displayID, before: anchor.frame.timestamp)
+        #endif
+        guard !Task.isCancelled, generation == pinnedPrimaryResolutionGeneration,
+              isPrimaryDisplayPinned, primaryDisplayID == displayID,
+              currentTapeFrame?.frame.id == anchor.frame.id else { return }
+        let next = resolved.flatMap { deletedFrameIDs.contains($0.frame.id) ? nil : TimelineFrame(frameWithVideoInfo: $0) }
+        let changed = pinnedPrimaryAnchorID != anchor.frame.id || pinnedPrimaryFrame != next
+        pinnedPrimaryAnchorID = anchor.frame.id
+        pinnedPrimaryFrame = next
+        if changed {
+            resetFrameTextScan()
+            cancelPresentationOverlayTasks()
+            clearCurrentFrameOverlayPresentation()
+            prepareCurrentFramePresentationState(for: next, previousTimelineFrame: nil)
+            loadImageIfNeeded()
+        }
+    }
+
+    /// Secondary display frames for PIP overlay (one per non-primary display)
+    @Published public var secondaryDisplayFrames: [(displayID: UInt32, videoInfo: FrameVideoInfo?)] = []
+
+    /// Persisted display names loaded from database (fallback when display is currently disconnected).
+    private var persistedDisplayNames: [UInt32: String] = [:]
+
+    /// Signature for the in-memory PIP cache over the current loaded timeline window.
+    private struct PIPDisplayCacheSignature: Equatable {
+        let rangeStartMs: Int64
+        let rangeEndMs: Int64
+        let displayIDs: [UInt32]
+    }
+
+    /// Cached per-display frame stream for PIP carry-forward.
+    private struct PIPDisplayCacheEntry {
+        /// Frames inside the current loaded window, sorted ascending by timestamp.
+        let frames: [FrameWithVideoInfo]
+        /// Seed frame before window start for carry-forward.
+        let frameBeforeWindow: FrameWithVideoInfo?
+        /// True when the range query hit the configured limit.
+        let isTruncated: Bool
+        /// True when the build failed and runtime fallback should be used.
+        let buildFailed: Bool
+    }
+
+    /// Full in-memory cache for all active displays over the loaded window.
+    private struct PIPDisplayFrameCache {
+        let signature: PIPDisplayCacheSignature
+        let rangeStart: Date
+        let rangeEnd: Date
+        let entriesByDisplay: [UInt32: PIPDisplayCacheEntry]
+    }
+
+    /// Result of resolving a display frame from cache.
+    private struct PIPDisplayResolution {
+        let videoInfo: FrameVideoInfo?
+        /// If true, caller should fallback to DB nearest-frame query for correctness.
+        let needsFallbackQuery: Bool
+    }
+
+    /// Whether multi-display recording is enabled (read from settings)
+    private var isMultiDisplayEnabled: Bool {
+        UserDefaults(suiteName: AppPaths.settingsSuiteName)?.bool(forKey: "recordAllDisplays") ?? false
+    }
+
+    /// Last observed multi-display setting value. Used to detect runtime flips while timeline is cached.
+    private var lastKnownMultiDisplayEnabled: Bool
+
+    /// Lower bound for per-display cache build query size.
+    private static let pipPerDisplayQueryMinLimit = WindowConfig.maxFrames
+
+    /// Upper bound for per-display cache build query size.
+    private static let pipPerDisplayQueryMaxLimit = 5_000
+
+    /// Capture cadence estimate used to size cache build queries.
+    private static let pipCaptureIntervalEstimateSeconds: TimeInterval = 2.0
+
+    /// Safety buffer appended to estimated per-display query size.
+    private static let pipPerDisplayQuerySafetyBuffer = 120
+
+    /// A frame is display-identifiable when native multi-display metadata resolved a non-zero display ID.
+    /// Rewind frames are exempt because that source does not carry per-display metadata.
+    private func hasIdentifiableDisplay(_ frame: FrameReference) -> Bool {
+        guard isMultiDisplayEnabled, frame.source == .native else { return true }
+        return frame.metadata.displayID != 0
+    }
+
+    /// Drop native payload rows that do not map to a concrete display in multi-display mode.
+    private func filterTimelinePayloadsWithoutIdentifiableDisplay(
+        _ payloads: [TimelineFramePayload],
+        context: String
+    ) -> [TimelineFramePayload] {
+        let filtered = payloads.filter { hasIdentifiableDisplay($0.frame) }
+        let droppedCount = payloads.count - filtered.count
+        if droppedCount > 0 {
+            Log.warning(
+                "[MultiDisplay] Dropped \(droppedCount) timeline payload(s) without identifiable display in \(context)",
+                category: .ui
+            )
+        }
+        return filtered
+    }
+
+    /// Convert one-query timeline payloads into view-model timeline frames.
+    /// Secondary display payloads are already attached in each payload row.
+    private func makeTimelineFrames(
+        from payloads: [TimelineFramePayload],
+        reverseOrder: Bool = false,
+        context: String
+    ) async -> [TimelineFrame] {
+        let filtered = filterTimelinePayloadsWithoutIdentifiableDisplay(payloads, context: context)
+        let ordered = reverseOrder ? Array(filtered.reversed()) : filtered
+
+        guard !ordered.isEmpty else { return [] }
+
+        return ordered.map {
+            TimelineFrame(
+                frame: $0.frame,
+                videoInfo: $0.videoInfo,
+                processingStatus: $0.processingStatus,
+                secondaryFrames: $0.secondaryFrames
+            )
+        }
+    }
+
+    /// Remove unknown/null display IDs from multi-display UI state.
+    private func filterIdentifiableDisplayIDs(_ displayIDs: [UInt32], context: String) -> [UInt32] {
+        let filtered = displayIDs.filter { $0 != 0 }
+        let droppedCount = displayIDs.count - filtered.count
+        if droppedCount > 0 {
+            Log.warning(
+                "[MultiDisplay] Dropped \(droppedCount) unknown display ID(s) in \(context)",
+                category: .ui
+            )
+        }
+        return filtered
+    }
+
+    /// Current primary display label for UI badges/buttons.
+    public var primaryDisplayLabel: String {
+        displayLabel(for: primaryDisplayID)
+    }
+
+    /// Resolve which display should be shown in the primary area.
+    /// Priority:
+    /// 1) pinned display (global)
+    /// 2) active display from current frame segment
+    /// 3) first available display fallback
+    private func resolvePrimaryDisplayID(for frame: FrameReference?, displayIDs: [UInt32]? = nil) -> UInt32? {
+        let available = displayIDs ?? availableDisplayIDs
+
+        func isAvailable(_ id: UInt32) -> Bool {
+            available.isEmpty || available.contains(id)
+        }
+
+        // User pin is authoritative. Do not auto-remap pinned primary to another
+        // display just because the currently loaded window doesn't include it yet.
+        if isPrimaryDisplayPinned, primaryDisplayID != 0 {
+            return primaryDisplayID
+        }
+
+        if let activeDisplay = frame?.metadata.displayID, activeDisplay != 0, isAvailable(activeDisplay) {
+            return activeDisplay
+        }
+
+        if let first = available.first {
+            return first
+        }
+
+        return primaryDisplayID != 0 ? primaryDisplayID : nil
+    }
+
+    /// Apply resolved primary display selection for current timeline position.
+    private func syncPrimaryDisplaySelection() {
+        guard let resolved = resolvePrimaryDisplayID(for: currentTapeFrame?.frame) else { return }
+        if primaryDisplayID != resolved {
+            primaryDisplayID = resolved
+        }
+    }
+
+    /// Reload the timeline tape after display policy changes (pin/unpin).
+    /// Keeps user near current context when possible.
+    private func reloadTimelineForDisplayPolicyChange() {
+        let anchorTimestamp = currentTimestamp
+        Task { @MainActor in
+            if let anchorTimestamp {
+                await reloadFramesAroundTimestamp(anchorTimestamp)
+            } else {
+                await loadMostRecentFrame()
+            }
+            await updateMultiDisplayState()
+        }
+    }
+
+    /// Pin a specific display globally across the timeline.
+    private func recordMultiDisplayAction(_ action: String) {
+        Task {
+            try? await coordinator.recordMetricEvent(
+                metricType: .multiDisplayAction,
+                metadata: "{\"action\":\"\(action)\"}"
+            )
+        }
+    }
+
+    public func swapToDisplay(_ displayID: UInt32, preferredVideoInfo: FrameVideoInfo? = nil) {
+        recordMultiDisplayAction("switch")
+        guard displayID != 0 else { return }
+        let oldPrimary = primaryDisplayID
+        let wasPinned = isPrimaryDisplayPinned
+        primaryDisplayID = displayID
+        isPrimaryDisplayPinned = true
+        presentTimelineHUDToast(message: "Pinned \(displayLabel(for: displayID))")
+
+        invalidatePinnedPrimaryFrame()
+
+        Log.info(
+            "[MultiDisplay] Pinned display globally: \(oldPrimary) -> \(displayID), wasPinned=\(wasPinned)",
+            category: .ui
+        )
+        reloadTimelineForDisplayPolicyChange()
+    }
+
+    /// Pin the currently shown display globally.
+    /// Kept as a compatibility wrapper for existing UI call sites.
+    public func pinCurrentDisplayAcrossSegments() {
+        guard primaryDisplayID != 0 else { return }
+        swapToDisplay(primaryDisplayID, preferredVideoInfo: currentVideoInfo)
+    }
+
+    /// Pin a specific display globally.
+    /// Kept as a compatibility wrapper for existing UI call sites.
+    public func pinDisplayAcrossSegments(_ displayID: UInt32) {
+        recordMultiDisplayAction("pin")
+        swapToDisplay(displayID)
+    }
+
+    /// Remove global pin and return to active display mode.
+    public func unpinPrimaryDisplay() {
+        recordMultiDisplayAction("unpin")
+        guard isPrimaryDisplayPinned else { return }
+        isPrimaryDisplayPinned = false
+        invalidatePinnedPrimaryFrame()
+        syncPrimaryDisplaySelection()
+        presentTimelineHUDToast(message: "Showing Active Display")
+        Log.info("[MultiDisplay] Unpinned primary display; returning to active display mode", category: .ui)
+        reloadTimelineForDisplayPolicyChange()
+    }
+
+    /// Show a global top-center HUD toast and auto-dismiss shortly after.
+    public func presentTimelineHUDToast(message: String, duration: TimeInterval = 1.4) {
+        timelineHUDToastDismissTask?.cancel()
+
+        timelineHUDToastMessage = message
+        withAnimation(.easeInOut(duration: 0.35)) {
+            showTimelineHUDToast = true
+        }
+
+        timelineHUDToastDismissTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(for: .seconds(max(duration, 0)), clock: .continuous)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.45)) {
+                self.showTimelineHUDToast = false
+            }
+            // Keep the view mounted through fade-out, then clear message.
+            try? await Task.sleep(for: .milliseconds(500), clock: .continuous)
+            guard !Task.isCancelled else { return }
+            if !self.showTimelineHUDToast {
+                self.timelineHUDToastMessage = nil
+            }
+        }
+    }
+
+    /// Update primary override + secondary display frames for the current timestamp (PIP carry-forward).
+    func updateSecondaryDisplayFrames() async {
+        let anchorID = currentTapeFrame?.frame.id
+        let generation = pinnedPrimaryResolutionGeneration
+        await resolvePinnedPrimaryFrame()
+        guard !Task.isCancelled, currentTapeFrame?.frame.id == anchorID,
+              pinnedPrimaryResolutionGeneration == generation else { return }
+        guard availableDisplayIDs.count > 1 else {
+            secondaryDisplayFrames = []
+            clearPIPDisplayFrameCache()
+            return
+        }
+
+        guard let timestamp = currentTapeFrame?.frame.timestamp else {
+            secondaryDisplayFrames = []
+            return
+        }
+
+        syncPrimaryDisplaySelection()
+        let effectivePrimaryDisplayID = primaryDisplayID
+        let allDisplayIDs = availableDisplayIDs.sorted()
+        let connectedDisplayIDs: Set<UInt32>
+        do {
+            connectedDisplayIDs = Set(try await coordinator.getConnectedDisplayIDs(at: timestamp))
+        } catch {
+            Log.error("[MultiDisplay] Failed to resolve connected displays at \(timestamp): \(error)", category: .ui)
+            connectedDisplayIDs = Set(allDisplayIDs)
+        }
+
+        let displayIDs = allDisplayIDs.filter { displayID in
+            // Fallback behavior: if no display segments exist yet, use all displays found in frame data.
+            if connectedDisplayIDs.isEmpty {
+                return true
+            }
+            // Always keep the effective primary display to avoid blank primary playback if metadata lags.
+            return connectedDisplayIDs.contains(displayID) || displayID == effectivePrimaryDisplayID
+        }
+
+        if displayIDs.count <= 1 {
+            secondaryDisplayFrames = []
+            clearPIPDisplayFrameCache()
+            return
+        }
+
+        let cacheSignature = makePIPDisplayCacheSignature(displayIDs: displayIDs)
+
+        if let signature = cacheSignature {
+            schedulePIPDisplayFrameCacheBuildIfNeeded(signature: signature)
+        }
+
+        var resolvedByDisplay: [UInt32: PIPDisplayResolution] = [:]
+        var displaysNeedingDBLookup = Set(displayIDs)
+
+        if let signature = cacheSignature,
+           let cache = pipDisplayFrameCache,
+           cache.signature == signature {
+            for displayID in displayIDs {
+                let resolution = resolvePIPDisplayVideoInfo(
+                    displayID: displayID,
+                    at: timestamp,
+                    cache: cache
+                )
+                if resolution.needsFallbackQuery {
+                    continue
+                }
+                resolvedByDisplay[displayID] = resolution
+                displaysNeedingDBLookup.remove(displayID)
+            }
+        }
+
+        if !displaysNeedingDBLookup.isEmpty {
+            let fallbackOrder = displayIDs.filter { displaysNeedingDBLookup.contains($0) }
+            let fallbackResults = await fetchNearestVideoInfoForDisplays(
+                fallbackOrder,
+                before: timestamp
+            )
+            for displayID in fallbackOrder {
+                resolvedByDisplay[displayID] = fallbackResults[displayID] ??
+                    PIPDisplayResolution(videoInfo: nil, needsFallbackQuery: false)
+            }
+        }
+
+        var newSecondaryFrames: [(displayID: UInt32, videoInfo: FrameVideoInfo?)] = []
+
+        for displayID in displayIDs {
+            let videoInfo = resolvedByDisplay[displayID]?.videoInfo
+
+            if displayID == effectivePrimaryDisplayID {
+                continue
+            } else {
+                newSecondaryFrames.append((displayID: displayID, videoInfo: videoInfo))
+            }
+        }
+
+        guard !Task.isCancelled, currentTapeFrame?.frame.id == anchorID,
+              pinnedPrimaryResolutionGeneration == generation else { return }
+        secondaryDisplayFrames = newSecondaryFrames
+    }
+
+    /// Build a compact signature for the currently loaded timeline window + active displays.
+    private func makePIPDisplayCacheSignature(displayIDs: [UInt32]) -> PIPDisplayCacheSignature? {
+        guard let rangeStart = oldestLoadedTimestamp, let rangeEnd = newestLoadedTimestamp else {
+            return nil
+        }
+
+        return PIPDisplayCacheSignature(
+            rangeStartMs: Int64((rangeStart.timeIntervalSince1970 * 1000).rounded()),
+            rangeEndMs: Int64((rangeEnd.timeIntervalSince1970 * 1000).rounded()),
+            displayIDs: displayIDs.sorted()
+        )
+    }
+
+    /// Estimate a per-display query limit for building the in-memory PIP cache.
+    private func estimatePIPPerDisplayQueryLimit(rangeStart: Date, rangeEnd: Date) -> Int {
+        let durationSeconds = max(0, rangeEnd.timeIntervalSince(rangeStart))
+        let estimatedFrames = Int(ceil(durationSeconds / Self.pipCaptureIntervalEstimateSeconds))
+        let baseLimit = max(
+            Self.pipPerDisplayQueryMinLimit,
+            estimatedFrames + Self.pipPerDisplayQuerySafetyBuffer
+        )
+        return min(baseLimit, Self.pipPerDisplayQueryMaxLimit)
+    }
+
+    /// Start a background cache build if we don't already have a valid one for this signature.
+    private func schedulePIPDisplayFrameCacheBuildIfNeeded(signature: PIPDisplayCacheSignature) {
+        if pipDisplayFrameCache?.signature == signature {
+            return
+        }
+
+        if pipDisplayFrameCacheBuildSignature == signature {
+            return
+        }
+
+        pipDisplayFrameCacheBuildTask?.cancel()
+        pipDisplayFrameCacheBuildSignature = signature
+
+        pipDisplayFrameCacheBuildTask = Task { [weak self] in
+            guard let self else { return }
+
+            let cache = await self.buildPIPDisplayFrameCache(for: signature)
+            guard !Task.isCancelled else { return }
+
+            guard self.pipDisplayFrameCacheBuildSignature == signature else { return }
+
+            self.pipDisplayFrameCache = cache
+            self.pipDisplayFrameCacheBuildTask = nil
+            self.pipDisplayFrameCacheBuildSignature = nil
+
+            // Apply freshly built cache on the next coalesced update.
+            self.schedulePIPUpdate()
+        }
+    }
+
+    /// Build per-display frame streams for the loaded window so scrubbing can resolve in-memory.
+    private func buildPIPDisplayFrameCache(for signature: PIPDisplayCacheSignature) async -> PIPDisplayFrameCache {
+        let rangeStart = Date(timeIntervalSince1970: Double(signature.rangeStartMs) / 1000.0)
+        let rangeEnd = Date(timeIntervalSince1970: Double(signature.rangeEndMs) / 1000.0)
+        let perDisplayLimit = estimatePIPPerDisplayQueryLimit(rangeStart: rangeStart, rangeEnd: rangeEnd)
+
+        typealias BuildResult = (
+            displayID: UInt32,
+            frames: [FrameWithVideoInfo],
+            frameBeforeWindow: FrameWithVideoInfo?,
+            isTruncated: Bool,
+            buildFailed: Bool,
+            errorDescription: String?
+        )
+
+        let coordinator = self.coordinator
+        let buildResults = await withTaskGroup(
+            of: BuildResult.self,
+            returning: [UInt32: BuildResult].self
+        ) { group in
+            for displayID in signature.displayIDs {
+                group.addTask { [coordinator] in
+                    do {
+                        let displayFilter = FilterCriteria(
+                            selectedApps: nil,
+                            appFilterMode: .include,
+                            selectedSources: Set([.native]),
+                            hiddenFilter: .showAll,
+                            selectedTags: nil,
+                            tagFilterMode: .include,
+                            windowNameFilter: nil,
+                            browserUrlFilter: nil,
+                            startDate: nil,
+                            endDate: nil,
+                            displayID: displayID,
+                            focusedOnly: nil
+                        )
+
+                        let framesInRange = try await coordinator.getFramesWithVideoInfo(
+                            from: rangeStart,
+                            to: rangeEnd,
+                            limit: perDisplayLimit,
+                            filters: displayFilter
+                        ).sorted { $0.frame.timestamp < $1.frame.timestamp }
+
+                        let frameBeforeWindow = try? await coordinator.getNearestFrame(
+                            displayID: displayID,
+                            before: rangeStart
+                        )
+
+                        return (
+                            displayID: displayID,
+                            frames: framesInRange,
+                            frameBeforeWindow: frameBeforeWindow,
+                            isTruncated: framesInRange.count >= perDisplayLimit,
+                            buildFailed: false,
+                            errorDescription: nil
+                        )
+                    } catch {
+                        return (
+                            displayID: displayID,
+                            frames: [],
+                            frameBeforeWindow: nil,
+                            isTruncated: false,
+                            buildFailed: true,
+                            errorDescription: String(describing: error)
+                        )
+                    }
+                }
+            }
+
+            var results: [UInt32: BuildResult] = [:]
+            for await result in group {
+                results[result.displayID] = result
+            }
+            return results
+        }
+
+        var entriesByDisplay: [UInt32: PIPDisplayCacheEntry] = [:]
+        for displayID in signature.displayIDs {
+            if let result = buildResults[displayID] {
+                if let errorDescription = result.errorDescription {
+                    Log.error(
+                        "[MultiDisplay] Failed to build PIP cache for display \(displayID): \(errorDescription)",
+                        category: .ui
+                    )
+                }
+
+                entriesByDisplay[displayID] = PIPDisplayCacheEntry(
+                    frames: result.frames,
+                    frameBeforeWindow: result.frameBeforeWindow,
+                    isTruncated: result.isTruncated,
+                    buildFailed: result.buildFailed
+                )
+            } else {
+                entriesByDisplay[displayID] = PIPDisplayCacheEntry(
+                    frames: [],
+                    frameBeforeWindow: nil,
+                    isTruncated: false,
+                    buildFailed: true
+                )
+            }
+        }
+
+        if Self.isVerboseTimelineLoggingEnabled {
+            let totalCachedFrames = entriesByDisplay.values.reduce(0) { $0 + $1.frames.count }
+            Log.debug(
+                "[MultiDisplay] Built PIP cache: displays=\(signature.displayIDs.count), totalFrames=\(totalCachedFrames), range=\(rangeStart)→\(rangeEnd)",
+                category: .ui
+            )
+        }
+
+        return PIPDisplayFrameCache(
+            signature: signature,
+            rangeStart: rangeStart,
+            rangeEnd: rangeEnd,
+            entriesByDisplay: entriesByDisplay
+        )
+    }
+
+    /// Resolve a display's carry-forward frame from the in-memory cache.
+    private func resolvePIPDisplayVideoInfo(
+        displayID: UInt32,
+        at timestamp: Date,
+        cache: PIPDisplayFrameCache
+    ) -> PIPDisplayResolution {
+        guard let entry = cache.entriesByDisplay[displayID] else {
+            return PIPDisplayResolution(videoInfo: nil, needsFallbackQuery: true)
+        }
+
+        if entry.buildFailed {
+            return PIPDisplayResolution(videoInfo: nil, needsFallbackQuery: true)
+        }
+
+        let frames = entry.frames
+        guard !frames.isEmpty else {
+            return PIPDisplayResolution(
+                videoInfo: entry.frameBeforeWindow?.videoInfo,
+                needsFallbackQuery: false
+            )
+        }
+
+        if timestamp < frames[0].frame.timestamp {
+            return PIPDisplayResolution(
+                videoInfo: entry.frameBeforeWindow?.videoInfo,
+                needsFallbackQuery: false
+            )
+        }
+
+        // Upper-bound binary search for the last frame with timestamp <= current timestamp.
+        var low = 0
+        var high = frames.count
+        while low < high {
+            let mid = (low + high) / 2
+            if frames[mid].frame.timestamp <= timestamp {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+
+        let resolvedIndex = max(0, low - 1)
+        let resolvedVideoInfo = frames[resolvedIndex].videoInfo
+        let isAtTail = resolvedIndex == frames.count - 1
+        let needsFallbackQuery = isAtTail && entry.isTruncated && timestamp < cache.rangeEnd
+
+        return PIPDisplayResolution(
+            videoInfo: resolvedVideoInfo,
+            needsFallbackQuery: needsFallbackQuery
+        )
+    }
+
+    /// Fallback path: fetch nearest frame per display directly from the DB.
+    private func fetchNearestVideoInfoForDisplays(
+        _ displayIDs: [UInt32],
+        before timestamp: Date
+    ) async -> [UInt32: PIPDisplayResolution] {
+        typealias SecondaryFetchResult = (displayID: UInt32, videoInfo: FrameVideoInfo?, errorDescription: String?)
+        let coordinator = self.coordinator
+        let fetchResults = await withTaskGroup(
+            of: SecondaryFetchResult.self,
+            returning: [UInt32: SecondaryFetchResult].self
+        ) { group in
+            for displayID in displayIDs {
+                group.addTask { [coordinator] in
+                    do {
+                        let nearestFrame = try await coordinator.getNearestFrame(
+                            displayID: displayID,
+                            before: timestamp
+                        )
+                        return (displayID: displayID, videoInfo: nearestFrame?.videoInfo, errorDescription: nil)
+                    } catch {
+                        return (
+                            displayID: displayID,
+                            videoInfo: nil,
+                            errorDescription: String(describing: error)
+                        )
+                    }
+                }
+            }
+
+            var results: [UInt32: SecondaryFetchResult] = [:]
+            for await result in group {
+                results[result.displayID] = result
+            }
+            return results
+        }
+
+        var resolved: [UInt32: PIPDisplayResolution] = [:]
+        for displayID in displayIDs {
+            guard let result = fetchResults[displayID] else {
+                resolved[displayID] = PIPDisplayResolution(videoInfo: nil, needsFallbackQuery: false)
+                continue
+            }
+
+            if let errorDescription = result.errorDescription {
+                Log.error(
+                    "[MultiDisplay] Failed to get nearest frame for display \(displayID): \(errorDescription)",
+                    category: .ui
+                )
+            }
+
+            resolved[displayID] = PIPDisplayResolution(
+                videoInfo: result.videoInfo,
+                needsFallbackQuery: false
+            )
+        }
+
+        return resolved
+    }
+
+    /// Clear PIP cache state (called when multi-display mode/window state changes).
+    private func clearPIPDisplayFrameCache() {
+        pinnedPrimaryResolutionGeneration &+= 1
+        secondaryDisplayFrames = []
+        pipDisplayFrameCacheBuildTask?.cancel()
+        pipDisplayFrameCacheBuildTask = nil
+        pipDisplayFrameCacheBuildSignature = nil
+        pipDisplayFrameCache = nil
+    }
+
+    /// Discover which displays are active in the loaded timeline range and auto-set primary.
+    /// This is data-driven from stored frames and should not depend on current capture settings.
+    func updateMultiDisplayState() async {
+        guard let oldest = oldestLoadedTimestamp, let newest = newestLoadedTimestamp else {
+            return
+        }
+
+        do {
+            let displays = try await coordinator.getDistinctDisplaysWithNames(from: oldest, to: newest)
+            let rawDisplayIDs = displays.map(\.displayID)
+            let displayIDs = filterIdentifiableDisplayIDs(rawDisplayIDs, context: "updateMultiDisplayState")
+            availableDisplayIDs = displayIDs
+            persistedDisplayNames = Dictionary(
+                uniqueKeysWithValues: displays.compactMap { entry in
+                    guard displayIDs.contains(entry.displayID),
+                          let name = entry.displayName,
+                          !name.isEmpty else { return nil }
+                    return (entry.displayID, name)
+                }
+            )
+
+            if displayIDs.count <= 1 {
+                secondaryDisplayFrames = []
+                clearPIPDisplayFrameCache()
+                // Keep explicit pin stable; only auto-select when unpinned.
+                if !isPrimaryDisplayPinned {
+                    if let onlyDisplay = displayIDs.first {
+                        primaryDisplayID = onlyDisplay
+                    } else {
+                        primaryDisplayID = 0
+                    }
+                }
+                return
+            }
+
+            syncPrimaryDisplaySelection()
+            await updateSecondaryDisplayFrames()
+        } catch {
+            Log.error("[MultiDisplay] Failed to update display state: \(error)", category: .ui)
+        }
+    }
+
+    /// User-facing display label with stable ordinal ordering.
+    public func displayLabel(for displayID: UInt32) -> String {
+        if let namedLabel = resolvedDisplayName(for: displayID) {
+            return namedLabel
+        }
+        if let persisted = persistedDisplayNames[displayID], !persisted.isEmpty {
+            return persisted
+        }
+
+        let sortedDisplays = availableDisplayIDs.sorted()
+        if let index = sortedDisplays.firstIndex(of: displayID) {
+            return "Display \(index + 1)"
+        }
+        return "Display"
+    }
+
+    /// Resolve a display label from NSScreen metadata, disambiguating duplicate monitor names.
+    private func resolvedDisplayName(for displayID: UInt32) -> String? {
+        let namedDisplays: [(displayID: UInt32, name: String)] = availableDisplayIDs.compactMap { id in
+            guard let name = systemDisplayName(for: id) else { return nil }
+            return (displayID: id, name: name)
+        }
+
+        guard !namedDisplays.isEmpty else { return nil }
+
+        let groupedByName = Dictionary(grouping: namedDisplays, by: { $0.name })
+        guard let entry = namedDisplays.first(where: { $0.displayID == displayID }) else {
+            return nil
+        }
+
+        guard let group = groupedByName[entry.name], group.count > 1 else {
+            return entry.name
+        }
+
+        let sortedIDs = group.map(\.displayID).sorted()
+        guard let duplicateIndex = sortedIDs.firstIndex(of: displayID) else {
+            return entry.name
+        }
+
+        return "\(entry.name) \(duplicateIndex + 1)"
+    }
+
+    /// System-provided display name for a CGDirectDisplayID when available.
+    private func systemDisplayName(for displayID: UInt32) -> String? {
+        for screen in NSScreen.screens {
+            guard
+                let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                screenNumber.uint32Value == displayID
+            else {
+                continue
+            }
+
+            let trimmed = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+
+            // For built-in displays, prefer the user's configured computer name.
+            if CGDisplayIsBuiltin(CGDirectDisplayID(displayID)) != 0 {
+                return computerDisplayName() ?? trimmed
+            }
+
+            return trimmed
+        }
+
+        return nil
+    }
+
+    /// User-assigned Mac name from system settings (used for the built-in display label).
+    private func computerDisplayName() -> String? {
+        guard
+            let rawName = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !rawName.isEmpty
+        else {
+            return nil
+        }
+        return rawName
+    }
+
     // MARK: - Peek Mode State (view full timeline context while filtered)
 
     /// Complete timeline state snapshot for returning from peek mode
@@ -1975,10 +3050,22 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     // MARK: - Derived Properties (computed from currentIndex)
 
-    /// Current timeline frame (frame + video info) - derived from currentIndex
-    public var currentTimelineFrame: TimelineFrame? {
+    /// Union-tape anchor for navigation and pagination, independent of a pinned display.
+    public var currentTapeFrame: TimelineFrame? {
         guard currentIndex >= 0 && currentIndex < frames.count else { return nil }
         return frames[currentIndex]
+    }
+
+    /// The frame actually displayed, including its metadata, OCR identity and video.
+    /// While a different pinned display is resolving, expose no actionable frame.
+    public var currentTimelineFrame: TimelineFrame? {
+        guard let anchor = currentTapeFrame else { return nil }
+        guard isPrimaryDisplayPinned, primaryDisplayID != 0,
+              anchor.frame.metadata.displayID != primaryDisplayID else { return anchor }
+        guard pinnedPrimaryAnchorID == anchor.frame.id,
+              pinnedPrimaryFrame?.frame.metadata.displayID == primaryDisplayID,
+              let frameID = pinnedPrimaryFrame?.frame.id, !deletedFrameIDs.contains(frameID) else { return nil }
+        return pinnedPrimaryFrame
     }
 
     /// Current frame reference - derived from currentIndex
@@ -2119,9 +3206,15 @@ public class SimpleTimelineViewModel: ObservableObject {
         return info
     }
 
-    /// Current timestamp - ALWAYS derived from the current frame
+    /// Video info currently shown in the primary/fullscreen area.
+    /// Uses pinned override when display is pinned; otherwise follows active timeline frame.
+    public var displayedPrimaryVideoInfo: FrameVideoInfo? {
+        currentVideoInfo
+    }
+
+    /// Scrub timestamp comes from the tape, even when a sparse display carries forward.
     public var currentTimestamp: Date? {
-        currentTimelineFrame?.frame.timestamp
+        currentTapeFrame?.frame.timestamp
     }
 
     // MARK: - Computed Properties for Timeline Tape
@@ -2303,6 +3396,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     deinit {
+        frameTextScanTask?.cancel()
         commentSearchTask?.cancel()
         blockCommentsLoadTask?.cancel()
         tapeIndicatorRefreshTask?.cancel()
@@ -2378,24 +3472,11 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     /// Disk-backed timeline frame buffer metadata (payload bytes are stored in Library/Caches).
-    private var diskFrameBufferIndex: [FrameID: DiskFrameBufferEntry] = [:] {
-        didSet {
-            let oldCount = oldValue.count
-            let newCount = diskFrameBufferIndex.count
-            diskFrameBufferBytes = diskFrameBufferIndex.values.reduce(into: Int64(0)) { total, entry in
-                total += entry.sizeBytes
-            }
-            if oldCount != newCount {
-                if Self.isVerboseTimelineLoggingEnabled {
-                    Log.debug(
-                        "[Memory] diskFrameBuffer changed: \(oldCount) → \(newCount) frames (\(Self.formatBytes(diskFrameBufferBytes)))",
-                        category: .ui
-                    )
-                }
-            }
-        }
-    }
-    private var diskFrameBufferBytes: Int64 = 0
+    private var diskFrameBufferIndex = ByteCountedCacheIndex<FrameID, DiskFrameBufferEntry>(cost: { $0.sizeBytes })
+    private var diskFrameBufferBytes: Int64 { diskFrameBufferIndex.totalBytes }
+    private var diskFrameBufferGeneration: UInt64 = 0
+    private let diskFrameBufferEpoch = PreviewCacheEpoch()
+    private var diskFrameBufferEntryEpochs = PreviewCacheEntryEpochs<FrameID>()
     private var diskFrameBufferAccessSequence: UInt64 = 0
     private let diskFrameBufferDirectoryURL: URL
 
@@ -2480,6 +3561,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     private static func makeInMemoryJPEGFrameCache() -> NSCache<NSNumber, NSData> {
         let cache = NSCache<NSNumber, NSData>()
         cache.countLimit = inMemoryJPEGFrameCacheCountLimit
+        cache.totalCostLimit = 64 * 1024 * 1024
         return cache
     }
 
@@ -2600,7 +3682,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// File path for cached Rewind app bundle IDs used by the timeline filter.
     nonisolated static var cachedRewindAppBundleIDsPath: URL {
-        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let cacheDir = AppPaths.cacheDirectory
         return cacheDir.appendingPathComponent("timeline_rewind_app_bundle_ids.json")
     }
 
@@ -2641,6 +3723,27 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Time threshold (in seconds) for considering playhead as "stopped"
     private static let stoppedThresholdSeconds: TimeInterval = 0.35
 
+    /// Debounce task for PIP secondary display frame updates
+    private var pipUpdateTask: Task<Void, Never>?
+
+    /// In-memory carry-forward cache for secondary display PIP frames.
+    private var pipDisplayFrameCache: PIPDisplayFrameCache?
+
+    /// Cache build task (kept separate from scrub update task so it can complete).
+    private var pipDisplayFrameCacheBuildTask: Task<Void, Never>?
+
+    /// Signature currently being built for the PIP cache.
+    private var pipDisplayFrameCacheBuildSignature: PIPDisplayCacheSignature?
+
+    /// Coalesce rapid navigation into latest-only PIP refresh (no artificial delay).
+    private func schedulePIPUpdate() {
+        pipUpdateTask?.cancel()
+        pipUpdateTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            await self?.updateSecondaryDisplayFrames()
+        }
+    }
+
     // MARK: - Dependencies
 
     private let coordinator: AppCoordinator
@@ -2673,12 +3776,14 @@ public class SimpleTimelineViewModel: ObservableObject {
         var getFrameWithVideoInfoByID: ((FrameID) async throws -> FrameWithVideoInfo?)?
     }
     struct FrameOverlayLoadTestHooks {
+        var getNearestDisplayFrame: ((UInt32, Date) async throws -> FrameWithVideoInfo?)?
         var getURLBoundingBox: ((Date, FrameSource) async throws -> URLBoundingBox?)?
         var getOCRStatus: ((FrameID) async throws -> OCRProcessingStatus)?
         var getAllOCRNodes: ((FrameID, FrameSource) async throws -> [OCRNodeWithText])?
     }
     struct DragStartStillOCRTestHooks {
         var recognizeTextFromCGImage: ((CGImage) async throws -> [TextRegion])?
+        var phraseProtectionEnabled: (() -> Bool)?
     }
     struct BlockCommentsTestHooks {
         var getCommentsForSegments: (([SegmentID]) async throws -> [AppCoordinator.LinkedSegmentComment])?
@@ -2719,6 +3824,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
+        self.lastKnownMultiDisplayEnabled = UserDefaults(suiteName: AppPaths.settingsSuiteName)?.bool(forKey: "recordAllDisplays") ?? false
         self.diskFrameBufferDirectoryURL = Self.defaultDiskFrameBufferDirectoryURL()
 
         // Restore search overlay visibility from last session
@@ -2734,6 +3840,46 @@ public class SimpleTimelineViewModel: ObservableObject {
             // without opening the recent-entries popover by default.
             searchViewModel.suppressRecentEntriesForNextOverlayOpen()
         }
+
+        NotificationCenter.default.addObserver(
+            forName: PhraseRedactionMode.didFinishNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                Log.debug("[Timeline-OCR] Invalidating transient scan after redaction", category: .ui)
+                self.invalidatePinnedPrimaryFrame()
+                self.clearPIPDisplayFrameCache()
+                self.schedulePIPUpdate()
+                self.resetFrameTextScan()
+                self.cancelForegroundFrameLoad(reason: "redaction completed")
+                self.cancelCacheExpansion(reason: "redaction completed")
+                self.unavailableFrameDiskLookupTask?.cancel()
+                self.unavailableFrameDiskLookupTask = nil
+                self.diskFrameBufferGeneration &+= 1
+                self.diskFrameBufferEpoch.invalidate()
+                self.diskFrameBufferEntryEpochs.invalidateAll()
+                self.diskFrameBufferIndex.removeAll()
+                self.inMemoryJPEGFrameCache.removeAllObjects()
+                self.hotWindowRange = nil
+                self.clearCurrentFrameOverlayPresentation()
+                self.clearCurrentImagePresentation()
+                self.loadImageIfNeeded()
+            }
+        }
+
+        NotificationCenter.default.publisher(for: FrameDeletionNotification.didDelete)
+            .sink { [weak self] notification in
+                // The coordinator publishes on MainActor after the DB transaction.
+                MainActor.assumeIsolated {
+                    guard let self,
+                          let source = notification.object as? AppCoordinator,
+                          source === self.coordinator,
+                          let ids = notification.userInfo?[FrameDeletionNotification.frameIDsKey] as? Set<FrameID>
+                    else { return }
+                    self.invalidatePersistedDeletions(ids)
+                }
+            }
+            .store(in: &cancellables)
 
         // Listen for data source changes (e.g., Rewind data toggled)
         Log.debug("[SimpleTimelineViewModel] Setting up dataSourceDidChange observer", category: .ui)
@@ -2753,6 +3899,33 @@ public class SimpleTimelineViewModel: ObservableObject {
         setupSearchOverlayPersistence()
         initializeDiskFrameBuffer()
         startDiskFrameBufferMemoryReporting()
+    }
+
+    private func invalidatePersistedDeletions(_ ids: Set<FrameID>) {
+        let anchorID = currentTapeFrame?.frame.id
+        let removed = frames.filter { ids.contains($0.frame.id) }
+        invalidatePinnedPrimaryFrame()
+        clearPIPDisplayFrameCache()
+        cancelCacheExpansion(reason: "frames deleted")
+        cancelBoundaryLoadTasks(reason: "frames deleted")
+        cancelBlockBoundaryLookup(reason: "frames deleted")
+        unavailableFrameDiskLookupTask?.cancel()
+        unavailableFrameDiskLookupTask = nil
+        diskFrameBufferGeneration &+= 1
+        diskFrameBufferEpoch.invalidate()
+        diskFrameBufferEntryEpochs.invalidateAll()
+        diskFrameBufferIndex.removeAll()
+        inMemoryJPEGFrameCache.removeAllObjects()
+        hotWindowRange = nil
+        frames.removeAll { ids.contains($0.frame.id) }
+        currentIndex = anchorID.flatMap { id in frames.firstIndex { $0.frame.id == id } }
+            ?? min(currentIndex, max(0, frames.count - 1))
+        selectedFrameIndex = nil
+        forceVideoReload = true
+        refreshAppBlockSnapshotImmediately(reason: "frames deleted")
+        schedulePIPUpdate()
+        loadImageIfNeeded()
+        scheduleWindowRefillAfterOptimisticDelete(removedFrames: removed, reason: "frames deleted")
     }
 
     /// Persist search overlay visibility state across app launches
@@ -2978,7 +4151,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         let cachesDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return cachesDirectory
-            .appendingPathComponent("io.retrace.app", isDirectory: true)
+            .appendingPathComponent(AppPaths.settingsSuiteName, isDirectory: true)
             .appendingPathComponent("TimelineFrameBuffer", isDirectory: true)
     }
 
@@ -3006,6 +4179,7 @@ public class SimpleTimelineViewModel: ObservableObject {
                 try Data(contentsOf: fileURL, options: [.mappedIfSafe])
             }.value
 
+            guard !Task.isCancelled else { return nil }
             guard let image = NSImage(data: data) else {
                 Log.warning(
                     "\(logPrefix) Failed to decode timeline disk-buffer preview for frame \(frameID.value)",
@@ -3039,7 +4213,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     private func initializeDiskFrameBuffer() {
         diskFrameBufferAccessSequence = 0
-        diskFrameBufferIndex = [:]
+        diskFrameBufferIndex.removeAll()
         diskFrameBufferInitializationTask?.cancel()
 
         let directoryURL = diskFrameBufferDirectoryURL
@@ -3133,27 +4307,29 @@ public class SimpleTimelineViewModel: ObservableObject {
         removeExternalFiles: Bool = false
     ) -> (removedFromIndex: Int, removedFromDisk: Int, preservedExternal: Int) {
         guard !frameIDs.isEmpty else { return (0, 0, 0) }
+        diskFrameBufferEntryEpochs.invalidate(frameIDs)
 
         var removedFromIndex = 0
         var removedFromDisk = 0
         var preservedExternal = 0
+        var removals: [URL] = []
         removeInMemoryJPEGFrameData(frameIDs)
         for frameID in frameIDs {
             if let entry = diskFrameBufferIndex.removeValue(forKey: frameID) {
                 removedFromIndex += 1
-                let shouldRemoveFile = removeExternalFiles || entry.origin == .timelineManaged
-                if shouldRemoveFile {
-                    try? FileManager.default.removeItem(at: entry.fileURL)
+                if removeExternalFiles || entry.origin == .timelineManaged {
+                    removals.append(entry.fileURL)
                     removedFromDisk += 1
                 } else {
                     preservedExternal += 1
                 }
             }
         }
+        PreviewCacheDiskWorker.shared.removeFiles(removals)
 
         if Self.isVerboseTimelineLoggingEnabled {
             Log.info(
-                "[Memory] Removed frame-buffer entries reason=\(reason) removedFromIndex=\(removedFromIndex) removedFromDisk=\(removedFromDisk) preservedExternal=\(preservedExternal)",
+                "[Memory] Removed frame-buffer entries reason=\(reason) removedFromIndex=\(removedFromIndex) queuedForDiskRemoval=\(removedFromDisk) preservedExternal=\(preservedExternal)",
                 category: .ui
             )
         }
@@ -3161,6 +4337,9 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     private func clearDiskFrameBuffer(reason: String) {
+        diskFrameBufferGeneration &+= 1
+        diskFrameBufferEpoch.invalidate()
+        diskFrameBufferEntryEpochs.invalidateAll()
         unavailableFrameDiskLookupTask?.cancel()
         unavailableFrameDiskLookupTask = nil
         cancelForegroundFrameLoad(reason: "clearDiskFrameBuffer.\(reason)")
@@ -3184,14 +4363,14 @@ public class SimpleTimelineViewModel: ObservableObject {
             preservedExternalIndexed = result.preservedExternal
         }
         let removeAllUnindexedFiles = shouldRemoveAllUnindexedDiskFrameBufferFiles(for: reason)
-        let removedUnindexedFiles = clearUnindexedDiskFrameBufferFiles(
+        clearUnindexedDiskFrameBufferFiles(
             reason: reason,
             removeAll: removeAllUnindexedFiles
         )
-        if removedIndexedFiles > 0 || removedUnindexedFiles > 0 || removeAllUnindexedFiles || preservedExternalIndexed > 0 {
+        if removedIndexedFiles > 0 || removeAllUnindexedFiles || preservedExternalIndexed > 0 {
             let mode = removeAllUnindexedFiles ? "all" : "prune-old"
             Log.info(
-                "[Timeline-DiskBuffer] clear reason=\(reason) indexedBefore=\(indexedBefore) removedIndexed=\(removedIndexedFiles) removedIndexedFromDisk=\(removedIndexedFromDisk) preservedExternalIndexed=\(preservedExternalIndexed) removedUnindexed=\(removedUnindexedFiles) mode=\(mode)",
+                "[Timeline-DiskBuffer] clear reason=\(reason) indexedBefore=\(indexedBefore) removedIndexed=\(removedIndexedFiles) queuedIndexedDiskRemoval=\(removedIndexedFromDisk) preservedExternalIndexed=\(preservedExternalIndexed) unindexedCleanupQueued=true mode=\(mode)",
                 category: .ui
             )
         }
@@ -3201,47 +4380,9 @@ public class SimpleTimelineViewModel: ObservableObject {
         reason == "data source reload"
     }
 
-    private func clearUnindexedDiskFrameBufferFiles(
-        reason: String,
-        removeAll: Bool
-    ) -> Int {
-        do {
-            let resourceKeys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
-            let files = try FileManager.default.contentsOfDirectory(
-                at: diskFrameBufferDirectoryURL,
-                includingPropertiesForKeys: Array(resourceKeys),
-                options: [.skipsHiddenFiles]
-            )
-            let cutoffDate = removeAll
-                ? nil
-                : Date().addingTimeInterval(-Self.diskFrameBufferUnindexedPruneAgeSeconds)
-            var removedCount = 0
-            for fileURL in files {
-                let values = try? fileURL.resourceValues(forKeys: resourceKeys)
-                guard values?.isRegularFile == true else { continue }
-                guard Self.frameID(fromDiskFrameFileURL: fileURL) != nil else { continue }
-                if let cutoffDate,
-                   let contentModifiedAt = values?.contentModificationDate,
-                   contentModifiedAt >= cutoffDate {
-                    continue
-                }
-                try? FileManager.default.removeItem(at: fileURL)
-                removedCount += 1
-            }
-            if removedCount > 0, Self.isVerboseTimelineLoggingEnabled {
-                Log.info(
-                    "[Timeline-DiskBuffer] Removed \(removedCount) unindexed disk-buffer files (\(reason))",
-                    category: .ui
-                )
-            }
-            return removedCount
-        } catch {
-            Log.warning(
-                "[Timeline-DiskBuffer] Failed to clear unindexed disk-buffer files (\(reason)): \(error)",
-                category: .ui
-            )
-            return 0
-        }
+    private func clearUnindexedDiskFrameBufferFiles(reason: String, removeAll: Bool) {
+        let cutoff = removeAll ? Date() : Date().addingTimeInterval(-Self.diskFrameBufferUnindexedPruneAgeSeconds)
+        PreviewCacheDiskWorker.shared.pruneTimelineFiles(in: diskFrameBufferDirectoryURL, olderThan: cutoff)
     }
 
     private func describeHotWindowRange() -> String {
@@ -3282,6 +4423,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             presentationWorkGeneration &+= 1
         }
         if !enabled {
+            resetFrameTextScan()
             cancelPresentationOverlayTasks()
         }
         if Self.isVerboseTimelineLoggingEnabled {
@@ -3378,18 +4520,16 @@ public class SimpleTimelineViewModel: ObservableObject {
             return cachedData
         }
 
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            if existingEntry != nil {
-                removeDiskFrameBufferEntries([frameID], reason: "read missing file")
-            }
-            return nil
-        }
-
+        let generation = diskFrameBufferGeneration
+        let entryEpoch = diskFrameBufferEntryEpochs.epoch(for: frameID)
+        let entryToken = entryEpoch.current
+        defer { diskFrameBufferEntryEpochs.finish(frameID, epoch: entryEpoch, keep: diskFrameBufferIndex[frameID] != nil) }
         do {
             let data = try await Task.detached(priority: .userInitiated) {
                 try Data(contentsOf: fileURL, options: [.mappedIfSafe])
             }.value
 
+            guard !Task.isCancelled, generation == diskFrameBufferGeneration, entryEpoch.matches(entryToken) else { return nil }
             if existingEntry != nil {
                 touchDiskFrameBufferEntry(frameID)
             } else {
@@ -3405,36 +4545,41 @@ public class SimpleTimelineViewModel: ObservableObject {
             storeInMemoryJPEGFrameData(data, frameID: frameID)
             return data
         } catch {
-            removeDiskFrameBufferEntries([frameID], reason: "read failure")
+            guard generation == diskFrameBufferGeneration, entryEpoch.matches(entryToken) else { return nil }
+            if existingEntry != nil {
+                removeDiskFrameBufferEntries([frameID], reason: "read failure")
+            }
             return nil
         }
     }
 
     private func storeFrameDataInDiskFrameBuffer(frameID: FrameID, data: Data) async {
+        guard !Task.isCancelled else { return }
         await awaitDiskFrameBufferInitializationIfNeeded()
+        guard !Task.isCancelled else { return }
         let fileURL = diskFrameBufferURL(for: frameID)
-        do {
-            try await Task.detached(priority: .utility) {
-                try FileManager.default.createDirectory(
-                    at: fileURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                try data.write(to: fileURL, options: [.atomic])
-            }.value
-
-            diskFrameBufferAccessSequence &+= 1
-            let entry = DiskFrameBufferEntry(
-                fileURL: fileURL,
-                sizeBytes: Int64(data.count),
-                lastAccessSequence: diskFrameBufferAccessSequence,
-                origin: .timelineManaged
-            )
-            diskFrameBufferIndex[frameID] = entry
-            storeInMemoryJPEGFrameData(data, frameID: frameID)
-
-        } catch {
-            Log.warning("[Timeline-DiskBuffer] Failed to write frame \(frameID.value) to disk buffer: \(error)", category: .ui)
+        let generation = diskFrameBufferGeneration
+        let epoch = diskFrameBufferEpoch
+        let token = epoch.current
+        let entryEpoch = diskFrameBufferEntryEpochs.epoch(for: frameID)
+        let entryToken = entryEpoch.current
+        defer { diskFrameBufferEntryEpochs.finish(frameID, epoch: entryEpoch, keep: diskFrameBufferIndex[frameID] != nil) }
+        let wrote = await withCheckedContinuation { continuation in
+            PreviewCacheDiskWorker.shared.enqueueWrite(data, to: fileURL, allowed: {
+                epoch.matches(token) && entryEpoch.matches(entryToken)
+            }, completion: { continuation.resume(returning: $0) })
         }
+        guard wrote, !Task.isCancelled, generation == diskFrameBufferGeneration, entryEpoch.matches(entryToken) else { return }
+
+        diskFrameBufferAccessSequence &+= 1
+        let entry = DiskFrameBufferEntry(
+            fileURL: fileURL,
+            sizeBytes: Int64(data.count),
+            lastAccessSequence: diskFrameBufferAccessSequence,
+            origin: .timelineManaged
+        )
+        diskFrameBufferIndex[frameID] = entry
+        storeInMemoryJPEGFrameData(data, frameID: frameID)
     }
 
     private func inMemoryJPEGFrameCacheKey(for frameID: FrameID) -> NSNumber {
@@ -3455,7 +4600,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     private func storeInMemoryJPEGFrameData(_ data: Data, frameID: FrameID) {
         inMemoryJPEGFrameCache.setObject(
             data as NSData,
-            forKey: inMemoryJPEGFrameCacheKey(for: frameID)
+            forKey: inMemoryJPEGFrameCacheKey(for: frameID),
+            cost: data.count
         )
     }
 
@@ -3752,6 +4898,8 @@ public class SimpleTimelineViewModel: ObservableObject {
         filters: FilterCriteria,
         reason: String
     ) async throws -> [FrameWithVideoInfo] {
+        let filters = applyingDisplayPolicy(to: filters)
+
         let requestedLimit = max(1, limit)
         let queryLimit = compensatedFetchLimitForPendingDeletes(requestedLimit)
         let traceID = nextFetchTraceID(prefix: "window")
@@ -3820,6 +4968,8 @@ public class SimpleTimelineViewModel: ObservableObject {
         filters: FilterCriteria,
         reason: String
     ) async throws -> [FrameWithVideoInfo] {
+        let filters = applyingDisplayPolicy(to: filters)
+
         let requestedLimit = max(1, limit)
         let queryLimit = compensatedFetchLimitForPendingDeletes(requestedLimit)
         let traceID = nextFetchTraceID(prefix: "before")
@@ -3889,6 +5039,8 @@ public class SimpleTimelineViewModel: ObservableObject {
         filters: FilterCriteria,
         reason: String
     ) async throws -> [FrameWithVideoInfo] {
+        let filters = applyingDisplayPolicy(to: filters)
+
         let requestedLimit = max(1, limit)
         let queryLimit = compensatedFetchLimitForPendingDeletes(requestedLimit)
         let traceID = nextFetchTraceID(prefix: "after")
@@ -4043,7 +5195,12 @@ public class SimpleTimelineViewModel: ObservableObject {
             targetIndex = findClosestFrameIndex(to: targetDate)
         }
 
-        guard requestStillCurrent?() ?? true else { return nil }
+        // No staleness re-check here on purpose. `requestStillCurrent` asks whether the playhead
+        // still sits on the originally requested frame, and applyNavigationFrameWindow above has
+        // just replaced the window -- so by this point our own mutation has invalidated it. There
+        // is no await between the last check and here, so no request can have superseded us
+        // either. Re-checking could only abort a navigation that had already happened, leaving a
+        // freshly applied window with a stale index and reporting failure to the caller.
         navigateToFrame(targetIndex)
         return targetIndex
     }
@@ -4053,6 +5210,8 @@ public class SimpleTimelineViewModel: ObservableObject {
         filters: FilterCriteria,
         reason: String
     ) async throws -> [FrameWithVideoInfo] {
+        let filters = applyingDisplayPolicy(to: filters)
+
         let requestedLimit = max(1, limit)
         let queryLimit = compensatedFetchLimitForPendingDeletes(requestedLimit)
         let traceID = nextFetchTraceID(prefix: "most-recent")
@@ -4118,6 +5277,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Called when data sources change (e.g., Rewind toggled on/off)
     @MainActor
     public func invalidateCachesAndReload() {
+        invalidatePinnedPrimaryFrame()
+        clearPIPDisplayFrameCache()
         Log.info("[DataSourceChange] invalidateCachesAndReload() called", category: .ui)
 
         // Clear disk frame buffer metadata/files
@@ -4167,7 +5328,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     private func reloadFramesAroundTimestamp(
         _ timestamp: Date,
         cmdFTrace: CmdFQuickFilterLatencyTrace? = nil,
-        refreshPresentation: Bool = true
+        refreshPresentation: Bool = true,
+        filterRevision: UInt64? = nil
     ) async {
         let reloadStart = CFAbsoluteTimeGetCurrent()
         Log.debug("[DataSourceChange] reloadFramesAroundTimestamp() starting for timestamp: \(timestamp)", category: .ui)
@@ -4197,6 +5359,10 @@ public class SimpleTimelineViewModel: ObservableObject {
                 filters: filterCriteria,
                 reason: "reloadFramesAroundTimestamp"
             )
+            guard isCurrentFilterReload(filterRevision) else {
+                setLoadingState(false, reason: "filterReload.superseded")
+                return
+            }
             let queryElapsedMs = (CFAbsoluteTimeGetCurrent() - queryStart) * 1000
             Log.debug("[DataSourceChange] Fetched \(framesWithVideoInfo.count) frames from data adapter", category: .ui)
 
@@ -4270,7 +5436,7 @@ public class SimpleTimelineViewModel: ObservableObject {
                 let fallbackStart = CFAbsoluteTimeGetCurrent()
                 // Hand off loading ownership so fallback can run loadMostRecentFrame instead of being skipped.
                 setLoadingState(false, reason: "reloadFramesAroundTimestamp.fallbackHandoff")
-                await loadMostRecentFrame(refreshPresentation: refreshPresentation)
+                await loadMostRecentFrame(refreshPresentation: refreshPresentation, filterRevision: filterRevision)
                 logCmdFPlayheadState("reload.fallbackComplete", trace: cmdFTrace, targetTimestamp: timestamp)
                 if let cmdFTrace {
                     let fallbackElapsedMs = (CFAbsoluteTimeGetCurrent() - fallbackStart) * 1000
@@ -4291,6 +5457,10 @@ public class SimpleTimelineViewModel: ObservableObject {
                 return
             }
         } catch {
+            guard isCurrentFilterReload(filterRevision) else {
+                setLoadingState(false, reason: "filterReload.supersededError")
+                return
+            }
             Log.error("[DataSourceChange] Failed to reload frames: \(error)", category: .ui)
             if let cmdFTrace {
                 let totalElapsedMs = (CFAbsoluteTimeGetCurrent() - cmdFTrace.startedAt) * 1000
@@ -4336,7 +5506,18 @@ public class SimpleTimelineViewModel: ObservableObject {
             return
         }
 
-        let frameToDelete = frames[index]
+        let frameToDelete: TimelineFrame
+        if isPrimaryDisplayPinned, index == currentIndex {
+            guard let displayed = currentTimelineFrame else {
+                showDeleteConfirmation = false
+                return
+            }
+            frameToDelete = displayed
+        } else {
+            frameToDelete = frames[index]
+        }
+        let removalIndex = frames.firstIndex { $0.frame.id == frameToDelete.frame.id }
+        let removedFrames = removalIndex.map { [frames[$0]] } ?? []
         let frameID = frameToDelete.frame.id
         let frameRef = frameToDelete.frame
         let previousCurrentIndex = currentIndex
@@ -4344,15 +5525,18 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         // Optimistically mark/delete in UI immediately.
         deletedFrameIDs.insert(frameID)
-        frames.remove(at: index)
+        if let removalIndex { frames.remove(at: removalIndex) }
+        invalidatePinnedPrimaryFrame()
+        clearPIPDisplayFrameCache()
+        schedulePIPUpdate()
 
         // Keep block grouping/navigation consistent immediately for optimistic UI.
         refreshAppBlockSnapshotImmediately(reason: "confirmDeleteSelectedFrame")
 
-        // Adjust current index if needed
+        // Adjust only for a frame actually removed from the union tape.
         if currentIndex >= frames.count {
             currentIndex = max(0, frames.count - 1)
-        } else if currentIndex > index {
+        } else if let removalIndex, currentIndex > removalIndex {
             currentIndex -= 1
         }
 
@@ -4363,7 +5547,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         // Load image if needed for new current frame
         loadImageIfNeeded()
         scheduleWindowRefillAfterOptimisticDelete(
-            removedFrames: [frameToDelete],
+            removedFrames: removedFrames,
             reason: "confirmDeleteSelectedFrame"
         )
 
@@ -4373,9 +5557,9 @@ public class SimpleTimelineViewModel: ObservableObject {
             PendingDeleteOperation(
                 id: UUID(),
                 payload: .frame(frameRef),
-                removedFrames: [frameToDelete],
+                removedFrames: removedFrames,
                 removedFrameIDs: [frameID],
-                restoreStartIndex: index,
+                restoreStartIndex: removalIndex ?? index,
                 previousCurrentIndex: previousCurrentIndex,
                 previousSelectedFrameIndex: previousSelectedFrameIndex,
                 undoMessage: "Frame deleted"
@@ -4394,6 +5578,9 @@ public class SimpleTimelineViewModel: ObservableObject {
         guard let operation = pendingDeleteOperation else { return }
         clearPendingDeleteState()
         restoreDeletedOperation(operation, reason: "undo")
+        invalidatePinnedPrimaryFrame()
+        clearPIPDisplayFrameCache()
+        schedulePIPUpdate()
         showToast("Deletion undone", icon: "arrow.uturn.backward.circle.fill")
     }
 
@@ -4409,6 +5596,9 @@ public class SimpleTimelineViewModel: ObservableObject {
     private func stagePendingDelete(_ operation: PendingDeleteOperation) {
         commitPendingDeleteIfNeeded(reason: "superseded")
 
+        invalidatePinnedPrimaryFrame()
+        clearPIPDisplayFrameCache()
+        schedulePIPUpdate()
         pendingDeleteOperation = operation
         pendingDeleteUndoMessage = operation.undoMessage
 
@@ -4464,6 +5654,9 @@ public class SimpleTimelineViewModel: ObservableObject {
                 )
                 Log.debug("[Delete] Committed segment deletion frames=\(frameRefs.count) reason=\(reason)", category: .ui)
             }
+            invalidatePinnedPrimaryFrame()
+            clearPIPDisplayFrameCache()
+            schedulePIPUpdate()
             clearPendingDeletedFrameIDs(operation.removedFrameIDs, reason: "commit-success.\(reason)")
             if result.hasQueuedFrames {
                 showToast(queuedDeletionToastMessage(for: result), icon: "clock.badge.exclamationmark.fill")
@@ -4551,6 +5744,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Get the selected frame (if any)
     public var selectedFrame: TimelineFrame? {
         guard let index = selectedFrameIndex, index >= 0 && index < frames.count else { return nil }
+        if isPrimaryDisplayPinned, index == currentIndex { return currentTimelineFrame }
         return frames[index]
     }
 
@@ -4722,7 +5916,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             return false
         }
 
-        guard currentTimelineFrame?.frame.id == requestedFrameID else {
+        guard currentTapeFrame?.frame.id == requestedFrameID else {
             Log.info(
                 "[TimelineBlocks] Aborting stale lookup reason=\(reason) staleResult=playheadMoved requestedFrameID=\(requestedFrameID.value) currentFrameID=\(currentTimelineFrame?.frame.id.value ?? -1)",
                 category: .ui
@@ -5609,7 +6803,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         Task { @MainActor in
             try? await Task.sleep(for: .nanoseconds(Int64(160_000_000)), clock: .continuous)
 
-            let previousCurrentFrameID = currentTimelineFrame?.frame.id
+            let previousCurrentFrameID = currentTapeFrame?.frame.id
             let beforeCount = frames.count
             frames.removeAll { frame in
                 let segmentID = SegmentID(value: frame.frame.segmentID.value)
@@ -5719,7 +6913,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             Task { @MainActor in
                 try? await Task.sleep(for: .nanoseconds(Int64(160_000_000)), clock: .continuous)
 
-                let previousCurrentFrameID = currentTimelineFrame?.frame.id
+                let previousCurrentFrameID = currentTapeFrame?.frame.id
                 let beforeCount = frames.count
                 frames.removeAll { frame in
                     let segmentID = SegmentID(value: frame.frame.segmentID.value)
@@ -6860,56 +8054,47 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     // MARK: - Filter Operations
 
-    /// Apply or clear a single-app quick filter for the app in the selected timeline context-menu segment.
-    /// Mirrors app quick-filter behavior: first press applies app-only filter, second clears it.
-    public func toggleQuickAppFilterForSelectedTimelineSegment() {
-        guard let index = timelineContextMenuSegmentIndex,
-              index >= 0,
-              index < frames.count else {
+    /// Toggle only the clicked-frame filter category, preserving the other filters.
+    func applyQuickFilterForSelectedTimelineSegment(_ filter: TimelineQuickFilter) {
+        guard let index = timelineContextMenuSegmentIndex, frames.indices.contains(index) else {
             dismissTimelineContextMenu()
             return
         }
-
+        let frame = frames[index]
         dismissTimelineContextMenu()
-
-        let bundleID = frames[index].frame.metadata.appBundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !bundleID.isEmpty else {
-            return
-        }
-
-        if isSingleAppOnlyIncludeFilter(filterCriteria, matching: bundleID) {
-            clearAllFilters()
-            return
-        }
-
-        var criteria = FilterCriteria()
-        criteria.selectedApps = Set([bundleID])
-        criteria.appFilterMode = .include
-        pendingFilterCriteria = criteria
-        applyFilters()
+        applyQuickFilter(filter, for: frame, trigger: "context_menu")
     }
 
-    private func isSingleAppOnlyIncludeFilter(_ criteria: FilterCriteria, matching bundleID: String) -> Bool {
-        guard criteria.appFilterMode == .include,
-              let selectedApps = criteria.selectedApps,
-              selectedApps.count == 1,
-              selectedApps.contains(bundleID) else {
-            return false
+    var activeQuickFilters: [TimelineQuickFilter] {
+        TimelineQuickFilter.allCases.filter { $0.isActive(in: filterCriteria) }
+    }
+
+    var activeQuickFilterLabel: String {
+        activeQuickFilters.map(\.title).joined(separator: " · ")
+    }
+
+    func applyQuickFilter(_ filter: TimelineQuickFilter, for frame: TimelineFrame?, trigger: String) {
+        let removing = filter.isActive(in: filterCriteria)
+        let selected = frame.flatMap { filter.criteria(for: $0.frame.metadata) }
+        // Removal must work even when filtering leaves no current frame.
+        guard removing || selected != nil else { return }
+        var criteria = filterCriteria
+        switch filter {
+        case .app:
+            criteria.selectedApps = removing ? nil : selected?.selectedApps
+            criteria.appFilterMode = .include
+        case .url:
+            criteria.browserUrlFilter = removing ? nil : selected?.browserUrlFilter
+        case .windowTitle:
+            criteria.windowNameFilter = removing ? nil : selected?.windowNameFilter
         }
-
-        let hasNoSources = criteria.selectedSources == nil || criteria.selectedSources?.isEmpty == true
-        let hasNoTags = criteria.selectedTags == nil || criteria.selectedTags?.isEmpty == true
-        let hasNoWindowFilter = criteria.windowNameFilter?.isEmpty ?? true
-        let hasNoBrowserFilter = criteria.browserUrlFilter?.isEmpty ?? true
-
-        return hasNoSources &&
-            criteria.hiddenFilter == .hide &&
-            criteria.commentFilter == .allFrames &&
-            hasNoTags &&
-            criteria.tagFilterMode == .include &&
-            hasNoWindowFilter &&
-            hasNoBrowserFilter &&
-            criteria.effectiveDateRanges.isEmpty
+        Log.info(PrivacyLogMessage("[TimelineQuickFilter] toggle app=\(filter == .app) url=\(filter == .url) title=\(filter == .windowTitle) removing=\(removing)"), category: .ui)
+        if filter == .app, let frame {
+            beginCmdFQuickFilterLatencyTrace(bundleID: frame.frame.metadata.appBundleID ?? "",
+                action: removing ? "clear_app_filter" : "apply_app_filter", trigger: trigger, source: frame.frame.source)
+        }
+        pendingFilterCriteria = criteria
+        applyFilters()
     }
 
     /// Check if a frame at a given index is in a hidden segment
@@ -7235,7 +8420,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     nonisolated private static func currentRewindAppBundleIDCacheContext() -> RewindAppBundleIDCacheContext {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         return RewindAppBundleIDCacheContext(
             cutoffDate: ServiceContainer.rewindCutoffDate(in: defaults),
             effectiveRewindDatabasePath: normalizedFilesystemPath(AppPaths.rewindDBPath),
@@ -7521,34 +8706,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         // Save filter criteria to cache immediately
         saveFilterCriteria()
 
-        // Reload timeline with filters, preserving current position if possible
-        Task {
-            if let timestamp = timestampToPreserve {
-                // Try to reload frames around the same timestamp (with new filters)
-                // If no frames match, reloadFramesAroundTimestamp will fall back to loadMostRecentFrame
-                logCmdFPlayheadState("applyFilters.reloadDispatch", trace: cmdFTrace, targetTimestamp: timestamp)
-                await reloadFramesAroundTimestamp(timestamp, cmdFTrace: cmdFTrace)
-            } else {
-                // No current position, fall back to most recent
-                if let cmdFTrace {
-                    Log.warning("[CmdFPerf][\(cmdFTrace.id)] No current timestamp available after action=\(cmdFTrace.action), falling back to loadMostRecentFrame()", category: .ui)
-                }
-                await loadMostRecentFrame()
-                logCmdFPlayheadState("applyFilters.fallbackComplete", trace: cmdFTrace)
-                if let cmdFTrace {
-                    let totalElapsedMs = (CFAbsoluteTimeGetCurrent() - cmdFTrace.startedAt) * 1000
-                    Log.recordLatency(
-                        "timeline.cmdf.quick_filter.fallback_total_ms",
-                        valueMs: totalElapsedMs,
-                        category: .ui,
-                        summaryEvery: 5,
-                        warningThresholdMs: 300,
-                        criticalThresholdMs: 700
-                    )
-                    Log.info("[CmdFPerf][\(cmdFTrace.id)] Fallback loadMostRecentFrame() complete total=\(String(format: "%.1f", totalElapsedMs))ms", category: .ui)
-                }
-            }
-        }
+        scheduleFilterReload(at: timestampToPreserve, trace: cmdFTrace)
     }
 
     /// Clear all pending filters
@@ -7576,34 +8734,46 @@ public class SimpleTimelineViewModel: ObservableObject {
         clearFilterState()
         logCmdFPlayheadState("clearFilters.cleared", trace: cmdFTrace, targetTimestamp: timestampToPreserve)
 
-        // Reload timeline without filters, preserving current position
-        Task {
-            if let timestamp = timestampToPreserve {
-                // Reload frames around the same timestamp (without filters)
-                logCmdFPlayheadState("clearFilters.reloadDispatch", trace: cmdFTrace, targetTimestamp: timestamp)
-                await reloadFramesAroundTimestamp(timestamp, cmdFTrace: cmdFTrace)
-            } else {
-                // No current position, fall back to most recent
-                if let cmdFTrace {
-                    Log.warning("[CmdFPerf][\(cmdFTrace.id)] No current timestamp available after action=\(cmdFTrace.action), falling back to loadMostRecentFrame()", category: .ui)
+        scheduleFilterReload(at: timestampToPreserve, trace: cmdFTrace)
+    }
+
+    private var filterReloadRevision: UInt64 = 0
+    private var pendingFilterReload: (revision: UInt64, timestamp: Date?, trace: CmdFQuickFilterLatencyTrace?, startedAt: CFAbsoluteTime)?
+    private var filterReloadTask: Task<Void, Never>?
+
+    /// Join one serial worker and replace its pending request with the latest selection.
+    private func scheduleFilterReload(at timestamp: Date?, trace: CmdFQuickFilterLatencyTrace?) {
+        filterReloadRevision &+= 1
+        pendingFilterReload = (filterReloadRevision, timestamp, trace, CFAbsoluteTimeGetCurrent())
+        guard filterReloadTask == nil else { return }
+        filterReloadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.filterReloadTask = nil }
+            while let request = self.pendingFilterReload {
+                self.pendingFilterReload = nil
+                if self.isInitialLoadInProgress { await self.waitForInFlightMostRecentLoad() }
+                guard request.revision == self.filterReloadRevision else { continue }
+                if let timestamp = request.timestamp {
+                    await self.reloadFramesAroundTimestamp(timestamp, cmdFTrace: request.trace, filterRevision: request.revision)
+                } else {
+                    await self.loadMostRecentFrame(filterRevision: request.revision)
                 }
-                await loadMostRecentFrame()
-                logCmdFPlayheadState("clearFilters.fallbackComplete", trace: cmdFTrace)
-                if let cmdFTrace {
-                    let totalElapsedMs = (CFAbsoluteTimeGetCurrent() - cmdFTrace.startedAt) * 1000
-                    Log.recordLatency(
-                        "timeline.cmdf.quick_filter.fallback_total_ms",
-                        valueMs: totalElapsedMs,
-                        category: .ui,
-                        summaryEvery: 5,
-                        warningThresholdMs: 300,
-                        criticalThresholdMs: 700
-                    )
-                    Log.info("[CmdFPerf][\(cmdFTrace.id)] Fallback loadMostRecentFrame() complete total=\(String(format: "%.1f", totalElapsedMs))ms", category: .ui)
+                if request.revision == self.filterReloadRevision {
+                    Log.recordLatency("timeline.filter.apply_ms", valueMs: (CFAbsoluteTimeGetCurrent() - request.startedAt) * 1000, category: .ui, summaryEvery: 5, warningThresholdMs: 300, criticalThresholdMs: 1000)
+                    Log.info(PrivacyLogMessage("[TimelineQuickFilter] reload finished revision=\(request.revision) frames=\(self.frames.count)"), category: .ui)
                 }
             }
         }
     }
+
+    private func isCurrentFilterReload(_ revision: UInt64?) -> Bool {
+        guard let revision else { return true }
+        return revision == filterReloadRevision
+    }
+
+    #if DEBUG
+    func test_waitForFilterReload() async { await filterReloadTask?.value }
+    #endif
 
     /// Clear all applied/pending filters without triggering a reload.
     /// Used by hidden-cache expiration so the next refresh runs unfiltered.
@@ -7627,6 +8797,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Clear filter state without triggering a reload
     /// Used by goToNow() which handles its own reload
     private func clearFilterState() {
+        filterReloadRevision &+= 1
+        pendingFilterReload = nil
         filterCriteria = .none
         pendingFilterCriteria = .none
         Log.debug("[Filter] Cleared all filters", category: .ui)
@@ -8417,7 +9589,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// - Parameter clickStartTime: Optional start time from dashboard tab click for end-to-end timing
     public func loadMostRecentFrame(
         clickStartTime _: CFAbsoluteTime? = nil,
-        refreshPresentation: Bool = true
+        refreshPresentation: Bool = true,
+        filterRevision: UInt64? = nil
     ) async {
         // Coalesce concurrent startup loads (e.g., TimelineWindowController.prepareWindow + SimpleTimelineView.onAppear).
         // Joining avoids skipping a caller and makes the load semantics deterministic.
@@ -8457,6 +9630,11 @@ public class SimpleTimelineViewModel: ObservableObject {
                 filters: filterCriteria,
                 reason: "loadMostRecentFrame"
             )
+
+            guard isCurrentFilterReload(filterRevision) else {
+                setLoadingState(false, reason: "filterReload.supersededMostRecent")
+                return
+            }
 
             guard !framesWithVideoInfo.isEmpty else {
                 // No frames found - check if filters are active
@@ -8543,7 +9721,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Load pre-fetched frames directly (used when query runs in parallel with show())
     /// - Parameters:
-    ///   - framesWithVideoInfo: Pre-fetched frames from parallel query
+    ///   - timelinePayloads: Pre-fetched timeline payloads from a single query
     ///   - clickStartTime: Start time for end-to-end timing
     public func loadFramesDirectly(_ framesWithVideoInfo: [FrameWithVideoInfo], clickStartTime _: CFAbsoluteTime? = nil) async {
         // Guard against concurrent calls - use dedicated flag to avoid race conditions
@@ -9067,6 +10245,11 @@ public class SimpleTimelineViewModel: ObservableObject {
         // Load image if this is an image-based frame
         loadImageIfNeeded()
 
+        // Update PIP secondary display frames (latest-only coalescing during scrubbing).
+        if !secondaryDisplayFrames.isEmpty || availableDisplayIDs.count > 1 {
+            schedulePIPUpdate()
+        }
+
         // Check if we need to load more frames (infinite scroll)
         checkAndLoadMoreFrames()
 
@@ -9484,7 +10667,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             let endDate = calendar.date(byAdding: .minute, value: 10, to: timestamp) ?? timestamp
 
 
-            // Fetch all frames in the 20-minute window with video info (single optimized query)
+            // Fetch all timeline payloads in the 20-minute window (single optimized query).
             // Always pass filterCriteria to ensure hidden filter is applied (default: .hide)
             let framesWithVideoInfo = try await fetchFramesWithVideoInfoLogged(
                 from: startDate,
@@ -9998,7 +11181,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     private func triggerDragStartStillFrameOCRIfNeeded(gesture: String) {
-        guard !isInLiveMode else { return }
+        guard !isInLiveMode, frameTextScanState != .scanning, !manualScanHasOverlay else { return }
         guard let timelineFrame = currentTimelineFrame else { return }
         guard timelineFrame.processingStatus == 4 else { return }
         let frameID = timelineFrame.frame.id
@@ -10100,6 +11283,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Trigger live OCR with a 350ms debounce
     /// Each call resets the timer - OCR only fires after 350ms of no new calls
     public func performLiveOCR() {
+        guard frameTextScanState != .scanning, !manualScanHasOverlay else { return }
         // Clear stale OCR nodes from previous frame immediately
         // This prevents interaction with old bounding boxes while debounce waits
         setOCRNodes([])
@@ -10145,8 +11329,8 @@ public class SimpleTimelineViewModel: ObservableObject {
                 return try await ocr.recognizeTextFromCGImage(detachedImage.image)
             }.value
 
-            // Only update if still in live mode (user may have scrolled away)
-            guard isInLiveMode else {
+            // Manual OCR owns the overlay until navigation or a new screenshot.
+            guard isInLiveMode, frameTextScanState != .scanning, !manualScanHasOverlay else {
                 isLiveOCRProcessing = false
                 return
             }
@@ -10292,6 +11476,9 @@ public class SimpleTimelineViewModel: ObservableObject {
         excluding frameID: FrameID,
         around index: Int
     ) -> [UnavailableFrameFallbackCandidate] {
+        // A union-tape neighbor can belong to a different monitor. A pinned
+        // display must wait for its own frame rather than borrow those pixels.
+        guard !isPrimaryDisplayPinned else { return [] }
         guard !frames.isEmpty else { return [] }
         guard index >= 0 && index < frames.count else { return [] }
 
@@ -10550,13 +11737,14 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     static func phraseLevelRedactionTooltipState(
         for processingStatus: Int,
-        isRevealed: Bool
+        isRevealed: Bool,
+        isPermanent: Bool = false
     ) -> PhraseLevelRedactionTooltipState? {
         switch processingStatus {
         case 5, 6:
             return .queued
         case 2, 7:
-            return isRevealed ? .hide : .reveal
+            return isPermanent ? .permanent : (isRevealed ? .hide : .reveal)
         default:
             return nil
         }
@@ -11207,7 +12395,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Open the URL in the default browser
     public func openURLInBrowser() {
         guard let box = urlBoundingBox,
-              let url = URL(string: box.url) else {
+              let url = CapturedURLPolicy.webURL(box.url) else {
             return
         }
 
@@ -11237,7 +12425,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             "[BrowserLinkOpen] resolved frameId=\(timelineFrame.frame.id.value) finalURL=\(finalURLString)",
             category: .ui
         )
-        guard let finalURL = URL(string: finalURLString) else {
+        guard let finalURL = CapturedURLPolicy.webURL(finalURLString) else {
             Log.warning(
                 "[BrowserLinkOpen] invalid final URL frameId=\(timelineFrame.frame.id.value) finalURL=\(finalURLString)",
                 category: .ui
@@ -11568,7 +12756,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     @discardableResult
     public func openHyperlinkMatch(_ match: OCRHyperlinkMatch) -> Bool {
         guard let resolvedURLString = resolvedHyperlinkURLString(for: match),
-              let url = URL(string: resolvedURLString) else {
+              let url = CapturedURLPolicy.webURL(resolvedURLString) else {
             return false
         }
         let coordinator = self.coordinator
@@ -11999,7 +13187,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     public func togglePhraseLevelRedactionReveal(for node: OCRNodeWithText) {
-        guard node.isRedacted else { return }
+        guard node.isRedacted, !node.isPermanentlyRedacted else { return }
         guard let frame = currentTimelineFrame?.frame else { return }
         guard Self.isSuccessfulProcessingStatus(currentTimelineFrame?.processingStatus ?? -1) else { return }
         guard let secret = ReversibleOCRScrambler.currentAppWideSecret() else { return }
@@ -12165,6 +13353,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Load all OCR nodes for the current frame
     private func loadOCRNodes(expectedGeneration: UInt64 = 0) {
+        guard !manualScanHasOverlay else { return }
         // Don't overwrite live OCR results with database results
         guard !isInLiveMode else { return }
         let generation = expectedGeneration == 0
@@ -12220,6 +13409,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Load OCR nodes and wait for completion (used when we need to await the result)
     private func loadOCRNodesAsync(expectedGeneration: UInt64 = 0) async {
+        guard !manualScanHasOverlay else { return }
         let generation = expectedGeneration == 0
             ? currentPresentationWorkGeneration()
             : expectedGeneration
@@ -12247,7 +13437,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
             let (status, nodes) = try await (statusTask, nodesTask)
 
-            if canPublishPresentationResult(
+            if !manualScanHasOverlay, canPublishPresentationResult(
                 frameID: frame.id,
                 expectedGeneration: generation
             ) {
@@ -12274,7 +13464,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             return
         } catch {
             Log.error("[SimpleTimelineViewModel] Failed to load OCR nodes: \(error)", category: .app)
-            if canPublishPresentationResult(
+            if !manualScanHasOverlay, canPublishPresentationResult(
                 frameID: frame.id,
                 expectedGeneration: generation
             ) {
@@ -12378,7 +13568,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             )
 
             // Only update if still on the same frame
-            guard canPublishPresentationResult(
+            guard !manualScanHasOverlay, canPublishPresentationResult(
                 frameID: frameID,
                 expectedGeneration: generation
             ) else { return }
@@ -12398,7 +13588,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             )
         } catch {
             Log.error("[OCR-POLL] Failed to reload OCR nodes: \(error)", category: .ui)
-            guard canPublishPresentationResult(
+            guard !manualScanHasOverlay, canPublishPresentationResult(
                 frameID: frameID,
                 expectedGeneration: generation
             ) else { return }
@@ -13725,7 +14915,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         // Track text copy event with the copied text.
         DashboardViewModel.recordTextCopy(coordinator: coordinator, text: text)
-        
+
         // Track shift+drag text copy if this was from a manual selection
         if hasSelection {
             DashboardViewModel.recordShiftDragTextCopy(coordinator: coordinator, copiedText: text)
@@ -14000,7 +15190,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         guard !frames.isEmpty else { return }
 
         // Read user sensitivity setting (0.1–1.0, default 0.50)
-        let store = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let store = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let userSensitivity = store.object(forKey: "scrollSensitivity") != nil ? store.double(forKey: "scrollSensitivity") : 0.50
         let sensitivityMultiplier = CGFloat(userSensitivity / 0.50) // Normalize so 0.50 = current behavior
 
@@ -14249,7 +15439,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Whether frame ID search is enabled (read from UserDefaults)
     public var enableFrameIDSearch: Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         return defaults.bool(forKey: "enableFrameIDSearch")
     }
 
@@ -14620,8 +15810,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             let startDate = calendar.date(byAdding: .minute, value: -10, to: anchoredTargetDate) ?? anchoredTargetDate
             let endDate = calendar.date(byAdding: .minute, value: 10, to: anchoredTargetDate) ?? anchoredTargetDate
 
-            // Fetch all frames in the 20-minute window
-            // Uses optimized query that JOINs on video table - no N+1 queries!
+            // Fetch all timeline payloads in the 20-minute window.
             // Always pass filterCriteria to ensure hidden filter is applied (default: .hide)
             let framesWithVideoInfo = try await fetchFramesWithVideoInfoLogged(
                 from: startDate,
@@ -16115,8 +17304,20 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Update window boundary timestamps from current frames
     private func updateWindowBoundaries() {
+        let recordedDisplayIDs = Set(frames.filter { $0.frame.source == .native }.map { $0.frame.metadata.displayID }.filter { $0 != 0 })
+        if isMultiDisplayEnabled || availableDisplayIDs.count > 1 || recordedDisplayIDs.count > 1 {
+            Task { await updateMultiDisplayState() }
+        }
+
+        let previousOldest = oldestLoadedTimestamp
+        let previousNewest = newestLoadedTimestamp
+
         oldestLoadedTimestamp = frames.first?.frame.timestamp
         newestLoadedTimestamp = frames.last?.frame.timestamp
+
+        if previousOldest != oldestLoadedTimestamp || previousNewest != newestLoadedTimestamp {
+            clearPIPDisplayFrameCache()
+        }
 
         if let oldest = oldestLoadedTimestamp, let newest = newestLoadedTimestamp {
             Log.debug("[InfiniteScroll] Window boundaries: \(oldest) to \(newest)", category: .ui)
@@ -16901,7 +18102,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     private func updateDeferredTrimAnchorForCurrentSelectionIfNeeded() {
         guard isActivelyScrolling, deferredTrimDirection == .newer else { return }
-        guard let currentFrame = currentTimelineFrame?.frame else { return }
+        guard let currentFrame = currentTapeFrame?.frame else { return }
 
         deferredTrimAnchorFrameID = currentFrame.id
         deferredTrimAnchorTimestamp = currentFrame.timestamp
@@ -16919,8 +18120,8 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         if allowDeferral, preserveDirection == .newer, isActivelyScrolling {
             deferredTrimDirection = preserveDirection
-            deferredTrimAnchorFrameID = anchorFrameID ?? currentTimelineFrame?.frame.id
-            deferredTrimAnchorTimestamp = anchorTimestamp ?? currentTimelineFrame?.frame.timestamp
+            deferredTrimAnchorFrameID = anchorFrameID ?? currentTapeFrame?.frame.id
+            deferredTrimAnchorTimestamp = anchorTimestamp ?? currentTapeFrame?.frame.timestamp
             let anchorIDValue = deferredTrimAnchorFrameID?.value ?? -1
             let anchorTS = deferredTrimAnchorTimestamp.map { Log.timestamp(from: $0) } ?? "nil"
             Log.info(
@@ -16947,8 +18148,8 @@ public class SimpleTimelineViewModel: ObservableObject {
             // User is scrolling toward newer, trim older frames from start
             Log.info("[Memory] TRIMMING \(excessCount) older frames from START (preserving newer) reason=\(reason)", category: .ui)
             let oldIndex = currentIndex
-            let resolvedAnchorFrameID = anchorFrameID ?? currentTimelineFrame?.frame.id
-            let resolvedAnchorTimestamp = anchorTimestamp ?? currentTimelineFrame?.frame.timestamp
+            let resolvedAnchorFrameID = anchorFrameID ?? currentTapeFrame?.frame.id
+            let resolvedAnchorTimestamp = anchorTimestamp ?? currentTapeFrame?.frame.timestamp
             let trimmedFrames = Array(frames.dropFirst(excessCount))
 
             let targetIndexAfterTrim: Int
@@ -16988,5 +18189,63 @@ public class SimpleTimelineViewModel: ObservableObject {
             oldestTimestamp: oldestLoadedTimestamp,
             newestTimestamp: newestLoadedTimestamp
         )
+    }
+}
+
+/// Quick filters reuse the advanced filter encoding so punctuation stays in one literal term.
+enum TimelineQuickFilter: String, CaseIterable, Sendable {
+    case app, url, windowTitle
+
+    var title: String {
+        switch self {
+        case .app: return "App"
+        case .url: return "URL"
+        case .windowTitle: return "Window Title"
+        }
+    }
+
+    var shortcut: String {
+        switch self {
+        case .app: return "⌥F"
+        case .url: return "⌥U"
+        case .windowTitle: return "⌥W"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .app: return "app"
+        case .url: return "link"
+        case .windowTitle: return "macwindow"
+        }
+    }
+
+    func isActive(in criteria: FilterCriteria) -> Bool {
+        switch self {
+        case .app: return !(criteria.selectedApps?.isEmpty ?? true)
+        case .url: return !(criteria.browserUrlFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        case .windowTitle: return !(criteria.windowNameFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+    }
+
+    @MainActor
+    func criteria(for metadata: FrameMetadata) -> FilterCriteria? {
+        let rawValue: String?
+        switch self {
+        case .app: rawValue = metadata.appBundleID
+        case .url: rawValue = metadata.browserURL
+        case .windowTitle: rawValue = metadata.windowName
+        }
+        guard let value = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty else { return nil }
+        var criteria = FilterCriteria()
+        switch self {
+        case .app: criteria.selectedApps = [value]
+        case .url:
+            criteria.browserUrlFilter = TimelineAdvancedFilterDraftState.encodedMetadataFilter(includeTerms: ["\"" + value + "\""], excludeTerms: [])
+        case .windowTitle:
+            criteria.windowNameFilter = TimelineAdvancedFilterDraftState.encodedMetadataFilter(includeTerms: ["\"" + value + "\""], excludeTerms: [])
+        }
+        return criteria
     }
 }

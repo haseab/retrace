@@ -542,6 +542,22 @@ final class StorageManagerTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
+    func testDiskSpaceMonitorDoesNotReuseCapacityAfterDirectoryRemoval() throws {
+        let root = makeTempRoot()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Prime Foundation's real URL resource cache, then invalidate the backing path.
+        _ = try DiskSpaceMonitor.availableBytes(at: root)
+        try FileManager.default.removeItem(at: root)
+
+        XCTAssertThrowsError(try DiskSpaceMonitor.availableBytes(at: root)) { error in
+            guard case StorageError.fileReadFailed = error else {
+                return XCTFail("Expected a filesystem read failure, got \(error)")
+            }
+        }
+    }
+
     func testMakeBGRADataPreservesImageRowOrdering() throws {
         let width = 2
         let height = 2
@@ -692,6 +708,35 @@ final class StorageManagerTests: XCTestCase {
         XCTAssertGreaterThan(targetDifference, controlDifference * 1.8)
 
         try? FileManager.default.removeItem(at: root)
+    }
+
+    func testPermanentRewriteRemovesPixelsWithoutAKeyAndPreservesSiblingPixels() async throws {
+        let root = makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = StorageManager(storageRoot: root)
+        try await storage.initialize(config: makeStorageConfig(root: root))
+        let writer = try await storage.createSegmentWriter()
+        let segmentID = await writer.segmentID
+        try await writer.appendFrame(makePatternedCapturedFrame(targetRect: CGRect(x: 16, y: 16, width: 32, height: 32)))
+        _ = try await writer.finalize()
+        let beforeImage = try decodeJPEG(try await storage.readFrame(segmentID: segmentID, frameIndex: 0))
+        let before = try BGRAImageUtilities.makeData(from: beforeImage)
+        let plan = SegmentRewritePlan(redactions: [SegmentFrameRedaction(frameID: 42, frameIndex: 0, targets: [
+            SegmentRedactionTarget(frameID: 42, nodeID: 7,
+                normalizedRect: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), mode: .permanent)
+        ])])
+        XCTAssertFalse(plan.requiresRedactionSecret)
+        try await storage.applySegmentRewrite(segmentID: segmentID, plan: plan, secret: nil)
+        let afterImage = try decodeJPEG(try await storage.readFrame(segmentID: segmentID, frameIndex: 0))
+        let after = try BGRAImageUtilities.makeData(from: afterImage)
+        let protected = extractPatch(from: after, imageWidth: afterImage.width, rect: CGRect(x: 20,y: 20,width: 24,height: 24))
+        let rgb = protected.enumerated().filter { $0.offset % 4 != 3 }.map { Double($0.element) }
+        XCTAssertLessThan(rgb.reduce(0, +) / Double(rgb.count), 12)
+        let control = CGRect(x: 0,y: 0,width: 12,height: 12)
+        XCTAssertLessThan(averageAbsoluteDifference(
+            extractPatch(from: before,imageWidth: beforeImage.width,rect: control),
+            extractPatch(from: after,imageWidth: afterImage.width,rect: control)), 12)
+        try await storage.finishInterruptedSegmentRewriteRecovery(segmentID: segmentID)
     }
 
     func testApplySegmentRewriteBlacksTargetedFramesAndLeavesUntouchedFramesMateriallyStable() async throws {
@@ -927,7 +972,7 @@ final class StorageManagerTests: XCTestCase {
 
     /// Exercise the WAL with a committed screenshot, including padded rows, rather than
     /// relying on synthetic solid pixels to prove lossless image persistence.
-    private func makeWALScreenshotFrame(timestamp: Date = Date(timeIntervalSince1970: 1_720_000_000)) throws -> CapturedFrame {
+    private func makeWALScreenshotFrame(timestamp: Date = Date(timeIntervalSince1970: 1_720_000_000), isFocused: Bool = true) throws -> CapturedFrame {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let source = try XCTUnwrap(
@@ -955,7 +1000,7 @@ final class StorageManagerTests: XCTestCase {
             bytesPerRow: bytesPerRow,
             metadata: FrameMetadata(
                 appBundleID: "com.apple.Safari", appName: "Safari", windowName: "Instructions — 窗口",
-                browserURL: "https://example.com/instructions", displayID: 7
+                browserURL: "https://example.com/instructions", displayID: 7, isFocused: isFocused
             )
         )
     }
@@ -985,13 +1030,282 @@ final class StorageManagerTests: XCTestCase {
         try handle.write(contentsOf: record)
     }
 
+    func testWALMetadataDoesNotRewriteForEachScreenshotAndRecoversStaleCount() async throws {
+        let root = makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = WALManager(walRoot: root)
+        var session = try await manager.createSession(videoID: VideoSegmentID(value: 491))
+        let url = session.sessionDir.appendingPathComponent("metadata.json")
+        let initial = try Data(contentsOf: url)
+        let frame = try makeWALScreenshotFrame()
+        try await manager.appendFrame(frame, to: &session)
+        XCTAssertEqual(try Data(contentsOf: url), initial)
+        try await manager.updateDurableVideoState(videoID: session.videoID, readableFrameCount: 1, durableVideoFileSizeBytes: 777)
+        let checkpoint = try Data(contentsOf: url)
+        try await manager.appendFrame(frame, to: &session)
+        XCTAssertEqual(try Data(contentsOf: url), checkpoint)
+        let restarted = WALManager(walRoot: root)
+        let recovered = try await restarted.listActiveSessions()
+        XCTAssertEqual(recovered.first?.metadata.frameCount, 2)
+        XCTAssertEqual(recovered.first?.metadata.width, frame.width)
+        XCTAssertEqual(recovered.first?.metadata.durableReadableFrameCount, 1)
+        XCTAssertEqual(recovered.first?.metadata.durableVideoFileSizeBytes, 777)
+        let last = try await restarted.readFrame(videoID: session.videoID, frameIndex: 1)
+        XCTAssertEqual(last.imageData, frame.imageData)
+    }
+
+    func testWALSeekFailureClosesWriterAndPreservesRecoverableFrames() async throws {
+        // Exercise both a newly opened writer and a reused writer with a real record.
+        final class FailingSeek: @unchecked Sendable {
+            private let lock = NSLock()
+            private var calls = 0
+            private var failedHandle: FileHandle?
+            let failureCall: Int
+
+            init(failureCall: Int) { self.failureCall = failureCall }
+
+            func seek(_ handle: FileHandle) throws -> UInt64 {
+                lock.lock()
+                defer { lock.unlock() }
+                calls += 1
+                if calls == failureCall {
+                    failedHandle = handle
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+                }
+                return try handle.seekToEnd()
+            }
+
+            func handleThatFailed() -> FileHandle? {
+                lock.lock()
+                defer { lock.unlock() }
+                return failedHandle
+            }
+        }
+
+        for failureCall in [1, 2] {
+            let root = makeTempRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let failure = FailingSeek(failureCall: failureCall)
+            let manager = WALManager(
+                walRoot: root, metadataCheckpointInterval: 30,
+                seekForAppend: { try failure.seek($0) }
+            )
+            var session = try await manager.createSession(videoID: VideoSegmentID(value: 495))
+            let frame = try makeWALScreenshotFrame()
+            if failureCall == 2 {
+                try await manager.appendFrame(frame, to: &session)
+                try await manager.registerFrameID(videoID: session.videoID, frameID: 7100, frameIndex: 0)
+            }
+            let bytesBeforeFailure = try Data(contentsOf: session.framesURL)
+            do {
+                try await manager.appendFrame(frame, to: &session)
+                XCTFail("Expected injected seek failure")
+            } catch {
+                XCTAssertTrue(error is StorageError)
+            }
+            let afterFailure = await manager.debugIndexAndWriterCounts()
+            XCTAssertEqual(afterFailure.activeWriters, 0)
+            let failedHandle = try XCTUnwrap(failure.handleThatFailed())
+            XCTAssertThrowsError(try failedHandle.offset())
+            XCTAssertEqual(try Data(contentsOf: session.framesURL), bytesBeforeFailure)
+            XCTAssertEqual(session.metadata.frameCount, failureCall - 1)
+
+            try await manager.appendFrame(frame, to: &session)
+            let afterRetry = await manager.debugIndexAndWriterCounts()
+            XCTAssertEqual(afterRetry.writerOpens, 2)
+            XCTAssertEqual(afterRetry.activeWriters, 1)
+            let restarted = WALManager(walRoot: root)
+            let recovered = try await restarted.listActiveSessions()
+            XCTAssertEqual(recovered.first?.metadata.frameCount, failureCall)
+            for index in 0..<failureCall {
+                let read = try await restarted.readFrame(videoID: session.videoID, frameIndex: index)
+                XCTAssertEqual(read.imageData, frame.imageData)
+            }
+            if failureCall == 2 {
+                let mapped = try await restarted.readFrame(videoID: session.videoID, frameID: 7100, fallbackFrameIndex: 99)
+                XCTAssertEqual(mapped.imageData, frame.imageData)
+            }
+            try await manager.clearAllSessions()
+        }
+    }
+
+    func testWALWriterHandlesAreBoundedAndReopenAfterEviction() async throws {
+        let root = makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = WALManager(walRoot: root)
+        let frame = try makeWALScreenshotFrame()
+        var first = try await manager.createSession(videoID: VideoSegmentID(value: 500))
+        try await manager.appendFrame(frame, to: &first)
+        for id in 501...512 {
+            var session = try await manager.createSession(videoID: VideoSegmentID(value: Int64(id)))
+            try await manager.appendFrame(frame, to: &session)
+        }
+        let counts = await manager.debugIndexAndWriterCounts()
+        XCTAssertEqual(counts.activeWriters, 8)
+        try await manager.appendFrame(frame, to: &first)
+        try await manager.registerFrameID(videoID: first.videoID, frameID: 7001, frameIndex: 1)
+        let reopened = try await manager.readFrame(videoID: first.videoID, frameID: 7001, fallbackFrameIndex: 99)
+        XCTAssertEqual(reopened.imageData, frame.imageData)
+        try await manager.clearAllSessions()
+        let cleared = await manager.debugIndexAndWriterCounts()
+        XCTAssertEqual(cleared.activeWriters, 0)
+    }
+
+    func testWALAppendAndRegisterKeepsIncrementalIndexAndSingleWriter() async throws {
+        let root = makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = WALManager(walRoot: root)
+        var session = try await manager.createSession(videoID: VideoSegmentID(value: 493))
+        let frame = try makeWALScreenshotFrame()
+        for index in 0..<20 {
+            try await manager.appendFrame(frame, to: &session)
+            try await manager.registerFrameID(videoID: session.videoID, frameID: Int64(9000 + index), frameIndex: index)
+        }
+        let counts = await manager.debugIndexAndWriterCounts()
+        XCTAssertEqual(counts.indexBuilds, 0)
+        XCTAssertEqual(counts.writerOpens, 1)
+        let restarted = WALManager(walRoot: root)
+        let recovered = try await restarted.readFrame(videoID: session.videoID, frameID: 9019, fallbackFrameIndex: 99)
+        XCTAssertEqual(recovered.imageData, frame.imageData)
+        try await manager.finalizeSession(session)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.sessionDir.path))
+    }
+
+    func testWALPeriodicMetadataCheckpointPreservesDurableFrontier() async throws {
+        let root = makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = WALManager(walRoot: root, metadataCheckpointInterval: 0)
+        var session = try await manager.createSession(videoID: VideoSegmentID(value: 492))
+        let frame = try makeWALScreenshotFrame()
+        try await manager.appendFrame(frame, to: &session)
+        try await manager.updateDurableVideoState(videoID: session.videoID, readableFrameCount: 1, durableVideoFileSizeBytes: 888)
+        try await manager.appendFrame(frame, to: &session)
+        let data = try Data(contentsOf: session.sessionDir.appendingPathComponent("metadata.json"))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let persisted = try decoder.decode(WALMetadata.self, from: data)
+        XCTAssertEqual(persisted.frameCount, 2)
+        XCTAssertEqual(persisted.durableReadableFrameCount, 1)
+        XCTAssertEqual(persisted.durableVideoFileSizeBytes, 888)
+    }
+
+    func testRecordingFailureEncoderBlockedParentUsesDifferentErrorType() async throws {
+        let root = makeTempRoot()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let blocker = root.appendingPathComponent("blocked-parent")
+        try Data("not a directory".utf8).write(to: blocker)
+        let encoder = HEVCEncoder()
+        do {
+            try await encoder.initialize(
+                width: 512, height: 342, config: .default,
+                outputURL: blocker.appendingPathComponent("video.mp4"), segmentStartTime: Date()
+            )
+            await encoder.reset()
+            XCTFail("Expected AVAssetWriter to reject a file as its parent directory")
+        } catch {
+            XCTAssertFalse(error is StorageError)
+            await encoder.reset()
+            print("[FailureProbe] encoder_blocked_parent -> different_error_type; domain=\((error as NSError).domain); code=\((error as NSError).code)")
+        }
+    }
+
+    func testRecordingFailureMissingWALFileProducesFileWriteFailed() async throws {
+        let root = makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = WALManager(walRoot: root)
+        var session = try await manager.createSession(videoID: VideoSegmentID(value: 490))
+        let frame = try makeWALScreenshotFrame()
+        try await manager.appendFrame(frame, to: &session)
+        var evictions: [WALSession] = []
+        for offset in 0..<8 {
+            var other = try await manager.createSession(videoID: VideoSegmentID(value: Int64(9_000_000 + offset)))
+            try await manager.appendFrame(frame, to: &other)
+            evictions.append(other)
+        }
+        for other in evictions { try await manager.finalizeSession(other) }
+        try FileManager.default.removeItem(at: session.framesURL)
+
+        do {
+            try await manager.appendFrame(frame, to: &session)
+            XCTFail("Expected a real filesystem open failure")
+        } catch let error as StorageError {
+            guard case .fileWriteFailed(_, let underlying) = error else {
+                return XCTFail("Unexpected failure: \(error)")
+            }
+            XCTAssertTrue(underlying.contains("Cannot open WAL for appending"))
+            XCTAssertEqual(session.metadata.frameCount, 1)
+            print("[FailureProbe] missing_wal -> file_write_failed; stage=wal_open")
+        }
+    }
+
+    func testRecordingFailureReadOnlyWALFilePreservesReadablePrefix() async throws {
+        let root = makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = WALManager(walRoot: root)
+        var session = try await manager.createSession(videoID: VideoSegmentID(value: 491))
+        let frame = try makeWALScreenshotFrame()
+        try await manager.appendFrame(frame, to: &session)
+        var evictions: [WALSession] = []
+        for offset in 0..<8 {
+            var other = try await manager.createSession(videoID: VideoSegmentID(value: Int64(9_000_000 + offset)))
+            try await manager.appendFrame(frame, to: &other)
+            evictions.append(other)
+        }
+        for other in evictions { try await manager.finalizeSession(other) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: session.framesURL.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: session.framesURL.path)
+        }
+        do {
+            try await manager.appendFrame(frame, to: &session)
+            XCTFail("Expected a real filesystem permission failure")
+        } catch let error as StorageError {
+            guard case .fileWriteFailed(_, let underlying) = error else {
+                return XCTFail("Unexpected failure: \(error)")
+            }
+            XCTAssertTrue(underlying.contains("Cannot open WAL for appending"))
+            XCTAssertEqual(session.metadata.frameCount, 1)
+            let recovered = try await manager.readFrame(videoID: session.videoID, frameIndex: 0)
+            XCTAssertEqual(recovered.imageData, frame.imageData)
+            print("[FailureProbe] readonly_wal -> file_write_failed; stage=wal_open; prefix_intact=true")
+        }
+    }
+
+    func testRecordingFailureCancelledWriterProducesSameFileWriteFailed() async throws {
+        let root = makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = StorageManager(storageRoot: root)
+        try await storage.initialize(config: makeStorageConfig(root: root))
+        let writer = try await storage.createSegmentWriter()
+        let frame = try makeWALScreenshotFrame()
+        try await writer.appendFrame(frame)
+        let incremental = try XCTUnwrap(writer as? IncrementalSegmentWriter)
+        try await incremental.cancelPreservingRecoveryData()
+        do {
+            try await writer.appendFrame(frame)
+            XCTFail("Expected cancelled writer to reject append")
+        } catch let error as StorageError {
+            guard case .fileWriteFailed(_, let underlying) = error else {
+                return XCTFail("Unexpected failure: \(error)")
+            }
+            XCTAssertEqual(underlying, "Writer cancelled")
+            let manager = await storage.getWALManager()
+            let sessions = try await manager.listActiveSessions()
+            XCTAssertEqual(sessions.count, 1)
+            let count = try await manager.recoverableFrameCount(for: XCTUnwrap(sessions.first))
+            XCTAssertEqual(count, 1)
+            print("[FailureProbe] cancelled_writer -> file_write_failed; stage=append_guard; recoverable=1")
+        }
+    }
+
     func testWALCompressesScreenshotLosslesslyAndSupportsMappedRandomAccessAfterRestart() async throws {
         let root = makeTempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let manager = WALManager(walRoot: root)
         var session = try await manager.createSession(videoID: VideoSegmentID(value: 401))
         let first = try makeWALScreenshotFrame()
-        let second = try makeWALScreenshotFrame(timestamp: first.timestamp.addingTimeInterval(2))
+        let second = try makeWALScreenshotFrame(timestamp: first.timestamp.addingTimeInterval(2), isFocused: false)
         try await manager.appendFrame(first, to: &session)
         try await manager.registerFrameID(videoID: session.videoID, frameID: 9001, frameIndex: 0)
         try await manager.appendFrame(second, to: &session)
@@ -1017,15 +1331,26 @@ final class StorageManagerTests: XCTestCase {
         let legacy = try makeWALScreenshotFrame()
         let current = try makeWALScreenshotFrame(timestamp: legacy.timestamp.addingTimeInterval(2))
         try appendLegacyWALFrame(legacy, to: session.framesURL)
+        let legacyByteCount = try Data(contentsOf: session.framesURL).count
         try await manager.appendFrame(current, to: &session)
+        // Convert one genuine checksummed V3 screenshot record to the V2 layout.
+        let v3 = try Data(contentsOf: session.framesURL).subdata(in: legacyByteCount..<(try Data(contentsOf: session.framesURL).count))
+        var v2 = Data("RTRCWAL2".utf8)
+        v2.append(v3.subdata(in: 8..<84))
+        v2.append(v3.subdata(in: 88..<v3.count))
+        let handle = try FileHandle(forWritingTo: session.framesURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: v2)
+        try handle.close()
         try FileManager.default.removeItem(at: session.sessionDir.appendingPathComponent("metadata.json"))
 
         let restarted = WALManager(walRoot: root)
         let sessions = try await restarted.listActiveSessions()
-        XCTAssertEqual(sessions.first?.metadata.frameCount, 2)
+        XCTAssertEqual(sessions.first?.metadata.frameCount, 3)
         let frames = try await restarted.readFrames(from: session)
-        XCTAssertEqual(frames.map(\.imageData), [legacy.imageData, current.imageData])
-        XCTAssertEqual(frames.map(\.timestamp), [legacy.timestamp, current.timestamp])
+        XCTAssertEqual(frames.map(\.imageData), [legacy.imageData, current.imageData, current.imageData])
+        XCTAssertEqual(frames.map(\.timestamp), [legacy.timestamp, current.timestamp, current.timestamp])
+        XCTAssertTrue(frames.allSatisfy { $0.metadata.isFocused })
     }
 
     func testWALRejectsDamagedFrameChecksum() async throws {
@@ -1209,7 +1534,7 @@ final class StorageManagerTests: XCTestCase {
         XCTAssertEqual(stats?.rawBytes, Int64(pixels.count))
         let result = try await manager.readFrame(videoID: session.videoID, frameIndex: 0)
         XCTAssertEqual(result.imageData, pixels)
-        XCTAssertEqual(stats?.storedBytes, Int64(pixels.count + 84))
+        XCTAssertEqual(stats?.storedBytes, Int64(pixels.count + 88))
         try await manager.finalizeSession(session)
         let clearedStats = await manager.compressionStatistics(videoID: session.videoID)
         XCTAssertNil(clearedStats)
@@ -1545,7 +1870,7 @@ final class StorageManagerTests: XCTestCase {
         try await incrementalWriter.cancelPreservingRecoveryData()
 
         let segmentExists = try await storage.segmentExists(id: segmentID)
-        XCTAssertFalse(segmentExists)
+        XCTAssertTrue(segmentExists)
 
         let activeSessions = try await walManager.listActiveSessions()
         XCTAssertEqual(activeSessions.count, 1)
@@ -2045,13 +2370,7 @@ final class StorageManagerTests: XCTestCase {
 
         for index in 0..<3 {
             try await walManager.appendFrame(
-                makeCapturedFrame(
-                    width: 8,
-                    height: 8,
-                    bytesPerRow: 32,
-                    imageByteCount: 32 * 8,
-                    timestamp: start.addingTimeInterval(Double(index))
-                ),
+                try makeWALScreenshotFrame(timestamp: start.addingTimeInterval(Double(index)), isFocused: false),
                 to: &session
             )
         }
@@ -2082,12 +2401,15 @@ final class StorageManagerTests: XCTestCase {
         XCTAssertEqual(videos.first?.fileSizeBytes, 456)
 
         let recoveredVideoID = try XCTUnwrap(videos.first?.id.value)
+        let recoveredDisplayID = await database.displayIDForVideo(recoveredVideoID)
+        XCTAssertEqual(recoveredDisplayID, 7)
         let frames = try await database.getFrames(
             from: start.addingTimeInterval(-60),
             to: start.addingTimeInterval(60),
             limit: 10
         )
         XCTAssertEqual(frames.count, 3)
+        XCTAssertTrue(frames.allSatisfy { $0.metadata.displayID == 7 && !$0.metadata.isFocused })
         XCTAssertTrue(frames.allSatisfy { $0.videoID.value == recoveredVideoID })
         let activeSessions = try await walManager.listActiveSessions()
         XCTAssertTrue(activeSessions.isEmpty)
@@ -3233,13 +3555,7 @@ final class StorageManagerTests: XCTestCase {
 
         for index in 0..<3 {
             try await walManager.appendFrame(
-                makeCapturedFrame(
-                    width: 8,
-                    height: 8,
-                    bytesPerRow: 32,
-                    imageByteCount: 32 * 8,
-                    timestamp: start.addingTimeInterval(Double(index))
-                ),
+                try makeWALScreenshotFrame(timestamp: start.addingTimeInterval(Double(index)), isFocused: false),
                 to: &session
             )
         }
@@ -3263,6 +3579,8 @@ final class StorageManagerTests: XCTestCase {
 
         let videos = try await database.getVideoSegments(from: .distantPast, to: .distantFuture)
         XCTAssertEqual(videos.count, 1)
+        let recoveredDisplayID = await database.displayIDForVideo(try XCTUnwrap(videos.first?.id.value))
+        XCTAssertEqual(recoveredDisplayID, 7)
         XCTAssertEqual(videos[0].frameCount, 3)
         let deletedSegmentIDs = await storage.deletedSegmentIDsSnapshot()
         XCTAssertEqual(deletedSegmentIDs, [sessionVideoID.value])
@@ -4040,6 +4358,13 @@ final class StorageManagerTests: XCTestCase {
 }
 
 private actor RecoveryTestDatabase: DatabaseProtocol {
+    func upsertDisplayName(displayID: UInt32, name: String, seenAt: Date) async throws {}
+    func getDisplayNames(displayIDs: [UInt32]) async throws -> [UInt32: String] { [:] }
+    func getUnfinalisedVideoByDisplayAndResolution(displayID: UInt32, width: Int, height: Int) async throws -> UnfinalisedVideo? {
+        guard displayID == 0 else { return nil }
+        return try await getUnfinalisedVideoByResolution(width: width, height: height)
+    }
+
     private var nextFrameID: Int64 = 1
     private var nextSegmentID: Int64 = 1
     private var nextDocumentID: Int64 = 1
@@ -4049,6 +4374,8 @@ private actor RecoveryTestDatabase: DatabaseProtocol {
     private var frameMetadataByID: [Int64: String] = [:]
     private var frameProcessingStatuses: [Int64: Int] = [:]
     private var videosByID: [Int64: StoredVideoRecord] = [:]
+    private var displayIDsByVideoID: [Int64: UInt32] = [:]
+    func displayIDForVideo(_ id: Int64) -> UInt32? { displayIDsByVideoID[id] }
     private var segmentsByID: [Int64: Segment] = [:]
     private var documentsByFrameID: [Int64: IndexedDocument] = [:]
     private var docIDsByFrameID: [Int64: Int64] = [:]
@@ -4204,7 +4531,7 @@ private actor RecoveryTestDatabase: DatabaseProtocol {
         frameProcessingStatuses[frameID] = status
     }
 
-    func insertVideoSegment(_ segment: VideoSegment) async throws -> Int64 {
+    func insertVideoSegment(_ segment: VideoSegment, displayID: UInt32) async throws -> Int64 {
         let databaseVideoID = nextVideoID
         nextVideoID += 1
 
@@ -4220,6 +4547,7 @@ private actor RecoveryTestDatabase: DatabaseProtocol {
             source: segment.source
         )
         videosByID[databaseVideoID] = StoredVideoRecord(segment: storedSegment, processingState: 1)
+        displayIDsByVideoID[databaseVideoID] = displayID
         return databaseVideoID
     }
 

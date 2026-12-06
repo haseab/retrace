@@ -44,7 +44,7 @@ private enum LayoutSize {
 private let dashboardMaxWidth: CGFloat = 1100
 /// Shared breakpoint for compact dashboard-style layouts.
 let dashboardCompactLayoutThreshold: CGFloat = 850
-private let dashboardSettingsStore: UserDefaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+private let dashboardSettingsStore: UserDefaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
 private struct RecordingIndicatorAnchorPreferenceKey: PreferenceKey {
     static var defaultValue: Anchor<CGRect>? = nil
@@ -382,6 +382,7 @@ public struct DashboardView: View {
             || viewModel.conferencePrivacyBanner != nil
             || crashRecoveryBannerModel.state != nil
             || viewModel.unexpectedRecordingStop != nil
+            || viewModel.isRecordingInterrupted
             || viewModel.storageHealthBanner != nil
             || viewModel.recentWALFailureCrash != nil
             || viewModel.recentCrashReport != nil
@@ -472,6 +473,16 @@ public struct DashboardView: View {
                                 crashRecoveryBannerModel.dismiss()
                             }
                         )
+                    }
+
+                    if viewModel.isRecordingInterrupted {
+                        Label("Recording interrupted, retrying automatically", systemImage: "arrow.clockwise.circle")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(.orange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(16)
+                            .background(Color.orange.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
                     }
 
                     if let unexpectedRecordingStop = viewModel.unexpectedRecordingStop {
@@ -1182,7 +1193,7 @@ public struct DashboardView: View {
                         .transition(.opacity)
                 } else {
                     Circle()
-                        .fill(viewModel.isRecording ? Color.retraceDanger : Color.retraceSecondary.opacity(0.5))
+                        .fill(viewModel.isRecordingInterrupted ? Color.orange : (viewModel.isRecording ? Color.retraceDanger : Color.retraceSecondary.opacity(0.5)))
                         .frame(width: 6, height: 6)
                         .transition(.opacity)
                 }
@@ -1219,7 +1230,7 @@ public struct DashboardView: View {
 
     private var recordingIndicatorLabel: String {
         if viewModel.isRecording {
-            return isHoveringRecordingIndicator ? "Pause" : "Recording"
+            return isHoveringRecordingIndicator ? "Pause" : (viewModel.isRecordingInterrupted ? "Retrying" : "Recording")
         } else if let seconds = viewModel.recordingPauseRemainingSeconds {
             return isHoveringRecordingIndicator ? "Start Rec." : formatPauseCountdown(seconds)
         } else if viewModel.isRecordingPaused {
@@ -1561,6 +1572,13 @@ public struct DashboardView: View {
                     },
                     onUsageAction: { target, action in
                         usageActionRequest = DashboardUsageActionRequest(target: target, action: action)
+                    },
+                    onGroupingAction: { action, enabled in
+                        UIMetricsRecorder.recordDictionary(
+                            coordinator: coordinatorWrapper.coordinator,
+                            type: .dashboardWindowGrouping,
+                            payload: ["action": action, "enabled": enabled]
+                        )
                     }
                 )
                 .id(

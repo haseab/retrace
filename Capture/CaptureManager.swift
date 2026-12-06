@@ -74,10 +74,17 @@ protocol ScreenCaptureBackend: Actor {
     func stopCapture() async throws
     func updateConfig(_ config: CaptureConfig) async throws
     func captureFrame(displayID: CGDirectDisplayID) async -> CapturedFrame?
+    func captureCandidate(displayID: CGDirectDisplayID) async -> CaptureFrameCandidate?
     func disableFaceBlurForConferenceCall(callID: String) async -> Bool
     func setOnConferenceFramePrivacyEvent(
         _ callback: (@Sendable (ConferenceFramePrivacyEvent) async -> Void)?
     ) async
+}
+
+extension ScreenCaptureBackend {
+    func captureCandidate(displayID: CGDirectDisplayID) async -> CaptureFrameCandidate? {
+        await captureFrame(displayID: displayID).map { CaptureFrameCandidate(frame: $0) }
+    }
 }
 
 protocol CaptureDisplayMonitoring: Actor {
@@ -170,6 +177,10 @@ public actor CaptureManager: CaptureProtocol {
         let windowChangeSignature: WindowChangeSignature?
     }
 
+    private var multiDisplayBackends: [UInt32: CGWindowListCapture] = [:]
+    private var deduplicationByDisplay: [UInt32: (CaptureFrameCandidate?, CapturedFrame?, CGPoint?)] = [:]
+    private var focusedDisplayID: UInt32 = 0
+
     private let cgWindowListCapture: any ScreenCaptureBackend
     private let displayMonitor: any CaptureDisplayMonitoring
     private let displaySwitchMonitor: any CaptureDisplaySwitchMonitoring
@@ -177,14 +188,17 @@ public actor CaptureManager: CaptureProtocol {
     private let deduplicator: FrameDeduplicator
     private let appInfoProvider: any CaptureAppInfoProviding
     private let schedulingConfiguration: CaptureSchedulingConfiguration
+    private let permissionCheck: @Sendable () async -> Bool
     private let now: @Sendable () -> Date
 
     private var currentConfig: CaptureConfig
+    private var lastKeptCandidate: CaptureFrameCandidate?
     private var lastKeptFrame: CapturedFrame?
     private var lastKeptMousePosition: CGPoint?
     private var _isCapturing = false
 
-    private var dedupedFrameContinuation: AsyncStream<CapturedFrame>.Continuation?
+    private var frameChannel: BoundedFrameChannel?
+    private var captureGeneration: UInt64 = 0
     private var _frameStream: AsyncStream<CapturedFrame>?
 
     private var stats = CaptureStatistics(
@@ -205,11 +219,36 @@ public actor CaptureManager: CaptureProtocol {
     private var latestWindowChangeEvent: WindowChangeEvent?
     private var deferredDisplaySyncTask: Task<Void, Never>?
     private var scheduledCaptureTask: Task<Void, Never>?
+    private var activeCaptureTask: Task<Void, Never>?
+    private var isDrainingCapture = false
+    private var framePersistenceHandler: (@Sendable (CapturedFrame) async throws -> CapturedFrame?)?
+
+    public func setFramePersistenceHandler(_ handler: (@Sendable (CapturedFrame) async throws -> CapturedFrame?)?) {
+        framePersistenceHandler = handler
+    }
+    private var journalDisplayIDs: Set<UInt32>?
+    private var displayJournalRetirementHandler: (@Sendable (Set<UInt32>) async -> Void)?
+
+    public func setDisplayJournalRetirementHandler(
+        _ handler: (@Sendable (Set<UInt32>) async -> Void)?
+    ) {
+        displayJournalRetirementHandler = handler
+        journalDisplayIDs = nil
+    }
+
+    /// Use either this stream or frameStream, never both.
+    public var eventStream: AsyncStream<CaptureStreamEvent> {
+        if frameChannel == nil { _ = frameStream }
+        return frameChannel!.eventStream
+    }
+
     private var pendingCapture: PendingCapture?
     private var lastActualCaptureTime: Date?
     private var currentCaptureDisplayID: UInt32?
     private var isCaptureExecutionInFlight = false
+    private var pipelinePerformance = CapturePerformanceDiagnostics(pipeline: true)
     private static let dedupedFrameBufferLimit = 8
+    private static let dedupedFrameByteLimit = 64 * 1024 * 1024
     private static let memoryLedgerCurrentFrameTag = "capture.stream.currentFrame"
     private static let memoryLedgerLastKeptFrameTag = "capture.dedup.lastKeptFrame"
     private static let memoryLedgerSummaryIntervalSeconds: TimeInterval = 5
@@ -230,6 +269,7 @@ public actor CaptureManager: CaptureProtocol {
         self.deduplicator = FrameDeduplicator()
         self.appInfoProvider = AppInfoProvider()
         self.schedulingConfiguration = .production
+        self.permissionCheck = { await PermissionChecker.hasScreenRecordingPermission() }
         self.now = { Date() }
     }
 
@@ -242,7 +282,8 @@ public actor CaptureManager: CaptureProtocol {
         deduplicator: FrameDeduplicator = FrameDeduplicator(),
         appInfoProvider: any CaptureAppInfoProviding = AppInfoProvider(),
         schedulingConfiguration: CaptureSchedulingConfiguration = .production,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        permissionCheck: @escaping @Sendable () async -> Bool = { await PermissionChecker.hasScreenRecordingPermission() }
     ) {
         self.currentConfig = config
         self.cgWindowListCapture = cgWindowListCapture
@@ -252,11 +293,12 @@ public actor CaptureManager: CaptureProtocol {
         self.deduplicator = deduplicator
         self.appInfoProvider = appInfoProvider
         self.schedulingConfiguration = schedulingConfiguration
+        self.permissionCheck = permissionCheck
         self.now = now
     }
 
     public func hasPermission() async -> Bool {
-        await PermissionChecker.hasScreenRecordingPermission()
+        await permissionCheck()
     }
 
     public func requestPermission() async -> Bool {
@@ -265,6 +307,9 @@ public actor CaptureManager: CaptureProtocol {
 
     public func startCapture(config: CaptureConfig) async throws {
         guard !_isCapturing else { return }
+        guard !isDrainingCapture else {
+            throw CaptureError.invalidConfiguration(reason: "Capture is still stopping")
+        }
         try validateCaptureConfiguration(config)
 
         guard await hasPermission() else {
@@ -273,11 +318,12 @@ public actor CaptureManager: CaptureProtocol {
 
         self.currentConfig = config
 
-        let (dedupedStream, dedupedContinuation) = AsyncStream<CapturedFrame>.makeStream(
-            bufferingPolicy: .bufferingNewest(Self.dedupedFrameBufferLimit)
-        )
-        self.dedupedFrameContinuation = dedupedContinuation
-        self._frameStream = dedupedStream
+        captureGeneration &+= 1
+        await frameChannel?.abort()
+        let channel = BoundedFrameChannel(frameLimit: Self.dedupedFrameBufferLimit, byteLimit: Self.dedupedFrameByteLimit)
+        frameChannel = channel
+        journalDisplayIDs = nil
+        _frameStream = channel.stream
 
         let activeDisplayID = await displayMonitor.getActiveDisplayID()
         currentCaptureDisplayID = activeDisplayID
@@ -304,27 +350,54 @@ public actor CaptureManager: CaptureProtocol {
     }
 
     public func stopCapture() async throws {
-        guard _isCapturing else { return }
+        try await stopCapture(drain: false)
+    }
 
+    /// Normal coordinator shutdown drains persisted work; interruption uses abort.
+    public func stopCapture(drain: Bool) async throws {
+        guard _isCapturing else {
+            if isDrainingCapture, !drain {
+                captureGeneration &+= 1
+                await frameChannel?.abort()
+            }
+            return
+        }
         _isCapturing = false
-
+        isDrainingCapture = drain
+        defer { isDrainingCapture = false }
         scheduledCaptureTask?.cancel()
         scheduledCaptureTask = nil
+        pendingCapture = nil
+        let channel = frameChannel
+        if drain {
+            // The consumer remains alive while the in-flight screenshot finishes
+            // journaling/admission. No new screenshot starts during this wait.
+            await activeCaptureTask?.value
+            await channel?.finish()
+        } else {
+            captureGeneration &+= 1
+            await channel?.abort()
+        }
+        if drain { captureGeneration &+= 1 }
+        activeCaptureTask = nil
+        frameChannel = nil
+        _frameStream = nil
         isWindowChangeEvaluationInFlight = false
         latestWindowChangeEvent = nil
         deferredDisplaySyncTask?.cancel()
         deferredDisplaySyncTask = nil
-        pendingCapture = nil
 
         await displaySwitchMonitor.stopMonitoring()
         await mouseClickMonitor.stopMonitoring()
         await cgWindowListCapture.setOnConferenceFramePrivacyEvent(nil)
         try await cgWindowListCapture.stopCapture()
+        for backend in multiDisplayBackends.values { try await backend.stopCapture() }
+        multiDisplayBackends.removeAll()
+        deduplicationByDisplay.removeAll()
+        let reports = pipelinePerformance.flush(at: CapturePerformanceFrame.now())
+        pipelinePerformance.emit(reports)
 
-        dedupedFrameContinuation?.finish()
-        dedupedFrameContinuation = nil
-        _frameStream = nil
-
+        lastKeptCandidate = nil
         lastKeptFrame = nil
         lastKeptMousePosition = nil
         lastAcceptedWindowChangeSignature = nil
@@ -346,11 +419,10 @@ public actor CaptureManager: CaptureProtocol {
             return stream
         }
 
-        let (stream, continuation) = AsyncStream<CapturedFrame>.makeStream(
-            bufferingPolicy: .bufferingNewest(Self.dedupedFrameBufferLimit)
-        )
-        self.dedupedFrameContinuation = continuation
-        self._frameStream = stream
+        let channel = BoundedFrameChannel(frameLimit: Self.dedupedFrameBufferLimit, byteLimit: Self.dedupedFrameByteLimit)
+        frameChannel = channel
+        let stream = channel.stream
+        _frameStream = stream
         return stream
     }
 
@@ -370,6 +442,7 @@ public actor CaptureManager: CaptureProtocol {
 
         if _isCapturing {
             try await cgWindowListCapture.updateConfig(config)
+            for backend in multiDisplayBackends.values { try await backend.updateConfig(config) }
             await configureMouseClickMonitoring(enabled: config.captureOnMouseClick)
             cancelDisabledPendingRequestIfNeeded()
             scheduleNextIntervalCapture(from: lastActualCaptureTime ?? now())
@@ -387,7 +460,12 @@ public actor CaptureManager: CaptureProtocol {
     }
 
     public func disableFaceBlurForConferenceCall(callID: String) async -> Bool {
-        await cgWindowListCapture.disableFaceBlurForConferenceCall(callID: callID)
+        var changed = await cgWindowListCapture.disableFaceBlurForConferenceCall(callID: callID)
+        for backend in multiDisplayBackends.values {
+            let updated = await backend.disableFaceBlurForConferenceCall(callID: callID)
+            changed = changed || updated
+        }
+        return changed
     }
 
     public func setOnConferenceFramePrivacyEvent(
@@ -409,6 +487,7 @@ public actor CaptureManager: CaptureProtocol {
     }
 
     private func resetCaptureState() {
+        pipelinePerformance = CapturePerformanceDiagnostics(pipeline: true)
         scheduledCaptureTask?.cancel()
         scheduledCaptureTask = nil
         pendingCapture = nil
@@ -416,6 +495,7 @@ public actor CaptureManager: CaptureProtocol {
         latestWindowChangeEvent = nil
         deferredDisplaySyncTask?.cancel()
         deferredDisplaySyncTask = nil
+        lastKeptCandidate = nil
         lastKeptFrame = nil
         lastKeptMousePosition = nil
         lastAcceptedWindowChangeSignature = nil
@@ -661,7 +741,7 @@ public actor CaptureManager: CaptureProtocol {
         scheduledCaptureTask?.cancel()
         scheduledCaptureTask = nil
 
-        guard let capture = pendingCapture else { return }
+        guard let capture = pendingCapture, !isCaptureExecutionInFlight else { return }
 
         scheduledCaptureTask = Task { [weak self] in
             guard let self else { return }
@@ -679,13 +759,35 @@ public actor CaptureManager: CaptureProtocol {
         guard let capture = pendingCapture else { return }
         guard !isCaptureExecutionInFlight else { return }
 
+        let generation = captureGeneration
+        let performance = CapturePerformanceFrame()
+        let performanceStart = CapturePerformanceFrame.now()
+        performance.record(.queueDelay, milliseconds: max(0, now().timeIntervalSince(capture.fireTime) * 1000))
+        switch capture.trigger {
+        case .interval: performance.increment(.intervalTrigger)
+        case .mouseClick: performance.increment(.clickTrigger)
+        case .windowChange: performance.increment(.windowTrigger)
+        }
+        defer {
+            performance.record(.total, since: performanceStart)
+            let reports = pipelinePerformance.record(performance.snapshot(), at: CapturePerformanceFrame.now())
+            pipelinePerformance.emit(reports)
+        }
+
         pendingCapture = nil
+        activeCaptureTask = scheduledCaptureTask
         scheduledCaptureTask = nil
         isCaptureExecutionInFlight = true
         defer {
-            isCaptureExecutionInFlight = false
-            if _isCapturing {
-                reschedulePendingCaptureTask()
+            if captureGeneration == generation {
+                isCaptureExecutionInFlight = false
+                activeCaptureTask = nil
+                if _isCapturing {
+                    // Schedule once per batch, including empty discovery and
+                    // batches where every display/backend fails.
+                    scheduleNextIntervalCapture(from: now())
+                    reschedulePendingCaptureTask()
+                }
             }
         }
 
@@ -693,21 +795,82 @@ public actor CaptureManager: CaptureProtocol {
             await syncCaptureDisplayIfNeeded()
         }
 
-        let captureAttemptStartedAt = now()
-        let displayID = await displayIDForCapture(trigger: capture.trigger)
-        currentCaptureDisplayID = displayID
+        let activeDisplayID = await displayIDForCapture(trigger: capture.trigger)
+        currentCaptureDisplayID = activeDisplayID
+        focusedDisplayID = activeDisplayID
+        let batchTimestamp = currentConfig.recordAllDisplays ? now() : nil
+        let displays = currentConfig.recordAllDisplays
+            ? (try? await displayMonitor.getAvailableDisplays().map(\.id)) ?? [activeDisplayID]
+            : [activeDisplayID]
+        if let handler = displayJournalRetirementHandler, let channel = frameChannel {
+            let stableIDs = Set(displays.map { stableDisplayID(forRuntimeDisplayID: $0) })
+            if journalDisplayIDs != stableIDs {
+                await handler(stableIDs)
+                guard _isCapturing, captureGeneration == generation,
+                      await channel.send(.retainDisplays(stableIDs)),
+                      _isCapturing, captureGeneration == generation else { return }
+                journalDisplayIDs = stableIDs
+            }
+            guard _isCapturing, captureGeneration == generation else { return }
+        }
+        let disconnected = Set(multiDisplayBackends.keys).subtracting(displays)
+        for id in disconnected {
+            if let backend = multiDisplayBackends.removeValue(forKey: id) { try? await backend.stopCapture() }
+            deduplicationByDisplay.removeValue(forKey: id)
+        }
+        for displayID in displays {
+            guard _isCapturing, captureGeneration == generation else { break }
+            let backend: any ScreenCaptureBackend
+            if currentConfig.recordAllDisplays {
+                if let existing = multiDisplayBackends[displayID] { backend = existing }
+                else {
+                    let created = CGWindowListCapture()
+                    do {
+                        try await created.startCapture(config: currentConfig, displayID: displayID)
+                        await created.setOnConferenceFramePrivacyEvent { [weak self] event in
+                            await self?.onConferenceFramePrivacyEvent?(event)
+                        }
+                        multiDisplayBackends[displayID] = created
+                        backend = created
+                    } catch {
+                        Log.error("Failed to start display capture: \(error)", category: .capture)
+                        continue
+                    }
+                }
+            } else { backend = cgWindowListCapture }
+            let state = deduplicationByDisplay[displayID]
+            lastKeptCandidate = state?.0
+            lastKeptFrame = state?.1
+            lastKeptMousePosition = state?.2
+            await executeCapture(capture, displayID: displayID, backend: backend,
+                                 batchTimestamp: batchTimestamp, performance: performance)
+            guard _isCapturing, captureGeneration == generation else { return }
+            deduplicationByDisplay[displayID] = (lastKeptCandidate, lastKeptFrame, lastKeptMousePosition)
+        }
+        if capture.trigger == .windowChange {
+            await syncCaptureDisplayIfNeeded()
+            scheduleDisplaySyncCheck()
+        }
+    }
 
-        let frame = await cgWindowListCapture.captureFrame(displayID: displayID)
+    private func executeCapture(
+        _ capture: PendingCapture, displayID: UInt32, backend: any ScreenCaptureBackend,
+        batchTimestamp: Date?, performance: CapturePerformanceFrame
+    ) async {
+        let generation = captureGeneration
+
+        let candidate = await backend.captureCandidate(displayID: displayID)
+        guard _isCapturing, captureGeneration == generation else { return }
         let captureAttemptCompletedAt = now()
-        if let frame {
+        if let candidate {
             lastActualCaptureTime = captureAttemptCompletedAt
-            if let windowChangeEvent = capture.windowChangeEvent {
+            if displayID == focusedDisplayID, let windowChangeEvent = capture.windowChangeEvent {
                 let shouldDropFrame = shouldDropWindowChangeCapture(
                     event: windowChangeEvent,
-                    capturedMetadata: frame.metadata
+                    capturedMetadata: candidate.metadata
                 )
                 if shouldDropFrame {
-                    scheduleNextIntervalCapture(from: captureAttemptCompletedAt)
+                    performance.increment(.dropped)
                     if capture.trigger == .windowChange {
                         await syncCaptureDisplayIfNeeded()
                         scheduleDisplaySyncCheck()
@@ -718,16 +881,44 @@ public actor CaptureManager: CaptureProtocol {
             if let windowChangeSignature = capture.windowChangeSignature {
                 lastAcceptedWindowChangeSignature = windowChangeSignature
             }
-            await handleCapturedFrame(frame, trigger: capture.trigger)
-            scheduleNextIntervalCapture(from: captureAttemptCompletedAt)
+            // An exact native-pixel duplicate would have similarity 1. Reuse the
+            // prior BGRA bytes and preserve the normal mouse/threshold decision.
+            // Near duplicates still go through the existing renderer/comparator.
+            let pixelStart = CapturePerformanceFrame.now()
+            let reusablePixels: Data?
+            if currentConfig.adaptiveCaptureEnabled,
+               currentConfig.deduplicationThreshold < 1,
+               let previous = lastKeptCandidate,
+               candidate.hasIdenticalPixels(to: previous) {
+                reusablePixels = lastKeptFrame?.imageData
+            } else {
+                reusablePixels = nil
+            }
+            if reusablePixels != nil { performance.increment(.pixelReused) }
+            let frame = candidate.materialize(reusingPixels: reusablePixels)
+            performance.record(.materialize, since: pixelStart)
+            if let frame {
+                let handlingStart = CapturePerformanceFrame.now()
+                let synchronizedFrame = CapturedFrame(
+                    timestamp: batchTimestamp ?? frame.timestamp, imageData: frame.imageData,
+                    width: frame.width, height: frame.height, bytesPerRow: frame.bytesPerRow,
+                    metadata: frame.metadata, accessibilitySnapshot: frame.accessibilitySnapshot
+                )
+                let kept = await handleCapturedFrame(synchronizedFrame, trigger: capture.trigger)
+                guard _isCapturing, captureGeneration == generation else { return }
+                performance.record(.deduplication, since: handlingStart)
+                performance.increment(kept ? .kept : .deduplicated)
+                if kept {
+                    lastKeptCandidate = candidate
+                    updateCaptureMemoryLedger(currentFrameBytes: 0)
+                }
+            } else {
+                performance.increment(.dropped)
+            }
         } else {
-            scheduleNextIntervalCapture(from: max(captureAttemptStartedAt, captureAttemptCompletedAt))
+            performance.increment(.dropped)
         }
 
-        if capture.trigger == .windowChange {
-            await syncCaptureDisplayIfNeeded()
-            scheduleDisplaySyncCheck()
-        }
     }
 
     private func displayIDForCapture(trigger: CaptureTrigger) async -> UInt32 {
@@ -855,10 +1046,22 @@ public actor CaptureManager: CaptureProtocol {
         onAccessibilityPermissionWarning?()
     }
 
+    private func persistCapturedFrame(_ frame: CapturedFrame) async -> CapturedFrame? {
+        guard let handler = framePersistenceHandler else { return frame } // standalone capture/test consumers
+        do { return try await handler(frame) }
+        catch {
+            Log.error("Capture journal write failed; stopping capture", category: .capture, error: error)
+            try? await stopCapture()
+            return nil
+        }
+    }
+
     private func handleCapturedFrame(
         _ frame: CapturedFrame,
         trigger: CaptureTrigger
-    ) async {
+    ) async -> Bool {
+        guard _isCapturing else { return false }
+        var retained = false
         updateCaptureMemoryLedger(currentFrameBytes: Int64(frame.imageData.count))
         defer {
             updateCaptureMemoryLedger(currentFrameBytes: 0)
@@ -874,11 +1077,7 @@ public actor CaptureManager: CaptureProtocol {
 
         if currentConfig.adaptiveCaptureEnabled {
             let similarity = lastKeptFrame.map { deduplicator.computeSimilarity(frame, $0) }
-            let keepBySimilarity = deduplicator.shouldKeepFrame(
-                frame,
-                comparedTo: lastKeptFrame,
-                threshold: currentConfig.deduplicationThreshold
-            )
+            let keepBySimilarity = similarity.map { $0 <= currentConfig.deduplicationThreshold } ?? true
             let keepByMouseMovement = Self.shouldKeepFrameForMouseMovement(
                 enabled: currentConfig.keepFramesOnMouseMovement,
                 previousMousePosition: lastKeptMousePosition,
@@ -887,10 +1086,15 @@ public actor CaptureManager: CaptureProtocol {
             let shouldKeep = keepBySimilarity || keepByMouseMovement
 
             if shouldKeep {
+                guard let channel = frameChannel else { return false }
+                let enrichedFrame = await enrichFrameMetadata(frame, trigger: trigger)
+                guard let persistedFrame = await persistCapturedFrame(enrichedFrame),
+                      (_isCapturing || isDrainingCapture), frameChannel === channel,
+                      await channel.send(persistedFrame),
+                      (_isCapturing || isDrainingCapture), frameChannel === channel else { return false }
+                retained = true
                 lastKeptFrame = frame
                 lastKeptMousePosition = currentMousePosition
-                let enrichedFrame = await enrichFrameMetadata(frame, trigger: trigger)
-                dedupedFrameContinuation?.yield(enrichedFrame)
 
                 stats = CaptureStatistics(
                     totalFramesCaptured: totalFrames,
@@ -904,7 +1108,8 @@ public actor CaptureManager: CaptureProtocol {
                     reportMouseClickOutcome(.captured)
                 }
 
-                Log.info(
+                Log.recordRoutine(.captureKept)
+                Log.debug(
                     Self.deduplicationAnalysisLogMessage(
                         triggerDescription: triggerDescription,
                         similarity: similarity,
@@ -928,7 +1133,8 @@ public actor CaptureManager: CaptureProtocol {
                     reportMouseClickOutcome(.deduped)
                 }
 
-                Log.info(
+                Log.recordRoutine(.captureDeduplicated)
+                Log.debug(
                     Self.deduplicationAnalysisLogMessage(
                         triggerDescription: triggerDescription,
                         similarity: similarity,
@@ -941,8 +1147,12 @@ public actor CaptureManager: CaptureProtocol {
                 )
             }
         } else {
+            guard let channel = frameChannel else { return false }
             let enrichedFrame = await enrichFrameMetadata(frame, trigger: trigger)
-            dedupedFrameContinuation?.yield(enrichedFrame)
+            guard let persistedFrame = await persistCapturedFrame(enrichedFrame),
+                  (_isCapturing || isDrainingCapture), frameChannel === channel,
+                  await channel.send(persistedFrame),
+                  (_isCapturing || isDrainingCapture), frameChannel === channel else { return false }
 
             stats = CaptureStatistics(
                 totalFramesCaptured: totalFrames,
@@ -951,6 +1161,7 @@ public actor CaptureManager: CaptureProtocol {
                 captureStartTime: stats.captureStartTime,
                 lastFrameTime: enrichedFrame.timestamp
             )
+            retained = true
             lastKeptFrame = frame
             lastKeptMousePosition = currentMousePosition
 
@@ -958,7 +1169,8 @@ public actor CaptureManager: CaptureProtocol {
                 reportMouseClickOutcome(.captured)
             }
 
-            Log.info(
+            Log.recordRoutine(.captureKept)
+            Log.debug(
                 Self.deduplicationAnalysisLogMessage(
                     triggerDescription: triggerDescription,
                     similarity: nil,
@@ -970,6 +1182,7 @@ public actor CaptureManager: CaptureProtocol {
                 category: .capture
             )
         }
+        return retained
     }
 
     private func reportMouseClickOutcome(_ outcome: MouseClickCaptureOutcome) {
@@ -991,6 +1204,10 @@ public actor CaptureManager: CaptureProtocol {
     private func updateCaptureMemoryLedger(currentFrameBytes: Int64) {
         let normalizedCurrentFrameBytes = max(0, currentFrameBytes)
         let lastKeptFrameBytes = Int64(lastKeptFrame?.imageData.count ?? 0)
+        let nativeBytes = lastKeptCandidate?.retainedImageBytes ?? 0
+        MemoryLedger.set(tag: "capture.dedup.nativeImage", bytes: nativeBytes,
+                         count: nativeBytes > 0 ? 1 : 0, unit: "images",
+                         function: "capture.deduplication", kind: "native-image")
 
         MemoryLedger.set(
             tag: Self.memoryLedgerCurrentFrameTag,
@@ -1101,10 +1318,18 @@ public actor CaptureManager: CaptureProtocol {
             guard let capturedBundleID = frame.metadata.appBundleID else { return true }
             return BrowserURLExtractor.isBrowser(capturedBundleID) || capturedBundleID == "com.apple.finder"
         }()
-        let frontmostMetadata = await appInfoProvider.getFrontmostAppInfo(
+        let lookupMetadata = currentConfig.recordAllDisplays && frame.metadata.displayID != focusedDisplayID
+            ? frame.metadata
+            : await appInfoProvider.getFrontmostAppInfo(
             includeBrowserURL: shouldLookupBrowserURL,
             preferredDisplayID: preferredDisplayID
         )
+        // Capture and the later foreground lookup can straddle an app switch.
+        // Keep missing fields empty rather than borrowing another app's title or URL.
+        let frontmostMetadata = frame.metadata.appBundleID == nil ||
+            frame.metadata.appBundleID == lookupMetadata.appBundleID
+            ? lookupMetadata
+            : FrameMetadata(displayID: frame.metadata.displayID)
         let redactionReason = frame.metadata.redactionReason
         let preservedDisplayID = frame.metadata.displayID != 0 ? frame.metadata.displayID : frontmostMetadata.displayID
         let captureTrigger = frame.metadata.captureTrigger ?? Self.storedCaptureTrigger(for: trigger)
@@ -1118,7 +1343,10 @@ public actor CaptureManager: CaptureProtocol {
                 browserURL: frame.metadata.browserURL ?? frontmostMetadata.browserURL,
                 redactionReason: redactionReason,
                 captureTrigger: captureTrigger,
-                displayID: preservedDisplayID
+                displayID: stableDisplayID(forRuntimeDisplayID: preservedDisplayID),
+                mousePosition: Self.mousePositionWithinCapturedFrame(frame),
+                ocrRegions: frame.metadata.ocrRegions,
+                isFocused: !currentConfig.recordAllDisplays || preservedDisplayID == focusedDisplayID
             )
         } else {
             enrichedMetadata = FrameMetadata(
@@ -1128,7 +1356,10 @@ public actor CaptureManager: CaptureProtocol {
                 browserURL: nil,
                 redactionReason: redactionReason,
                 captureTrigger: captureTrigger,
-                displayID: preservedDisplayID
+                displayID: stableDisplayID(forRuntimeDisplayID: preservedDisplayID),
+                mousePosition: Self.mousePositionWithinCapturedFrame(frame),
+                ocrRegions: frame.metadata.ocrRegions,
+                isFocused: !currentConfig.recordAllDisplays || preservedDisplayID == focusedDisplayID
             )
         }
 
@@ -1138,7 +1369,8 @@ public actor CaptureManager: CaptureProtocol {
             width: frame.width,
             height: frame.height,
             bytesPerRow: frame.bytesPerRow,
-            metadata: enrichedMetadata
+            metadata: enrichedMetadata,
+            accessibilitySnapshot: frame.accessibilitySnapshot
         )
     }
 
@@ -1243,4 +1475,11 @@ extension MouseClickMonitor: CaptureMouseClickMonitoring {}
 
 public extension Notification.Name {
     static let activeDisplayDidChange = Notification.Name("activeDisplayDidChange")
+}
+
+extension CaptureManager {
+    private func stableDisplayID(forRuntimeDisplayID runtimeDisplayID: UInt32) -> UInt32 {
+        DisplayIdentityRegistry.shared.displayID(for: runtimeDisplayID)
+    }
+
 }

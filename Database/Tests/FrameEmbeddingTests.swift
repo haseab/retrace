@@ -4,13 +4,46 @@ import Shared
 import SQLCipher
 @testable import Database
 
-/// The `frame_embedding` table against a real SQLite database: the V20 migration, the indexer's cursors, and the
+/// The `frame_embedding` table against a real SQLite database: the V22 migration, the indexer's cursors, and the
 /// triggers that keep a vector from outliving the text it was made from.
 final class FrameEmbeddingTests: XCTestCase {
     private let model = "test-model/1"
     private var database: DatabaseManager!
     private var videoID: Int64 = 0
     private var segmentID: Int64 = 0
+
+    func testUpgradeFromProductionV21CreatesEmbeddingsWithoutChangingHistory() async throws {
+        let frame = try await insertFrame(text: "Quarterly project notes", index: 0)
+        let connection = await database.getConnection()
+        let db = try XCTUnwrap(connection)
+        XCTAssertEqual(sqlite3_exec(db, "DROP TABLE frame_embedding; DELETE FROM schema_migrations WHERE version > 21;", nil, nil, nil), SQLITE_OK)
+        try await MigrationRunner(db: db).runMigrations()
+        XCTAssertEqual(try scalar(db, "SELECT MAX(version) FROM schema_migrations"), 22)
+        XCTAssertEqual(try scalar(db, "SELECT COUNT(*) FROM frame WHERE id=\(frame.frameID)"), 1)
+        XCTAssertEqual(try scalar(db, "SELECT COUNT(*) FROM frame_embedding"), 0)
+        try await MigrationRunner(db: db).runMigrations()
+        XCTAssertEqual(try scalar(db, "SELECT COUNT(*) FROM schema_migrations WHERE version=22"), 1)
+    }
+
+    func testUpgradeFromLegacyEmbeddingV20PreservesVectorsAndRepairsStatusIndex() async throws {
+        let frame = try await insertFrame(text: "Quarterly project notes", index: 0)
+        _ = try await store([(source: frame, vector: Data(repeating: 0, count: 512))], model: model)
+        let connection = await database.getConnection()
+        let db = try XCTUnwrap(connection)
+        XCTAssertEqual(sqlite3_exec(db, "DELETE FROM schema_migrations WHERE version > 20; DROP INDEX idx_frame_processing_status; CREATE INDEX idx_frame_processing_status ON frame(processingStatus);", nil, nil, nil), SQLITE_OK)
+        try await MigrationRunner(db: db).runMigrations()
+        XCTAssertEqual(try scalar(db, "SELECT MAX(version) FROM schema_migrations"), 22)
+        XCTAssertEqual(try scalar(db, "SELECT COUNT(*) FROM frame_embedding WHERE frameId=\(frame.frameID)"), 1)
+        XCTAssertEqual(try scalar(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_frame_processing_status' AND sql LIKE '%WHERE processingStatus != 2%'"), 1)
+    }
+
+    private func scalar(_ db: OpaquePointer, _ sql: String) throws -> Int64 {
+        var statement: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, sql, -1, &statement, nil), SQLITE_OK)
+        defer { sqlite3_finalize(statement) }
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        return sqlite3_column_int64(statement, 0)
+    }
 
     func testMonthlySearchGrowthUsesRecentHistoryAndIncludesStoredVectors() async throws {
         let old = try await insertFrame(text: "Earlier project notes", index: 0)

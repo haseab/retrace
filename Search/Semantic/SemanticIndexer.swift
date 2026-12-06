@@ -213,7 +213,7 @@ public actor SemanticIndexer {
             set(blocked)
             return configuration.idleInterval
         }
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         if let reason = SmarterSearchSettings.pauseReason(defaults: defaults, onPower: isOnPower(),
                 lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) {
             await service.releaseModelsUnlessSearching()

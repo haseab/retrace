@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Combine
 import App
 import Shared
 
@@ -371,9 +372,7 @@ struct DashboardContentView: View {
         self._dashboardViewModel = StateObject(wrappedValue: dashboardViewModel)
     }
 
-    // The modifier chain is split across `rootContent` and `body` because a single
-    // chain of this length exceeds the type checker's time limit on Swift 6.4.
-    private var rootContent: some View {
+    private var dashboardWithAppearanceNotifications: some View {
         ZStack {
             if let showOnboarding = showOnboarding {
                 if showOnboarding {
@@ -432,12 +431,17 @@ struct DashboardContentView: View {
         }
     }
 
-    var body: some View {
-        rootContent
+    private var dashboardWithSettingsNotifications: some View {
+        dashboardWithAppearanceNotifications
         .onReceive(NotificationCenter.default.publisher(for: .toggleSettings)) { _ in
             // Toggle: if on settings go to dashboard, otherwise go to settings
+            let targetView: DashboardSelectedView
+            switch selectedView {
+            case .settings: targetView = .dashboard
+            default: targetView = .settings
+            }
             withAnimation(.easeInOut(duration: 0.2)) {
-                selectedView = selectedView == .settings ? .dashboard : .settings
+                selectedView = targetView
             }
             updateDashboardWindowTitle()
         }
@@ -480,6 +484,10 @@ struct DashboardContentView: View {
             DashboardWindowController.shared.show()
             updateDashboardWindowTitle()
         }
+    }
+
+    var body: some View {
+        dashboardWithSettingsNotifications
         .onReceive(NotificationCenter.default.publisher(for: .openSettingsPauseReminderInterval)) { _ in
             initialSettingsTab = .capture
             initialSettingsScrollTargetID = SettingsView.pauseReminderIntervalTargetID

@@ -1035,14 +1035,14 @@ public actor DataAdapter {
             LIMIT 1;
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else {
+        guard let statement = try connection.prepare(sql: sql) else {
             throw DataAdapterError.frameNotFound
         }
         defer { connection.finalize(statement) }
 
         sqlite3_bind_int64(statement, 1, videoID.value)
 
-        guard sqlite3_step(statement) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else {
             throw DataAdapterError.frameNotFound
         }
 
@@ -1273,6 +1273,412 @@ public actor DataAdapter {
         case .screenMemory, .timeScroll, .pensieve, .unknown:
             return []
         }
+    }
+
+    // MARK: - Multi-Display Queries
+
+    private enum TimelinePrimaryMode {
+        case mostRecent
+        case range(start: Date, end: Date)
+        case before(timestamp: Date)
+        case after(timestamp: Date)
+
+        var orderDirection: String {
+            switch self {
+            case .after, .range:
+                return "ASC"
+            case .before, .mostRecent:
+                return "DESC"
+            }
+        }
+    }
+
+    /// Get timeline payloads in a time range with secondaries from one denormalized query.
+    public func getTimelineFramesWithSecondaries(
+        from startDate: Date,
+        to endDate: Date,
+        limit: Int = 500,
+        filters: FilterCriteria? = nil
+    ) async throws -> [TimelineFramePayload] {
+        guard isInitialized else {
+            throw DataAdapterError.notInitialized
+        }
+
+        if shouldFallbackTimelineQueryToLegacy(
+            mode: .range(start: startDate, end: endDate),
+            filters: filters
+        ) {
+            let frames = try await getFramesWithVideoInfo(from: startDate, to: endDate, limit: limit, filters: filters)
+            return frames.map {
+                TimelineFramePayload(
+                    frame: $0.frame,
+                    videoInfo: $0.videoInfo,
+                    processingStatus: $0.processingStatus,
+                    secondaryFrames: []
+                )
+            }
+        }
+
+        return try await queryTimelineFramesWithSecondariesNative(
+            mode: .range(start: startDate, end: endDate),
+            limit: limit,
+            filters: filters
+        )
+    }
+
+    /// Get most recent timeline payloads with secondaries from one denormalized query.
+    public func getMostRecentTimelineFramesWithSecondaries(
+        limit: Int = 250,
+        filters: FilterCriteria? = nil
+    ) async throws -> [TimelineFramePayload] {
+        guard isInitialized else {
+            throw DataAdapterError.notInitialized
+        }
+
+        if shouldFallbackTimelineQueryToLegacy(mode: .mostRecent, filters: filters) {
+            let frames = try await getMostRecentFramesWithVideoInfo(limit: limit, filters: filters)
+            return frames.map {
+                TimelineFramePayload(
+                    frame: $0.frame,
+                    videoInfo: $0.videoInfo,
+                    processingStatus: $0.processingStatus,
+                    secondaryFrames: []
+                )
+            }
+        }
+
+        return try await queryTimelineFramesWithSecondariesNative(
+            mode: .mostRecent,
+            limit: limit,
+            filters: filters
+        )
+    }
+
+    /// Get timeline payloads before timestamp with secondaries from one denormalized query.
+    public func getTimelineFramesWithSecondariesBefore(
+        timestamp: Date,
+        limit: Int = 300,
+        filters: FilterCriteria? = nil
+    ) async throws -> [TimelineFramePayload] {
+        guard isInitialized else {
+            throw DataAdapterError.notInitialized
+        }
+
+        if shouldFallbackTimelineQueryToLegacy(mode: .before(timestamp: timestamp), filters: filters) {
+            let frames = try await getFramesWithVideoInfoBefore(timestamp: timestamp, limit: limit, filters: filters)
+            return frames.map {
+                TimelineFramePayload(
+                    frame: $0.frame,
+                    videoInfo: $0.videoInfo,
+                    processingStatus: $0.processingStatus,
+                    secondaryFrames: []
+                )
+            }
+        }
+
+        return try await queryTimelineFramesWithSecondariesNative(
+            mode: .before(timestamp: timestamp),
+            limit: limit,
+            filters: filters
+        )
+    }
+
+    /// Get timeline payloads after timestamp with secondaries from one denormalized query.
+    public func getTimelineFramesWithSecondariesAfter(
+        timestamp: Date,
+        limit: Int = 300,
+        filters: FilterCriteria? = nil
+    ) async throws -> [TimelineFramePayload] {
+        guard isInitialized else {
+            throw DataAdapterError.notInitialized
+        }
+
+        if shouldFallbackTimelineQueryToLegacy(mode: .after(timestamp: timestamp), filters: filters) {
+            let frames = try await getFramesWithVideoInfoAfter(timestamp: timestamp, limit: limit, filters: filters)
+            return frames.map {
+                TimelineFramePayload(
+                    frame: $0.frame,
+                    videoInfo: $0.videoInfo,
+                    processingStatus: $0.processingStatus,
+                    secondaryFrames: []
+                )
+            }
+        }
+
+        return try await queryTimelineFramesWithSecondariesNative(
+            mode: .after(timestamp: timestamp),
+            limit: limit,
+            filters: filters
+        )
+    }
+
+    /// Cross-source (Rewind + native) windows cannot be served by a single SQL statement.
+    /// We fallback to legacy multi-query behavior for those cases.
+    private func shouldFallbackTimelineQueryToLegacy(mode: TimelinePrimaryMode, filters: FilterCriteria?) -> Bool {
+        guard rewindConnection != nil, let cutoff = cutoffDate else { return false }
+
+        if let selectedSources = filters?.selectedSources, !selectedSources.isEmpty {
+            let includesNative = selectedSources.contains(.native)
+            let includesRewind = selectedSources.contains(.rewind)
+            if includesRewind && !includesNative {
+                return true
+            }
+            if includesRewind && includesNative {
+                return true
+            }
+            return false
+        }
+
+        switch mode {
+        case .mostRecent:
+            return false
+        case .range(let start, let end):
+            return start < cutoff || end < cutoff
+        case .before(let timestamp):
+            return timestamp <= cutoff
+        case .after(let timestamp):
+            return timestamp < cutoff
+        }
+    }
+
+    private func queryTimelineFramesWithSecondariesNative(
+        mode: TimelinePrimaryMode, limit: Int, filters: FilterCriteria?
+    ) async throws -> [TimelineFramePayload] {
+        let primary: [FrameWithVideoInfo]
+        switch mode {
+        case .range(let start, let end):
+            primary = try await getFramesWithVideoInfo(from: start, to: end, limit: limit, filters: filters)
+        case .mostRecent:
+            primary = try await getMostRecentFramesWithVideoInfo(limit: limit, filters: filters)
+        case .before(let timestamp):
+            primary = try await getFramesWithVideoInfoBefore(timestamp: timestamp, limit: limit, filters: filters)
+        case .after(let timestamp):
+            primary = try await getFramesWithVideoInfoAfter(timestamp: timestamp, limit: limit, filters: filters)
+        }
+        let secondary = try await getSecondaryDisplayFrames(forPrimaryFrameIDs: primary.filter { $0.frame.source == .native }.map { $0.frame.id })
+        return primary.map {
+            TimelineFramePayload(frame: $0.frame, videoInfo: $0.videoInfo,
+                                 processingStatus: $0.processingStatus,
+                                 secondaryFrames: secondary[$0.frame.id.value] ?? [])
+        }
+    }
+
+    /// Get the nearest frame for a specific display at or before a given timestamp.
+    /// Used for PIP carry-forward when a secondary display has no exact frame at the current timestamp.
+    public func getNearestFrame(displayID: UInt32, before timestamp: Date) async throws -> FrameWithVideoInfo? {
+        guard isInitialized else {
+            throw DataAdapterError.notInitialized
+        }
+
+        let config = retraceConfig
+        let connection = retraceConnection
+
+        let projection = Self.frameWithVideoProjection(source: config.source, tableAlias: "f")
+        let sql = """
+            SELECT f.id, f.createdAt, f.segmentId, f.videoId, f.videoFrameIndex,
+                   \(projection.encodedAtColumn), \(projection.processingStatusColumn), \(projection.redactionReasonColumn),
+                   \(projection.captureTriggerColumn), s.bundleID, s.windowName, s.browserUrl,
+                   \(projection.mousePositionColumn), \(projection.scrollPositionColumn), \(projection.videoCurrentTimeColumn),
+                   \(Self.videoInfoProjection(source: config.source, frameAlias: "f", videoAlias: "v"))
+            FROM frame f
+            LEFT JOIN segment s ON f.segmentId = s.id
+            LEFT JOIN video v ON f.videoId = v.id
+            WHERE f.displayID = ? AND f.createdAt <= ?
+              AND (f.rewritePurpose IS NULL OR f.rewritePurpose != 'deletion')
+            ORDER BY f.createdAt DESC
+            LIMIT 1
+            """
+
+        guard let statement = try? connection.prepare(sql: sql) else { return nil }
+        defer { connection.finalize(statement) }
+
+        sqlite3_bind_int(statement, 1, Int32(displayID))
+        config.bindDate(timestamp, to: statement, at: 2)
+
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+
+        return try Self.parseFrameWithVideoInfo(statement: statement, config: config)
+    }
+
+    /// Get secondary display payloads for a set of primary frame IDs using one SQL query.
+    /// For each primary frame and connected secondary display, returns the exact timestamp match
+    /// when available, otherwise nearest frame at or before the primary timestamp.
+    public func getSecondaryDisplayFrames(forPrimaryFrameIDs primaryFrameIDs: [FrameID]) async throws -> [Int64: [SecondaryDisplayFrameInfo]] {
+        guard isInitialized else {
+            throw DataAdapterError.notInitialized
+        }
+
+        guard !primaryFrameIDs.isEmpty else {
+            return [:]
+        }
+
+        let config = retraceConfig
+        let connection = retraceConnection
+        let frameIDList = primaryFrameIDs.map { String($0.value) }.joined(separator: ", ")
+
+        let sql = """
+            WITH primary_frames AS (
+                SELECT f.id, f.createdAt, f.displayID
+                FROM frame f
+                WHERE f.id IN (\(frameIDList))
+                  AND (f.rewritePurpose IS NULL OR f.rewritePurpose != 'deletion')
+            ),
+            connected_secondary AS (
+                SELECT
+                    p.id AS primary_id,
+                    p.createdAt AS primary_ts,
+                    ds.displayID AS secondary_display_id
+                FROM primary_frames p
+                JOIN display_session ds
+                  ON ds.connectedAt <= p.createdAt
+                 AND (ds.disconnectedAt IS NULL OR ds.disconnectedAt >= p.createdAt)
+                 AND ds.displayID <> p.displayID
+            ),
+            ranked_secondary AS (
+                SELECT
+                    cs.primary_id,
+                    cs.secondary_display_id,
+                    sf.id AS secondary_frame_id,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY cs.primary_id, cs.secondary_display_id
+                        ORDER BY sf.createdAt DESC, sf.id DESC
+                    ) AS rn
+                FROM connected_secondary cs
+                LEFT JOIN frame sf
+                  ON sf.displayID = cs.secondary_display_id
+                 AND sf.createdAt <= cs.primary_ts
+                 AND (sf.rewritePurpose IS NULL OR sf.rewritePurpose != 'deletion')
+            )
+            SELECT
+                rs.primary_id,
+                rs.secondary_display_id,
+                sf.videoFrameIndex,
+                v.path,
+                v.frameRate,
+                v.width,
+                v.height
+            FROM ranked_secondary rs
+            LEFT JOIN frame sf ON sf.id = rs.secondary_frame_id
+            LEFT JOIN video v ON v.id = sf.videoId
+            WHERE rs.rn = 1
+            ORDER BY rs.primary_id ASC, rs.secondary_display_id ASC
+            """
+
+        guard let statement = try? connection.prepare(sql: sql) else {
+            return [:]
+        }
+        defer { connection.finalize(statement) }
+
+        var secondaryByPrimaryFrameID: [Int64: [SecondaryDisplayFrameInfo]] = [:]
+
+        while sqlite3_step(statement) == SQLITE_ROW {
+            let primaryFrameID = sqlite3_column_int64(statement, 0)
+            let secondaryDisplayID = UInt32(sqlite3_column_int(statement, 1))
+            guard secondaryDisplayID != 0 else { continue }
+
+            let videoInfo: FrameVideoInfo?
+            if sqlite3_column_type(statement, 3) != SQLITE_NULL {
+                let frameIndex = Int(sqlite3_column_int(statement, 2))
+                let relativePath = String(cString: sqlite3_column_text(statement, 3))
+                let frameRate = sqlite3_column_double(statement, 4)
+                let width = sqlite3_column_type(statement, 5) != SQLITE_NULL ? Int(sqlite3_column_int(statement, 5)) : nil
+                let height = sqlite3_column_type(statement, 6) != SQLITE_NULL ? Int(sqlite3_column_int(statement, 6)) : nil
+
+                videoInfo = FrameVideoInfo(
+                    videoPath: "\(config.storageRoot)/\(relativePath)",
+                    frameIndex: frameIndex,
+                    frameRate: frameRate,
+                    width: width,
+                    height: height
+                )
+            } else {
+                videoInfo = nil
+            }
+
+            secondaryByPrimaryFrameID[primaryFrameID, default: []].append(
+                SecondaryDisplayFrameInfo(
+                    displayID: secondaryDisplayID,
+                    videoInfo: videoInfo
+                )
+            )
+        }
+
+        return secondaryByPrimaryFrameID
+    }
+
+    /// Get distinct display IDs that have frames in the given time range.
+    /// Used to discover which displays were active for PIP display.
+    public func getDistinctDisplayIDs(from startDate: Date, to endDate: Date) async throws -> [UInt32] {
+        guard isInitialized else {
+            throw DataAdapterError.notInitialized
+        }
+
+        let config = retraceConfig
+        let connection = retraceConnection
+
+        let sql = """
+            SELECT DISTINCT displayID
+            FROM frame
+            WHERE createdAt >= ? AND createdAt <= ?
+            ORDER BY displayID ASC
+            """
+
+        guard let statement = try? connection.prepare(sql: sql) else { return [] }
+        defer { connection.finalize(statement) }
+
+        config.bindDate(startDate, to: statement, at: 1)
+        config.bindDate(endDate, to: statement, at: 2)
+
+        var displayIDs: [UInt32] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            let displayID = UInt32(sqlite3_column_int(statement, 0))
+            displayIDs.append(displayID)
+        }
+
+        return displayIDs
+    }
+
+    /// Get distinct display IDs for a time range with persisted display names.
+    /// Uses a CTE so range filtering happens before joining the display lookup table.
+    public func getDistinctDisplaysWithNames(from startDate: Date, to endDate: Date) async throws -> [(displayID: UInt32, displayName: String?)] {
+        guard isInitialized else {
+            throw DataAdapterError.notInitialized
+        }
+
+        let config = retraceConfig
+        let connection = retraceConnection
+
+        let sql = """
+            WITH display_ids AS (
+                SELECT DISTINCT f.displayID
+                FROM frame f
+                WHERE f.createdAt >= ? AND f.createdAt <= ?
+            )
+            SELECT ids.displayID, d.name
+            FROM display_ids ids
+            LEFT JOIN display d ON d.displayID = ids.displayID
+            ORDER BY ids.displayID ASC
+            """
+
+        guard let statement = try? connection.prepare(sql: sql) else { return [] }
+        defer { connection.finalize(statement) }
+
+        config.bindDate(startDate, to: statement, at: 1)
+        config.bindDate(endDate, to: statement, at: 2)
+
+        var displays: [(displayID: UInt32, displayName: String?)] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            let displayID = UInt32(sqlite3_column_int(statement, 0))
+            let displayName: String?
+            if let nameCString = sqlite3_column_text(statement, 1) {
+                displayName = String(cString: nameCString)
+            } else {
+                displayName = nil
+            }
+            displays.append((displayID: displayID, displayName: displayName))
+        }
+
+        return displays
     }
 
     // MARK: - URL Bounding Box Detection
@@ -1965,14 +2371,14 @@ public actor DataAdapter {
             ? ""
             : " AND (rewritePurpose IS NULL OR rewritePurpose != 'deletion')"
         let sql = "SELECT id FROM frame WHERE createdAt = ?\(visibilityClause) LIMIT 1;"
-        guard let statement = try? connection.prepare(sql: sql) else {
+        guard let statement = try connection.prepare(sql: sql) else {
             throw DataAdapterError.frameNotFound
         }
         defer { connection.finalize(statement) }
 
         config.bindDate(timestamp, to: statement, at: 1)
 
-        guard sqlite3_step(statement) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else {
             throw DataAdapterError.frameNotFound
         }
 
@@ -2004,6 +2410,60 @@ public actor DataAdapter {
     }
 
     // MARK: - Private SQL Query Methods
+
+    private static func displayColumnProjection(config: DatabaseConfig, tableAlias: String = "f") -> String {
+        if config.source == .rewind {
+            return "0 AS displayID, 1 AS isFocused"
+        }
+        return "\(tableAlias).displayID, \(tableAlias).isFocused"
+    }
+
+    private static func subqueryDisplayColumnProjection(config: DatabaseConfig) -> String {
+        if config.source == .rewind {
+            return "0 AS displayID, 1 AS isFocused"
+        }
+        return "displayID, isFocused"
+    }
+
+    /// Appends display-focused predicates and returns true when query should short-circuit to empty.
+    private static func applyDisplayFilters(
+        filters: FilterCriteria?,
+        config: DatabaseConfig,
+        whereClauses: inout [String],
+        tableAlias: String = "f"
+    ) -> Bool {
+        guard let filters = filters else { return false }
+
+        if let displayID = filters.displayID {
+            if config.source == .rewind {
+                if displayID != 0 {
+                    return true
+                }
+            } else {
+                whereClauses.append("\(tableAlias.isEmpty ? "" : tableAlias + ".")displayID = ?")
+            }
+        }
+
+        if filters.focusedOnly == true, config.source != .rewind {
+            whereClauses.append("\(tableAlias.isEmpty ? "" : tableAlias + ".")isFocused = 1")
+        }
+
+        return false
+    }
+
+    private static func bindDisplayFilters(
+        filters: FilterCriteria?,
+        config: DatabaseConfig,
+        statement: OpaquePointer,
+        bindIndex: inout Int
+    ) {
+        guard let filters = filters else { return }
+
+        if let displayID = filters.displayID, config.source != .rewind {
+            sqlite3_bind_int(statement, Int32(bindIndex), Int32(displayID))
+            bindIndex += 1
+        }
+    }
 
     private struct FrameWithVideoProjection {
         let encodedAtColumn: String
@@ -2072,13 +2532,13 @@ public actor DataAdapter {
         videoAlias: String
     ) -> String {
         if source == .rewind {
-            return "\(videoAlias).path, \(videoAlias).frameRate, \(videoAlias).width, \(videoAlias).height, 0 as videoProcessingState, NULL as videoFileSize, NULL as videoFrameCount, NULL as videoReencodedAt"
+            return "\(videoAlias).path, \(videoAlias).frameRate, \(videoAlias).width, \(videoAlias).height, 0 as videoProcessingState, NULL as videoFileSize, NULL as videoFrameCount, NULL as videoReencodedAt, 0 AS displayID, 1 AS isFocused"
         }
 
         return """
             \(videoAlias).path, \(videoAlias).frameRate, \(videoAlias).width, \(videoAlias).height,
             \(videoAlias).processingState as videoProcessingState, \(videoAlias).fileSize as videoFileSize, \(videoAlias).frameCount as videoFrameCount,
-            (SELECT MAX(fr.rewrittenAt) FROM frame fr WHERE fr.videoId = \(frameAlias).videoId) as videoReencodedAt
+            (SELECT MAX(fr.rewrittenAt) FROM frame fr WHERE fr.videoId = \(frameAlias).videoId) as videoReencodedAt, \(frameAlias).displayID, \(frameAlias).isFocused
             """
     }
 
@@ -2108,6 +2568,10 @@ public actor DataAdapter {
         if let apps = filters?.selectedApps, !apps.isEmpty {
             let filterMode = filters?.appFilterMode ?? .include
             whereClauses.append(Self.buildAppFilterClause(apps: apps, mode: filterMode))
+        }
+
+        if applyDisplayFilters(filters: filters, config: config, whereClauses: &whereClauses) {
+            return []
         }
 
         // Tag filter - need to join with segment_tag
@@ -2152,7 +2616,7 @@ public actor DataAdapter {
             LIMIT ?;
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else { return [] }
+        guard let statement = try connection.prepare(sql: sql) else { return [] }
         defer { connection.finalize(statement) }
 
         config.bindDate(effectiveStartDate, to: statement, at: 1)
@@ -2161,10 +2625,12 @@ public actor DataAdapter {
         // Bind app bundle IDs
         if let apps = filters?.selectedApps, !apps.isEmpty {
             for (index, app) in apps.enumerated() {
-                sqlite3_bind_text(statement, Int32(bindIndex + index), (app as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(statement, Int32(bindIndex + index), (app as NSString).utf8String, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
             }
             bindIndex += apps.count
         }
+
+        bindDisplayFilters(filters: filters, config: config, statement: statement, bindIndex: &bindIndex)
 
         // Bind tag IDs
         if let tags = filters?.selectedTags, !tags.isEmpty {
@@ -2177,7 +2643,7 @@ public actor DataAdapter {
         sqlite3_bind_int(statement, Int32(bindIndex), Int32(limit))
 
         var frames: [FrameWithVideoInfo] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             if let frameWithVideo = try? Self.parseFrameWithVideoInfo(statement: statement, config: config) {
                 frames.append(frameWithVideo)
             }
@@ -2210,6 +2676,7 @@ public actor DataAdapter {
         if let boundaryClause = boundaryFilter.clause {
             subqueryWhereClauses.append(boundaryClause)
         }
+        if applyDisplayFilters(filters: filters, config: config, whereClauses: &subqueryWhereClauses, tableAlias: "") { return [] }
         let boundaryWhereClause = subqueryWhereClauses.isEmpty
             ? ""
             : "WHERE " + subqueryWhereClauses.joined(separator: " AND ")
@@ -2220,7 +2687,7 @@ public actor DataAdapter {
                    s.bundleID, s.windowName, s.browserUrl, \(projection.mousePositionColumn), \(projection.scrollPositionColumn), \(projection.videoCurrentTimeColumn),
                    \(Self.videoInfoProjection(source: config.source, frameAlias: "f", videoAlias: "v"))
             FROM (
-                SELECT id, createdAt, segmentId, videoId, videoFrameIndex, \(subqueryProjection.encodedAtColumn), \(subqueryProjection.processingStatusColumn), \(subqueryProjection.redactionReasonColumn), \(subqueryProjection.captureTriggerColumn), \(subqueryProjection.mousePositionColumn), \(subqueryProjection.scrollPositionColumn), \(subqueryProjection.videoCurrentTimeColumn)
+                SELECT id, createdAt, segmentId, videoId, videoFrameIndex, \(subqueryProjection.encodedAtColumn), \(subqueryProjection.processingStatusColumn), \(subqueryProjection.redactionReasonColumn), \(subqueryProjection.captureTriggerColumn), \(subqueryProjection.mousePositionColumn), \(subqueryProjection.scrollPositionColumn), \(subqueryProjection.videoCurrentTimeColumn), \(Self.subqueryDisplayColumnProjection(config: config))
                 FROM frame
                 \(boundaryWhereClause)
                 ORDER BY createdAt DESC
@@ -2231,7 +2698,7 @@ public actor DataAdapter {
             ORDER BY f.createdAt DESC
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else { return [] }
+        guard let statement = try connection.prepare(sql: sql) else { return [] }
         defer { connection.finalize(statement) }
 
         var bindIndex = 1
@@ -2240,10 +2707,11 @@ public actor DataAdapter {
             bindIndex += 1
         }
 
+        bindDisplayFilters(filters: filters, config: config, statement: statement, bindIndex: &bindIndex)
         sqlite3_bind_int(statement, Int32(bindIndex), Int32(limit))
 
         var frames: [FrameWithVideoInfo] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             if let frameWithVideo = try? Self.parseFrameWithVideoInfo(statement: statement, config: config) {
                 frames.append(frameWithVideo)
             }
@@ -2319,7 +2787,7 @@ public actor DataAdapter {
             if let db = connection.getConnection(), let errMsg = sqlite3_errmsg(db) {
                 Log.error("[Filter] SQLite error: \(String(cString: errMsg))", category: .database)
             }
-            return []
+            throw error
         }
         guard let stmt = statement else {
             Log.error("[Filter] Statement is nil after prepare!", category: .database)
@@ -2333,11 +2801,11 @@ public actor DataAdapter {
             bindIndex += 1
         }
         for app in filterComponents.appBundleIDs {
-            sqlite3_bind_text(stmt, bindIndex, (app as NSString).utf8String, -1, nil)
+            sqlite3_bind_text(stmt, bindIndex, (app as NSString).utf8String, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
             bindIndex += 1
         }
         for stringValue in filterComponents.metadataBindValues {
-            sqlite3_bind_text(stmt, bindIndex, (stringValue as NSString).utf8String, -1, nil)
+            sqlite3_bind_text(stmt, bindIndex, (stringValue as NSString).utf8String, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
             bindIndex += 1
         }
         for date in filterComponents.dateRangeBounds {
@@ -2362,14 +2830,14 @@ public actor DataAdapter {
 
         var frames: [FrameWithVideoInfo] = []
         var stepCount = 0
-        var stepResult = sqlite3_step(stmt)
+        var stepResult = try SQLiteReadStep.next(stmt)
 
         while stepResult == SQLITE_ROW {
             stepCount += 1
             if let frameWithVideo = try? Self.parseFrameWithVideoInfo(statement: stmt, config: config) {
                 frames.append(frameWithVideo)
             }
-            stepResult = sqlite3_step(stmt)
+            stepResult = try SQLiteReadStep.next(stmt)
         }
 
         if stepResult != SQLITE_DONE {
@@ -2465,6 +2933,7 @@ public actor DataAdapter {
             whereClauses.append(commentClause)
         }
 
+        if applyDisplayFilters(filters: filters, config: config, whereClauses: &whereClauses, tableAlias: "f") { return [] }
         let whereClause = whereClauses.joined(separator: " AND ")
 
         let projection = Self.frameWithVideoProjection(source: config.source, tableAlias: "f")
@@ -2482,20 +2951,20 @@ public actor DataAdapter {
             LIMIT ?
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else { return [] }
+        guard let statement = try connection.prepare(sql: sql) else { return [] }
         defer { connection.finalize(statement) }
 
         var bindIndex = 1
 
         if let apps = filters.selectedApps, !apps.isEmpty {
             for (index, app) in apps.enumerated() {
-                sqlite3_bind_text(statement, Int32(bindIndex + index), (app as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(statement, Int32(bindIndex + index), (app as NSString).utf8String, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
             }
             bindIndex += apps.count
         }
 
         for stringValue in segmentMetadataBindValues {
-            sqlite3_bind_text(statement, Int32(bindIndex), (stringValue as NSString).utf8String, -1, nil)
+            sqlite3_bind_text(statement, Int32(bindIndex), (stringValue as NSString).utf8String, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
             bindIndex += 1
         }
 
@@ -2514,10 +2983,11 @@ public actor DataAdapter {
             bindIndex += 1
         }
 
+        bindDisplayFilters(filters: filters, config: config, statement: statement, bindIndex: &bindIndex)
         sqlite3_bind_int(statement, Int32(bindIndex), Int32(limit))
 
         var frames: [FrameWithVideoInfo] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             if let frameWithVideo = try? Self.parseFrameWithVideoInfo(statement: statement, config: config) {
                 frames.append(frameWithVideo)
             }
@@ -2566,7 +3036,7 @@ public actor DataAdapter {
             LIMIT ?
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else { return [] }
+        guard let statement = try connection.prepare(sql: sql) else { return [] }
         defer { connection.finalize(statement) }
 
         var currentBindIndex: Int32 = 1
@@ -2591,7 +3061,7 @@ public actor DataAdapter {
         sqlite3_bind_int(statement, Int32(currentBindIndex), Int32(limit))
 
         var frames: [FrameWithVideoInfo] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             if let frameWithVideo = try? Self.parseFrameWithVideoInfo(statement: statement, config: config) {
                 frames.append(frameWithVideo)
             }
@@ -2639,7 +3109,7 @@ public actor DataAdapter {
             LIMIT ?
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else { return [] }
+        guard let statement = try connection.prepare(sql: sql) else { return [] }
         defer { connection.finalize(statement) }
 
         var currentBindIndex: Int32 = 1
@@ -2664,7 +3134,7 @@ public actor DataAdapter {
         sqlite3_bind_int(statement, Int32(currentBindIndex), Int32(limit))
 
         var frames: [FrameWithVideoInfo] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             if let frameWithVideo = try? Self.parseFrameWithVideoInfo(statement: statement, config: config) {
                 frames.append(frameWithVideo)
             }
@@ -2718,7 +3188,7 @@ public actor DataAdapter {
             LIMIT ?
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else {
+        guard let statement = try connection.prepare(sql: sql) else {
             return []
         }
         defer { connection.finalize(statement) }
@@ -2747,7 +3217,7 @@ public actor DataAdapter {
         sqlite3_bind_int(statement, Int32(currentBindIndex), Int32(limit))
 
         var frames: [FrameWithVideoInfo] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             if let frameWithVideo = try? Self.parseFrameWithVideoInfo(statement: statement, config: config) {
                 frames.append(frameWithVideo)
             }
@@ -2782,6 +3252,7 @@ public actor DataAdapter {
             whereClauses.append(Self.buildAppFilterClause(apps: apps, mode: filterMode))
         }
 
+
         // Tag filter - need to join with segment_tag
         let needsTagJoin = filters?.selectedTags != nil && !(filters?.selectedTags!.isEmpty ?? true)
         let tagJoin = needsTagJoin ? """
@@ -2797,6 +3268,7 @@ public actor DataAdapter {
             whereClauses.append(sourceBoundaryClause)
         }
 
+        if applyDisplayFilters(filters: filters, config: config, whereClauses: &whereClauses, tableAlias: "") { return [] }
         let whereClause = whereClauses.joined(separator: " AND ")
 
         // Normalize native-only frame columns across Retrace and Rewind.
@@ -2809,7 +3281,7 @@ public actor DataAdapter {
                    s.bundleID, s.windowName, s.browserUrl, \(projection.mousePositionColumn), \(projection.scrollPositionColumn), \(projection.videoCurrentTimeColumn),
                    \(Self.videoInfoProjection(source: config.source, frameAlias: "f", videoAlias: "v"))
             FROM (
-                SELECT id, createdAt, segmentId, videoId, videoFrameIndex, \(subqueryProjection.encodedAtColumn), \(subqueryProjection.processingStatusColumn), \(subqueryProjection.redactionReasonColumn), \(subqueryProjection.captureTriggerColumn), \(subqueryProjection.mousePositionColumn), \(subqueryProjection.scrollPositionColumn), \(subqueryProjection.videoCurrentTimeColumn)
+                SELECT id, createdAt, segmentId, videoId, videoFrameIndex, \(subqueryProjection.encodedAtColumn), \(subqueryProjection.processingStatusColumn), \(subqueryProjection.redactionReasonColumn), \(subqueryProjection.captureTriggerColumn), \(subqueryProjection.mousePositionColumn), \(subqueryProjection.scrollPositionColumn), \(subqueryProjection.videoCurrentTimeColumn), \(Self.subqueryDisplayColumnProjection(config: config))
                 FROM frame
                 WHERE \(whereClause)
                 ORDER BY createdAt DESC
@@ -2821,7 +3293,7 @@ public actor DataAdapter {
             ORDER BY f.createdAt DESC
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else { return [] }
+        guard let statement = try connection.prepare(sql: sql) else { return [] }
         defer { connection.finalize(statement) }
 
         // Bind timestamp
@@ -2830,7 +3302,7 @@ public actor DataAdapter {
         // Bind app bundle IDs
         if let apps = filters?.selectedApps, !apps.isEmpty {
             for (index, app) in apps.enumerated() {
-                sqlite3_bind_text(statement, Int32(bindIndex + index), (app as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(statement, Int32(bindIndex + index), (app as NSString).utf8String, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
             }
             bindIndex += apps.count
         }
@@ -2849,10 +3321,11 @@ public actor DataAdapter {
         }
 
         // Bind limit
+        bindDisplayFilters(filters: filters, config: config, statement: statement, bindIndex: &bindIndex)
         sqlite3_bind_int(statement, Int32(bindIndex), Int32(limit))
 
         var frames: [FrameWithVideoInfo] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             if let frameWithVideo = try? Self.parseFrameWithVideoInfo(statement: statement, config: config) {
                 frames.append(frameWithVideo)
             }
@@ -2901,6 +3374,7 @@ public actor DataAdapter {
             whereClauses.append(sourceBoundaryClause)
         }
 
+        if applyDisplayFilters(filters: filters, config: config, whereClauses: &whereClauses, tableAlias: "") { return [] }
         let whereClause = whereClauses.joined(separator: " AND ")
 
         // Normalize native-only frame columns across Retrace and Rewind.
@@ -2913,7 +3387,7 @@ public actor DataAdapter {
                    s.bundleID, s.windowName, s.browserUrl, \(projection.mousePositionColumn), \(projection.scrollPositionColumn), \(projection.videoCurrentTimeColumn),
                    \(Self.videoInfoProjection(source: config.source, frameAlias: "f", videoAlias: "v"))
             FROM (
-                SELECT id, createdAt, segmentId, videoId, videoFrameIndex, \(subqueryProjection.encodedAtColumn), \(subqueryProjection.processingStatusColumn), \(subqueryProjection.redactionReasonColumn), \(subqueryProjection.captureTriggerColumn), \(subqueryProjection.mousePositionColumn), \(subqueryProjection.scrollPositionColumn), \(subqueryProjection.videoCurrentTimeColumn)
+                SELECT id, createdAt, segmentId, videoId, videoFrameIndex, \(subqueryProjection.encodedAtColumn), \(subqueryProjection.processingStatusColumn), \(subqueryProjection.redactionReasonColumn), \(subqueryProjection.captureTriggerColumn), \(subqueryProjection.mousePositionColumn), \(subqueryProjection.scrollPositionColumn), \(subqueryProjection.videoCurrentTimeColumn), \(Self.subqueryDisplayColumnProjection(config: config))
                 FROM frame
                 WHERE \(whereClause)
                 ORDER BY createdAt ASC
@@ -2925,7 +3399,7 @@ public actor DataAdapter {
             ORDER BY f.createdAt ASC
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else { return [] }
+        guard let statement = try connection.prepare(sql: sql) else { return [] }
         defer { connection.finalize(statement) }
 
         // Bind timestamp
@@ -2934,7 +3408,7 @@ public actor DataAdapter {
         // Bind app bundle IDs
         if let apps = filters?.selectedApps, !apps.isEmpty {
             for (index, app) in apps.enumerated() {
-                sqlite3_bind_text(statement, Int32(bindIndex + index), (app as NSString).utf8String, -1, nil)
+                sqlite3_bind_text(statement, Int32(bindIndex + index), (app as NSString).utf8String, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
             }
             bindIndex += apps.count
         }
@@ -2953,10 +3427,11 @@ public actor DataAdapter {
         }
 
         // Bind limit
+        bindDisplayFilters(filters: filters, config: config, statement: statement, bindIndex: &bindIndex)
         sqlite3_bind_int(statement, Int32(bindIndex), Int32(limit))
 
         var frames: [FrameWithVideoInfo] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             if let frameWithVideo = try? Self.parseFrameWithVideoInfo(statement: statement, config: config) {
                 frames.append(frameWithVideo)
             }
@@ -2991,7 +3466,7 @@ public actor DataAdapter {
             WHERE f.id = ?\(visibilityClause)\(boundaryClause)
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else { return nil }
+        guard let statement = try connection.prepare(sql: sql) else { return nil }
         defer { connection.finalize(statement) }
 
         sqlite3_bind_int64(statement, 1, id.value)
@@ -3001,7 +3476,7 @@ public actor DataAdapter {
             bindIndex += 1
         }
 
-        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else { return nil }
 
         return try Self.parseFrameWithVideoInfo(statement: statement, config: config)
     }
@@ -3089,7 +3564,7 @@ public actor DataAdapter {
             LIMIT 1
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else { return nil }
+        guard let statement = try connection.prepare(sql: sql) else { return nil }
         defer { connection.finalize(statement) }
 
         var bindIndex: Int32 = 1
@@ -3116,7 +3591,7 @@ public actor DataAdapter {
         }
         sqlite3_bind_int64(statement, bindIndex, anchorFrameID.value)
 
-        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else { return nil }
         return try Self.parseVisibleBlockBoundaryHit(statement: statement, config: config)
     }
 
@@ -3153,12 +3628,12 @@ public actor DataAdapter {
             LIMIT 1;
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else { return nil }
+        guard let statement = try connection.prepare(sql: sql) else { return nil }
         defer { connection.finalize(statement) }
 
         config.bindDate(timestamp, to: statement, at: 1)
 
-        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else { return nil }
 
         guard let relativePath = Self.getTextOrNil(statement, 1) else { return nil }
 
@@ -3191,14 +3666,14 @@ public actor DataAdapter {
             ORDER BY startDate ASC;
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else { return [] }
+        guard let statement = try connection.prepare(sql: sql) else { return [] }
         defer { connection.finalize(statement) }
 
         config.bindDate(startDate, to: statement, at: 1)
         config.bindDate(endDate, to: statement, at: 2)
 
         var segments: [Segment] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             if let segment = try? Self.parseSegment(statement: statement, config: config) {
                 segments.append(segment)
             }
@@ -3216,12 +3691,12 @@ public actor DataAdapter {
             isRewindDatabase: config.source == .rewind
         ).map { " AND \($0)" } ?? ""
         let frameSql = "SELECT id FROM frame WHERE createdAt = ?\(visibilityClause) LIMIT 1;"
-        guard let frameStatement = try? connection.prepare(sql: frameSql) else { return [] }
+        guard let frameStatement = try connection.prepare(sql: frameSql) else { return [] }
         defer { connection.finalize(frameStatement) }
 
         config.bindDate(timestamp, to: frameStatement, at: 1)
 
-        guard sqlite3_step(frameStatement) == SQLITE_ROW else { return [] }
+        guard try SQLiteReadStep.next(frameStatement) == SQLITE_ROW else { return [] }
 
         let frameID = FrameID(value: sqlite3_column_int64(frameStatement, 0))
         return try getAllOCRNodes(frameID: frameID, connection: connection, config: config)
@@ -3272,13 +3747,13 @@ public actor DataAdapter {
             ORDER BY n.nodeOrder ASC;
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else { return [] }
+        guard let statement = try connection.prepare(sql: sql) else { return [] }
         defer { connection.finalize(statement) }
 
         sqlite3_bind_int64(statement, 1, frameID.value)
 
         var nodes: [OCRNodeWithText] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             if let node = parseOCRNodeFromRow(statement: statement) {
                 nodes.append(node)
             }
@@ -3301,7 +3776,7 @@ public actor DataAdapter {
             LIMIT 100;
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else { return [] }
+        guard let statement = try connection.prepare(sql: sql) else { return [] }
         defer { connection.finalize(statement) }
 
         var bindIndex = 1
@@ -3311,7 +3786,7 @@ public actor DataAdapter {
         }
 
         var bundleIDs: [String] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             guard let bundleIDPtr = sqlite3_column_text(statement, 0) else { continue }
             bundleIDs.append(String(cString: bundleIDPtr))
         }
@@ -3336,12 +3811,12 @@ public actor DataAdapter {
             LIMIT 1;
             """
 
-        guard let frameStmt = try? connection.prepare(sql: frameSQL) else { return nil }
+        guard let frameStmt = try connection.prepare(sql: frameSQL) else { return nil }
         defer { connection.finalize(frameStmt) }
 
         config.bindDate(timestamp, to: frameStmt, at: 1)
 
-        guard sqlite3_step(frameStmt) == SQLITE_ROW else { return nil }
+        guard try SQLiteReadStep.next(frameStmt) == SQLITE_ROW else { return nil }
 
         let frameId = sqlite3_column_int64(frameStmt, 0)
         guard let browserUrlPtr = sqlite3_column_text(frameStmt, 1) else { return nil }
@@ -3361,12 +3836,12 @@ public actor DataAdapter {
             ) ds ON ds.docid = src.id;
             """
 
-        guard let ftsStmt = try? connection.prepare(sql: ftsSQL) else { return nil }
+        guard let ftsStmt = try connection.prepare(sql: ftsSQL) else { return nil }
         defer { connection.finalize(ftsStmt) }
 
         sqlite3_bind_int64(ftsStmt, 1, frameId)
 
-        guard sqlite3_step(ftsStmt) == SQLITE_ROW else { return nil }
+        guard try SQLiteReadStep.next(ftsStmt) == SQLITE_ROW else { return nil }
 
         let c0Text = sqlite3_column_text(ftsStmt, 0).map { String(cString: $0) } ?? ""
         let c1Text = sqlite3_column_text(ftsStmt, 1).map { String(cString: $0) } ?? ""
@@ -3381,7 +3856,7 @@ public actor DataAdapter {
             ORDER BY nodeOrder ASC;
             """
 
-        guard let nodesStmt = try? connection.prepare(sql: nodesSQL) else { return nil }
+        guard let nodesStmt = try connection.prepare(sql: nodesSQL) else { return nil }
         defer { connection.finalize(nodesStmt) }
 
         sqlite3_bind_int64(nodesStmt, 1, frameId)
@@ -3389,7 +3864,7 @@ public actor DataAdapter {
         var bestMatch: (x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat, score: Int)?
         var bestPathFallback: (x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat, score: Int)?
 
-        while sqlite3_step(nodesStmt) == SQLITE_ROW {
+        while try SQLiteReadStep.next(nodesStmt) == SQLITE_ROW {
             let textOffset = Int(sqlite3_column_int(nodesStmt, 1))
             let textLength = Int(sqlite3_column_int(nodesStmt, 2))
             let leftX = CGFloat(sqlite3_column_double(nodesStmt, 3))
@@ -3850,7 +4325,7 @@ public actor DataAdapter {
             ORDER BY b.rank ASC, b.frame_id ASC
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else {
+        guard let statement = try connection.prepare(sql: sql) else {
             return SearchResults(query: query, results: [], searchTimeMs: 0)
         }
         defer { connection.finalize(statement) }
@@ -3898,7 +4373,7 @@ public actor DataAdapter {
         }
 
         var batch: [RelevantSearchRow] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             let frameId = sqlite3_column_int64(statement, 0)
             let timestamp = config.parseDate(from: statement, column: 1) ?? Date()
             let segmentId = sqlite3_column_int64(statement, 2)
@@ -4947,7 +5422,7 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
             }
 
             var batchRows: [FrameSearchRow] = []
-            while sqlite3_step(statement) == SQLITE_ROW {
+            while try SQLiteReadStep.next(statement) == SQLITE_ROW {
                 let frameId = sqlite3_column_int64(statement, 0)
                 let timestamp = config.parseDate(from: statement, column: 1) ?? Date()
                 let segmentId = sqlite3_column_int64(statement, 2)
@@ -5250,8 +5725,8 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         switch parsed {
         case .exactPhrase(let phrase):
             return (
-                clause: "COALESCE(\(columnName), '') \(op) ?",
-                bindValues: ["%\(phrase)%"]
+                clause: "INSTR(LOWER(COALESCE(\(columnName), '')), LOWER(?)) \(negate ? "= 0" : "> 0")",
+                bindValues: [phrase]
             )
         case .tokens(let tokens):
             // Exclusion must reject rows matching any token, so combine NOT LIKE terms with AND.
@@ -5552,6 +6027,13 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         }
 
         var whereClauses: [String] = []
+        if config.source == .rewind {
+            if let displayID = filters.displayID, displayID != 0 { whereClauses.append("0 = 1") }
+        } else {
+            if let displayID = filters.displayID { whereClauses.append("f.displayID = \(displayID)") }
+            if filters.focusedOnly == true { whereClauses.append("f.isFocused = 1") }
+        }
+
         var metadataBindValues: [String] = []
 
         if let visibilityClause = Self.nativeVisibleFrameClause(
@@ -5690,12 +6172,12 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         var currentBindIndex = bindIndex
 
         for app in components.appBundleIDs {
-            sqlite3_bind_text(statement, currentBindIndex, (app as NSString).utf8String, -1, nil)
+            sqlite3_bind_text(statement, currentBindIndex, (app as NSString).utf8String, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
             currentBindIndex += 1
         }
 
         for stringValue in components.metadataBindValues {
-            sqlite3_bind_text(statement, currentBindIndex, (stringValue as NSString).utf8String, -1, nil)
+            sqlite3_bind_text(statement, currentBindIndex, (stringValue as NSString).utf8String, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
             currentBindIndex += 1
         }
 
@@ -5799,6 +6281,9 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         let frameCount = sqlite3_column_type(statement, 21) != SQLITE_NULL ? Int(sqlite3_column_int(statement, 21)) : nil
         let videoReencodedAt = config.parseDate(from: statement, column: 22)
 
+        let displayID = UInt32(sqlite3_column_int(statement, 23))
+        let isFocused = sqlite3_column_int(statement, 24) != 0
+
         let metadata = FrameMetadata(
             appBundleID: bundleID.isEmpty ? nil : bundleID,
             appName: bundleID.components(separatedBy: ".").last,
@@ -5806,8 +6291,9 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
             browserURL: browserUrl,
             redactionReason: redactionReason,
             captureTrigger: captureTrigger,
-            displayID: 0,
-            mousePosition: mousePosition.map { CGPoint(x: $0.x, y: $0.y) }
+            displayID: displayID,
+            mousePosition: mousePosition.map { CGPoint(x: $0.x, y: $0.y) },
+            isFocused: isFocused
         )
 
         let frame = FrameReference(
@@ -6037,7 +6523,7 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
                 """
         }
 
-        guard let statement = try? connection.prepare(sql: sql) else {
+        guard let statement = try connection.prepare(sql: sql) else {
             return []
         }
         defer { connection.finalize(statement) }
@@ -6049,7 +6535,7 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         }
 
         var dates: [Date] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             guard let date = config.parseDate(from: statement, column: 0) else { continue }
             dates.append(date)
         }
@@ -6088,7 +6574,7 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
             ORDER BY dayTimestamp DESC
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else {
+        guard let statement = try connection.prepare(sql: sql) else {
             return []
         }
         defer { connection.finalize(statement) }
@@ -6107,7 +6593,7 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         )
 
         var dates: [Date] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             guard let date = config.parseDate(from: statement, column: 0) else { continue }
             dates.append(date)
         }
@@ -6248,7 +6734,7 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
             ORDER BY hourTimestamp ASC
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else {
+        guard let statement = try connection.prepare(sql: sql) else {
             return []
         }
         defer { connection.finalize(statement) }
@@ -6257,7 +6743,7 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         sqlite3_bind_int64(statement, 2, endMs)
 
         var hours: [Date] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             let timestampMs = sqlite3_column_int64(statement, 0)
             // Return actual timestamp (not normalized) so navigation can find frames
             let timestamp = Date(timeIntervalSince1970: Double(timestampMs) / 1000.0)
@@ -6302,16 +6788,16 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
             ORDER BY hourTimestamp ASC
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else {
+        guard let statement = try connection.prepare(sql: sql) else {
             return []
         }
         defer { connection.finalize(statement) }
 
-        sqlite3_bind_text(statement, 1, (startISO as NSString).utf8String, -1, nil)
-        sqlite3_bind_text(statement, 2, (endISO as NSString).utf8String, -1, nil)
+        sqlite3_bind_text(statement, 1, (startISO as NSString).utf8String, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        sqlite3_bind_text(statement, 2, (endISO as NSString).utf8String, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
 
         var hours: [Date] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             guard let cString = sqlite3_column_text(statement, 0) else { continue }
             let isoString = String(cString: cString)
             // Return actual timestamp (not normalized) so navigation can find frames
@@ -6361,7 +6847,7 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
             ORDER BY hourTimestamp ASC
             """
 
-        guard let statement = try? connection.prepare(sql: sql) else {
+        guard let statement = try connection.prepare(sql: sql) else {
             return []
         }
         defer { connection.finalize(statement) }
@@ -6383,7 +6869,7 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         config.bindDate(endOfDay, to: statement, at: bindIndex)
 
         var timestamps: [Date] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             guard let timestamp = config.parseDate(from: statement, column: 0) else { continue }
             timestamps.append(timestamp)
         }

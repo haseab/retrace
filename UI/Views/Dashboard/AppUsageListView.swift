@@ -99,6 +99,17 @@ enum DashboardWindowTitleFormatter {
         return title
     }
 
+    /// Strip the enclosing prefix for display without changing the original window target.
+    static func childDisplayTitle(for rawTitle: String, appBundleID: String, groupPrefix: String? = nil) -> String {
+        let title = displayTitle(for: rawTitle, appBundleID: appBundleID)
+        guard let groupPrefix, let separator = title.range(of: " - "),
+              title[..<separator.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines) == groupPrefix else {
+            return title
+        }
+        let childTitle = String(title[separator.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return childTitle.isEmpty ? title : childTitle
+    }
+
     private static func isChromePWABundleID(_ bundleID: String) -> Bool {
         chromePWABundlePrefixes.contains { bundleID.hasPrefix($0) }
     }
@@ -122,6 +133,46 @@ enum DashboardWindowTitleFormatter {
     }
 }
 
+/// Groups already aggregated windows without changing their original action targets.
+enum DashboardWindowGrouping {
+    struct Group: Identifiable, Sendable {
+        var id: String { title }
+        let title: String
+        let windows: [WindowUsageData]
+        let duration: TimeInterval
+        let percentage: Double
+        let isExpandable: Bool
+
+        var summary: WindowUsageData {
+            WindowUsageData(windowName: title, isWebsite: false, duration: duration,
+                            percentage: percentage, tabCount: windows.count)
+        }
+    }
+
+    static func prefix(_ title: String) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Untitled Window" }
+        guard let separator = trimmed.range(of: " - ") else { return trimmed }
+        let prefix = String(trimmed[..<separator.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return prefix.isEmpty ? trimmed : prefix
+    }
+
+    static func groups(_ windows: [WindowUsageData], appBundleID: String) -> [Group] {
+        let grouped = Dictionary(grouping: windows) { window in
+            prefix(DashboardWindowTitleFormatter.displayTitle(for: window.displayName, appBundleID: appBundleID))
+        }
+        return grouped.map { title, windows in
+            Group(title: title, windows: windows,
+                  duration: windows.reduce(0) { $0 + $1.duration },
+                  percentage: windows.reduce(0) { $0 + $1.percentage },
+                  isExpandable: windows.count > 1 || title != DashboardWindowTitleFormatter.displayTitle(
+                    for: windows[0].displayName, appBundleID: appBundleID))
+        }.sorted {
+            $0.duration == $1.duration ? $0.title < $1.title : $0.duration > $1.duration
+        }
+    }
+}
+
 /// List-style view for app usage data with expandable window details
 struct AppUsageListView: View {
     let apps: [AppUsageData]
@@ -133,6 +184,9 @@ struct AppUsageListView: View {
     var onWindowTapped: ((AppUsageData, WindowUsageData) -> Void)? = nil
     var onUsageAction: ((DashboardUsageTarget, DashboardUsageAction) -> Void)? = nil
 
+    var onGroupingAction: ((String, Bool) -> Void)? = nil
+
+    @State private var prefixGroups: [String: [DashboardWindowGrouping.Group]] = [:]
     @State private var hoveredAppIndex: Int? = nil
     @State private var hoveredWindowKey: String? = nil
     @State private var displayedCount: Int = 20
@@ -157,7 +211,7 @@ struct AppUsageListView: View {
         ZStack {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 8) {
-                    ForEach(Array(apps.prefix(displayedCount).enumerated()), id: \.offset) { index, app in
+                    ForEach(Array(apps.prefix(displayedCount).enumerated()), id: \.element.appBundleID) { index, app in
                         VStack(spacing: 0) {
                             appUsageRow(index: index, app: app, layoutSize: layoutSize)
 
@@ -210,7 +264,7 @@ struct AppUsageListView: View {
         let isLoadingMore = isLoading && !windows.isEmpty
 
         VStack(spacing: 4) {
-            if isLoading && windows.isEmpty {
+            if isLoading && (windows.isEmpty || !isBrowser) {
                 HStack {
                     Spacer()
                     SpinnerView(size: 14, lineWidth: 2, color: .retraceSecondary)
@@ -227,6 +281,8 @@ struct AppUsageListView: View {
                 }
                 .padding(.vertical, 8)
                 .padding(.leading, layoutSize.windowRowIndent)
+            } else if !isBrowser {
+                prefixRows(for: app, layoutSize: layoutSize)
             } else {
                 ForEach(Array(displayedWindows.enumerated()), id: \.element.id) { index, window in
                     // For browsers, show websites view with expandable rows for domain tabs
@@ -282,6 +338,41 @@ struct AppUsageListView: View {
     }
 
 
+    private func prefixRows(for app: AppUsageData, layoutSize: AppUsageLayoutSize) -> some View {
+        let groups = prefixGroups[app.appBundleID] ?? []
+        let count = displayedWindowCounts[app.appBundleID] ?? initialWindowCount
+        let color = Color.segmentColor(for: app.appBundleID)
+        return VStack(spacing: 4) {
+            ForEach(Array(groups.prefix(count).enumerated()), id: \.element.id) { index, group in
+                let groupKey = "\(app.appBundleID)_prefix_\(group.id)"
+                VStack(spacing: 0) {
+                    websiteRow(window: group.isExpandable ? group.summary : group.windows[0],
+                               app: app, appColor: color, layoutSize: layoutSize,
+                               rowIndex: index, prefixGroup: group)
+                    if group.isExpandable && expandedDomainKey == groupKey {
+                        let visibleCount = displayedDomainTabCounts[groupKey] ?? initialDomainTabCount
+                        VStack(spacing: 2) {
+                            ForEach(group.windows.prefix(visibleCount)) { window in
+                                domainTabRow(tab: window, app: app, appColor: color, layoutSize: layoutSize, groupPrefix: group.title)
+                            }
+                            if group.windows.count > visibleCount {
+                                domainTabLoadMoreButton(domainKey: groupKey,
+                                    remainingCount: group.windows.count - visibleCount,
+                                    layoutSize: layoutSize, isPrefixGroup: true)
+                            }
+                        }
+                        .padding(.top, 4)
+                        .padding(.bottom, 6)
+                        .transition(.opacity.animation(.easeInOut(duration: 0.15)))
+                    }
+                }
+            }
+            if groups.count > count {
+                windowLoadMoreButton(for: app, remainingCount: groups.count - count, layoutSize: layoutSize)
+            }
+        }
+    }
+
     // MARK: - Window Load More Button
 
     private func windowLoadMoreButton(for app: AppUsageData, remainingCount: Int, layoutSize: AppUsageLayoutSize) -> some View {
@@ -289,6 +380,7 @@ struct AppUsageListView: View {
         let isLoading = loadingWindows.contains(app.appBundleID)
 
         return Button(action: {
+            if !app.isBrowser { onGroupingAction?("more_groups", true) }
             let currentCount = displayedWindowCounts[app.appBundleID] ?? initialWindowCount
             let desiredCount = currentCount + windowLoadIncrement
             let cachedCount = windowUsageCache[app.appBundleID]?.count ?? 0
@@ -468,119 +560,27 @@ struct AppUsageListView: View {
 
     // MARK: - Website Row (Expandable) or Window Fallback Row
 
-    /// Website row in "Websites" mode that can expand to show tabs for that domain
-    /// For window fallbacks (isWebsite=false), shows app icon instead of favicon and doesn't expand
-    private func websiteRow(window: WindowUsageData, app: AppUsageData, appColor: Color, layoutSize: AppUsageLayoutSize, rowIndex: Int) -> some View {
-        let domainKey = "\(app.appBundleID)_\(window.displayName)"
-        let isExpanded = window.isWebsite && expandedDomainKey == domainKey
+    /// Shared expandable row for website domains and window-title prefixes.
+    /// Plain window fallbacks keep their app icon and open directly.
+    private func websiteRow(window: WindowUsageData, app: AppUsageData, appColor: Color, layoutSize: AppUsageLayoutSize, rowIndex: Int, prefixGroup: DashboardWindowGrouping.Group? = nil) -> some View {
+        let domainKey = prefixGroup.map { "\(app.appBundleID)_prefix_\($0.id)" }
+            ?? "\(app.appBundleID)_\(window.displayName)"
+        let isExpandable = prefixGroup?.isExpandable ?? window.isWebsite
+        let isExpanded = isExpandable && expandedDomainKey == domainKey
         let isHovered = hoveredWindowKey == domainKey
-        let displayTitle = DashboardWindowTitleFormatter.displayTitle(
+        let displayTitle = prefixGroup?.title ?? DashboardWindowTitleFormatter.displayTitle(
             for: window.displayName,
             appBundleID: app.appBundleID
         )
 
-        return HStack(spacing: layoutSize.rowSpacing) {
-            // Expand/collapse chevron - only show for websites (not window fallbacks)
-            if window.isWebsite {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundColor(.retraceSecondary.opacity(0.5))
-                    .frame(width: 10)
-                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                    .animation(.easeInOut(duration: 0.2), value: isExpanded)
-            } else {
-                // Spacer for alignment when no chevron
-                Spacer()
-                    .frame(width: 10)
-            }
-
-            // Indent spacer + icon (favicon for websites, app icon for window fallbacks)
-            HStack(spacing: 8) {
-                Spacer()
-                    .frame(width: layoutSize.rankWidth - 14)
-
-                if window.isWebsite {
-                    FaviconView(domain: window.displayName, size: 20, fallbackColor: appColor)
-                } else {
-                    // Window fallback: use app icon
-                    AppIconView(bundleID: app.appBundleID, size: 20)
+        return Button {
+            if let group = prefixGroup, group.isExpandable {
+                let expanding = expandedDomainKey != domainKey
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    expandedDomainKey = expanding ? domainKey : nil
                 }
-            }
-
-            // Domain name or window name with tab count metadata for websites
-            VStack(alignment: .leading, spacing: 2) {
-                Text(displayTitle)
-                    .font(layoutSize.windowNameFont)
-                    .foregroundColor(.retracePrimary.opacity(0.85))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                if window.isWebsite {
-                    if let tabCount = window.tabCount {
-                        Text(tabCountLabel(tabCount))
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundColor(.retraceSecondary.opacity(0.65))
-                    }
-                }
-            }
-
-            Spacer()
-
-            // Use a fixed slot width here instead of GeometryReader to avoid
-            // geometry-driven relayout churn in the animated browser expansion.
-            let progressBarSlotWidth = layoutSize.progressBarWidth * 0.6
-            let progressBarSlotHeight = layoutSize.progressBarHeight - 1
-            let progressBarFillWidth = max(progressBarSlotWidth * window.percentage, 4)
-            ZStack(alignment: .trailing) {
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(Color.white.opacity(0.03))
-
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(appColor.opacity(0.5))
-                    .frame(width: progressBarFillWidth)
-            }
-            .frame(width: progressBarSlotWidth, height: progressBarSlotHeight)
-
-            // Duration and percentage
-            VStack(alignment: .trailing, spacing: 1) {
-                Text(formatDuration(window.duration))
-                    .font(layoutSize.windowDurationFont)
-                    .foregroundColor(.retracePrimary.opacity(0.85))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.9)
-
-                Text(String(format: "%.1f%%", window.percentage * 100))
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundColor(.retraceSecondary.opacity(0.7))
-            }
-            .frame(width: layoutSize.durationWidth, alignment: .trailing)
-        }
-        .padding(.horizontal, layoutSize.horizontalPadding)
-        .padding(.vertical, layoutSize.verticalPadding * 0.6)
-        .padding(.leading, layoutSize.windowRowIndent - layoutSize.rankWidth - 14)
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(isHovered || isExpanded ? Color.white.opacity(0.03) : Color.clear)
-        )
-        .scaleEffect(isHovered ? 1.01 : 1.0)
-        .animation(.easeInOut(duration: 0.15), value: isHovered)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.1)) {
-                hoveredWindowKey = hovering ? domainKey : nil
-            }
-            if hovering {
-                NSCursor.pointingHand.push()
-                // Preload domain tabs on hover (only for websites)
-                if window.isWebsite && domainTabsCache[domainKey] == nil && !loadingDomainTabs.contains(domainKey) {
-                    loadDomainTabs(for: app, domain: window.displayName)
-                }
-            } else {
-                NSCursor.pop()
-            }
-        }
-        .onTapGesture {
-            if window.isWebsite {
+                onGroupingAction?(expanding ? "expanded" : "collapsed", true)
+            } else if window.isWebsite {
                 // Websites expand to show tabs
                 withAnimation(.easeInOut(duration: 0.2)) {
                     if expandedDomainKey == domainKey {
@@ -597,12 +597,118 @@ struct AppUsageListView: View {
                 // Window fallbacks: trigger tap action to open timeline
                 onWindowTapped?(app, window)
             }
+        } label: {
+            HStack(spacing: layoutSize.rowSpacing) {
+                // The same hierarchy for websites and title-prefix groups.
+                if isExpandable {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundColor(.retraceSecondary.opacity(0.5))
+                        .frame(width: 10)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .animation(.easeInOut(duration: 0.2), value: isExpanded)
+                } else {
+                    // Spacer for alignment when no chevron
+                    Spacer()
+                        .frame(width: 10)
+                }
+
+                // Indent spacer + icon (favicon for websites, app icon for window fallbacks)
+                HStack(spacing: 8) {
+                    Spacer()
+                        .frame(width: layoutSize.rankWidth - 14)
+
+                    if window.isWebsite {
+                        FaviconView(domain: window.displayName, size: 20, fallbackColor: appColor)
+                    } else {
+                        // Window fallback: use app icon
+                        AppIconView(bundleID: app.appBundleID, size: 20)
+                    }
+                }
+
+                // Domain name or window name with tab count metadata for websites
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(displayTitle)
+                        .font(layoutSize.windowNameFont)
+                        .foregroundColor(.retracePrimary.opacity(0.85))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if isExpandable {
+                        if let tabCount = window.tabCount {
+                            Text(tabCountLabel(tabCount))
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(.retraceSecondary.opacity(0.65))
+                        }
+                    }
+                }
+
+                Spacer()
+
+                // Use a fixed slot width here instead of GeometryReader to avoid
+                // geometry-driven relayout churn in the animated browser expansion.
+                let progressBarSlotWidth = layoutSize.progressBarWidth * 0.6
+                let progressBarSlotHeight = layoutSize.progressBarHeight - 1
+                let progressBarFillWidth = max(progressBarSlotWidth * window.percentage, 4)
+                ZStack(alignment: .trailing) {
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(Color.white.opacity(0.03))
+
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(appColor.opacity(0.5))
+                        .frame(width: progressBarFillWidth)
+                }
+                .frame(width: progressBarSlotWidth, height: progressBarSlotHeight)
+
+                // Duration and percentage
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text(formatDuration(window.duration))
+                        .font(layoutSize.windowDurationFont)
+                        .foregroundColor(.retracePrimary.opacity(0.85))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
+
+                    Text(String(format: "%.1f%%", window.percentage * 100))
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundColor(.retraceSecondary.opacity(0.7))
+                }
+                .frame(width: layoutSize.durationWidth, alignment: .trailing)
+            }
+            .padding(.horizontal, layoutSize.horizontalPadding)
+            .padding(.vertical, layoutSize.verticalPadding * 0.6)
+            .padding(.leading, layoutSize.windowRowIndent - layoutSize.rankWidth - 14)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(isHovered || isExpanded ? Color.white.opacity(0.03) : Color.clear)
+            )
+            .scaleEffect(isHovered ? 1.01 : 1.0)
+            .animation(.easeInOut(duration: 0.15), value: isHovered)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(isExpandable ? (isExpanded ? "Expanded" : "Collapsed") : "")
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.1)) {
+                hoveredWindowKey = hovering ? domainKey : nil
+            }
+            if hovering {
+                NSCursor.pointingHand.push()
+                // Preload domain tabs on hover (only for websites)
+                if window.isWebsite && domainTabsCache[domainKey] == nil && !loadingDomainTabs.contains(domainKey) {
+                    loadDomainTabs(for: app, domain: window.displayName)
+                }
+            } else {
+                NSCursor.pop()
+            }
         }
         .contextMenu {
-            DashboardUsageMenu(
-                target: window.isWebsite ? .website(app: app, domain: window.displayName) : .window(app: app, window: window),
-                onAction: onUsageAction
-            )
+            // A prefix is a navigation folder; actions keep their original window targets.
+            if prefixGroup?.isExpandable != true {
+                DashboardUsageMenu(
+                    target: window.isWebsite ? .website(app: app, domain: window.displayName) : .window(app: app, window: window),
+                    onAction: onUsageAction
+                )
+            }
         }
     }
 
@@ -652,12 +758,13 @@ struct AppUsageListView: View {
     }
 
     /// Single tab row within the domain expansion
-    private func domainTabRow(tab: WindowUsageData, app: AppUsageData, appColor: Color, layoutSize: AppUsageLayoutSize) -> some View {
+    private func domainTabRow(tab: WindowUsageData, app: AppUsageData, appColor: Color, layoutSize: AppUsageLayoutSize, groupPrefix: String? = nil) -> some View {
         let tabKey = "\(app.appBundleID)_domain_\(tab.id)"
         let isHovered = hoveredWindowKey == tabKey
-        let displayTitle = DashboardWindowTitleFormatter.displayTitle(
+        let displayTitle = DashboardWindowTitleFormatter.childDisplayTitle(
             for: tab.displayName,
-            appBundleID: app.appBundleID
+            appBundleID: app.appBundleID,
+            groupPrefix: groupPrefix
         )
 
         return Button {
@@ -703,7 +810,7 @@ struct AppUsageListView: View {
                 .frame(width: 60, alignment: .trailing)
             }
             .padding(.trailing, layoutSize.horizontalPadding)
-            .padding(.vertical, 4)
+            .padding(.vertical, 10)
             .background(
                 RoundedRectangle(cornerRadius: 5)
                     .fill(isHovered ? Color.white.opacity(0.025) : Color.clear)
@@ -713,7 +820,8 @@ struct AppUsageListView: View {
         .buttonStyle(.plain)
         .help("Open details")
         .contextMenu {
-            DashboardUsageMenu(target: .tab(app: app, window: tab), onAction: onUsageAction)
+            DashboardUsageMenu(target: app.isBrowser ? .tab(app: app, window: tab) : .window(app: app, window: tab),
+                               onAction: onUsageAction)
         }
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -729,8 +837,9 @@ struct AppUsageListView: View {
     }
 
     /// Load more button for domain tabs
-    private func domainTabLoadMoreButton(domainKey: String, remainingCount: Int, layoutSize: AppUsageLayoutSize) -> some View {
+    private func domainTabLoadMoreButton(domainKey: String, remainingCount: Int, layoutSize: AppUsageLayoutSize, isPrefixGroup: Bool = false) -> some View {
         Button(action: {
+            if isPrefixGroup { onGroupingAction?("more_windows", true) }
             withAnimation(.easeInOut(duration: 0.2)) {
                 let currentCount = displayedDomainTabCounts[domainKey] ?? initialDomainTabCount
                 displayedDomainTabCounts[domainKey] = currentCount + 5
@@ -915,7 +1024,7 @@ struct AppUsageListView: View {
         let isExpanded = expandedAppBundleID == app.appBundleID
         let cachedRows = windowUsageCache[app.appBundleID]
         let isLoading = loadingWindows.contains(app.appBundleID)
-        let shouldStartLoad = !isExpanded && cachedRows == nil && !isLoading
+        let shouldStartLoad = !isExpanded && !isLoading && cachedRows == nil
 
         let applyExpansionChange = {
             if isExpanded {
@@ -942,10 +1051,11 @@ struct AppUsageListView: View {
     }
 
     private func loadWindowData(for app: AppUsageData, desiredVisibleCount: Int) {
-        guard let loader = loadWindowUsage else { return }
+        guard let loader = loadWindowUsage, !loadingWindows.contains(app.appBundleID) else { return }
 
         loadingWindows.insert(app.appBundleID)
-        let requestedCount = max(desiredVisibleCount, initialWindowCount)
+        // Non-browser groups need all titles for accurate totals, regardless of visible row count.
+        let requestedCount = app.isBrowser ? max(desiredVisibleCount, initialWindowCount) : Int.max
         Log.info(
             "[Dashboard] Loading paged window usage bundleID=\(app.appBundleID) desiredVisibleCount=\(desiredVisibleCount) requestedCount=\(requestedCount)",
             category: .ui
@@ -953,7 +1063,15 @@ struct AppUsageListView: View {
 
         Task {
             let page = await loader(app.appBundleID, requestedCount)
+            let rows = page.rows
+            let bundleID = app.appBundleID
+            let groups = await Task.detached(priority: .userInitiated) {
+                DashboardWindowGrouping.groups(rows, appBundleID: bundleID)
+            }.value
             await MainActor.run {
+                if page.rows.count >= page.totalCount {
+                    prefixGroups[app.appBundleID] = groups
+                }
                 windowUsageCache[app.appBundleID] = page.rows
                 windowUsageTotalCounts[app.appBundleID] = page.totalCount
                 loadingWindows.remove(app.appBundleID)

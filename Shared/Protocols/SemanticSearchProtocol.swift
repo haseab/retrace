@@ -49,7 +49,7 @@ public enum SemanticSearchSettings {
     public static let strongMatchCosine: Float = 0.69
 
     private static var defaults: UserDefaults {
-        UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
     }
 
     public static var isEnabled: Bool {
@@ -385,7 +385,7 @@ public enum SemanticCheckSettings {
     }
 
     private static var defaults: UserDefaults {
-        UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
     }
 
     public static var serverPath: String? { defaults.string(forKey: serverPathDefaultsKey) }
@@ -501,7 +501,7 @@ public enum SmarterSearchSettings {
     public static let pausedKey = "smarterSearchPreparationPaused"
 
     public static func pauseReason(
-        defaults: UserDefaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard,
+        defaults: UserDefaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard,
         onPower: Bool, lowPower: Bool
     ) -> String? {
         if defaults.bool(forKey: pausedKey) { return "Preparation paused" }

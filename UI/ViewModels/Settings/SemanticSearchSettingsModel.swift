@@ -277,7 +277,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
     private var settlingReads = 0
 
     init(backend: any SemanticSearchSettingsBackend,
-         defaults: UserDefaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard) {
+         defaults: UserDefaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard) {
         self.defaults = defaults
         self.announcementDismissed = defaults.bool(forKey: SmarterSearchSettings.announcementKey)
         self.isPreparationPaused = defaults.bool(forKey: SmarterSearchSettings.pausedKey)

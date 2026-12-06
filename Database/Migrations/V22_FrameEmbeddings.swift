@@ -2,17 +2,28 @@ import Foundation
 import SQLCipher
 import Shared
 
-/// V20 Migration: `frame_embedding`, the vectors semantic search compares a query with.
+/// V22 Migration: `frame_embedding`, the vectors semantic search compares a query with.
 ///
 /// A vector is derived from a frame's OCR text or screenshot, so it must not outlive them. Triggers remove a
 /// frame's vectors when the frame is deleted (retention), when the user deletes it and it is waiting to be cut
 /// out of its video (quick delete), and when its FTS document is removed (OCR reprocessing, redaction). A frame
 /// that gets a new document is embedded again by the indexer.
-struct V20_FrameEmbeddings: Migration {
-    let version = 20
+struct V22_FrameEmbeddings: Migration {
+    let version = 22
 
     func migrate(db: OpaquePointer) async throws {
-        Log.info("🧭 Creating V20 frame_embedding table for semantic search...", category: .database)
+        Log.info("🧭 Creating V22 frame_embedding table for semantic search...", category: .database)
+
+        // Unreleased Dev builds used version 20 for embeddings, so their version record can
+        // mask production's V20 partial-index migration. Repair only that recognizable full
+        // index; current production databases already have the partial index and skip this.
+        if try tableExists(db: db, name: "frame"),
+           try columnExists(db: db, table: "frame", column: "processingStatus"),
+           try hasRow(db: db,
+               sql: "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ? AND sql NOT LIKE '%WHERE%' LIMIT 1;",
+               arguments: ["idx_frame_processing_status"]) {
+            try await V20_PartialProcessingStatusIndex().migrate(db: db)
+        }
 
         // One row per frame and kind, written once the indexer has looked at the frame.
         // kind:      0 = the frame's OCR text, 1 = its screenshot (EmbeddingKind).
@@ -101,7 +112,7 @@ struct V20_FrameEmbeddings: Migration {
             )
         }
 
-        Log.info("✅ V20 migration completed: frame_embedding table and cleanup triggers created", category: .database)
+        Log.info("✅ V22 migration completed: frame_embedding table and cleanup triggers created", category: .database)
     }
 
     private func tableExists(db: OpaquePointer, name: String) throws -> Bool {

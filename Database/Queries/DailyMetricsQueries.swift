@@ -1,5 +1,5 @@
 import Foundation
-import SQLite3
+import SQLCipher
 import Shared
 
 // MARK: - Daily Metrics Queries
@@ -32,6 +32,14 @@ public enum DailyMetricsQueries {
 
     /// Standard metric type identifiers
     public enum MetricType: String, Sendable {
+        // Count-only OCR processing aggregates; geometry and recognized text are never included.
+        // metadata: {frames, failures, layoutRegions, fallbackFrames, processingMilliseconds}
+        // metadata: JSON {action: toggle|switch|pin|unpin, enabled: Bool?, outcome: String?}
+        case multiDisplayAction = "multi_display_action"
+        case windowOCR = "window_ocr"
+
+        // metadata: JSON {phase: processed, frames: Int, unavailable: Int}; batched once per minute and stop; no captured text or URLs.
+        case accessibilityCorrection = "accessibility_correction"
         case timelineOpens = "timeline_opens"
         case searches = "searches"
         case textCopies = "text_copies"
@@ -46,6 +54,8 @@ public enum DailyMetricsQueries {
         case scrubDistance = "scrub_distance"  // metadata: distance in pixels per session
         case searchDialogOpens = "search_dialog_opens"
         case timelineAutoDismissed = "timeline_auto_dismissed"  // metadata: JSON {trigger: "app_activation", activatedBundleID?}
+        // metadata: JSON {source: button|keyboard, outcome: started|succeeded|no_text|failed|protected, live: Bool}. No recognized text.
+        case timelineTextScan = "timeline_text_scan"
         case ocrReprocessRequests = "ocr_reprocess_requests"
         case smarterSearchPreparation = "smarter_search_preparation" // fixed consent, pause and preparation outcomes; no private content
         case semanticSearchResults = "semantic_search_results"  // metadata: JSON {mode, keywordResults, semanticOnlyResults}
@@ -69,6 +79,8 @@ public enum DailyMetricsQueries {
         // metadata: JSON {source, action: hide|delete, phase: prepared|submitted|succeeded|failed,
         // segmentCount, frameCount, rangeStartMs, rangeEndMs}. No titles or URLs.
         case dashboardUsageAction = "dashboard_usage_action"
+        // metadata: JSON {action: mode_changed|expanded|collapsed|more_windows|more_groups, enabled: Bool}. No titles or URLs.
+        case dashboardWindowGrouping = "dashboard_window_grouping"
         case segmentUnhide = "segment_unhide"
         case tagSubmenuOpen = "tag_submenu_open"
         case tagToggleOnBlock = "tag_toggle_on_block"
@@ -97,6 +109,7 @@ public enum DailyMetricsQueries {
         case dockIconVisibilityToggle = "dock_icon_visibility_toggle"  // metadata: JSON {enabled, source}
         case redactionRulesUpdated = "redaction_rules_updated"
         case masterKeyFlow = "master_key_flow"  // metadata: JSON {action, source, ...}
+        case phraseLevelRedactionModeUpdated = "phrase_level_redaction_mode_updated" // metadata: JSON {mode: scramble|permanent, source}
         case phraseLevelRedactionRulesUpdated = "phrase_level_redaction_rules_updated"
         case phraseLevelRedactionReveal = "phrase_level_redaction_reveal"
         case phraseLevelRedactionQueuedHover = "phrase_level_redaction_queued_hover"  // metadata: JSON {nodeID, frameID, processingStatus}
@@ -129,6 +142,7 @@ public enum DailyMetricsQueries {
         // rawBytes counts the original pixel bytes, excluding metadata sidecars and ID maps.
         // metadata: JSON {codec, outcome, frameCount, compressedFrameCount, rawBytes, storedBytes, compressionMilliseconds}
         case walCompression = "wal_compression"
+        case recordingRecoveryAction = "recording_recovery_action" // metadata: JSON {action: interrupted|resumed, reason}
         case unexpectedRecordingStopAction = "unexpected_recording_stop_action"  // metadata: JSON {action, reason, ...}
         case storageHealthBannerAction = "storage_health_banner_action"  // metadata: JSON {action, severity, availableGB, shouldStop}
         case crashRecoveryApprovalBannerAction = "crash_recovery_approval_banner_action"  // metadata: JSON {action, status}

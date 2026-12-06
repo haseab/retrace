@@ -103,6 +103,7 @@ public struct SettingsView: View {
     @State var isProgrammaticWindowChangeCaptureToggleChange = false
     @State var lastObservedStorageEstimateRange: StorageEstimateRange?
     @State var storageEstimateDeltaDirection: StorageEstimateDeltaDirection?
+    @AppStorage("recordAllDisplays", store: settingsStore) var recordAllDisplays: Bool = false
 
     // MARK: Storage Settings
     @AppStorage("retentionDays", store: settingsStore) var retentionDays: Int = SettingsDefaults.retentionDays
@@ -150,6 +151,7 @@ public struct SettingsView: View {
     @AppStorage("redactWindowTitlePatterns", store: settingsStore) var redactWindowTitlePatternsRaw = SettingsDefaults.redactWindowTitlePatterns
     @AppStorage("redactBrowserURLPatterns", store: settingsStore) var redactBrowserURLPatternsRaw = SettingsDefaults.redactBrowserURLPatterns
     @AppStorage("phraseLevelRedactionPhrases", store: settingsStore) var phraseLevelRedactionPhrasesRaw = SettingsDefaults.phraseLevelRedactionPhrases
+    @AppStorage(PhraseRedactionMode.defaultsKey, store: settingsStore) var phraseLevelRedactionModeRaw = PhraseRedactionMode.scramble.rawValue
     @State var phraseLevelRedactionInput = ""
     @State var phraseLevelRedactionEnabled = SettingsDefaults.phraseLevelRedactionEnabled
     @State var phraseLevelRedactionToggleInitialized = false
@@ -306,6 +308,7 @@ public struct SettingsView: View {
     // Danger zone confirmation states
     @State var showingResetConfirmation = false
     @State var showingDeleteConfirmation = false
+    @State var showingRecordAllDisplaysPowerWarning = false
 
     // Database schema display
     @State var showingDatabaseSchema = false

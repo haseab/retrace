@@ -16,7 +16,7 @@ public enum TextRerankSettings {
     public static let modelRepository = "cross-encoder/ettin-reranker-68m-v1"
     public static let modelRevision = "d166fa88ddde3c42bc3ee92f7df476d941c8204a"
     public static var isEnabled: Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         return SemanticSearchSettings.isEnabled && defaults.bool(forKey: enabledKey)
     }
 }

@@ -245,6 +245,7 @@ struct RetraceApp: App {
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @MainActor static private(set) var isApplicationTerminating = false
+    nonisolated private static let watchdogRecoveryState = WatchdogRecoveryState()
 
     enum LaunchMode: Equatable {
         case fresh
@@ -281,15 +282,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var bypassQuitConfirmationPromptOnce = false
     private var singleInstanceLockFileDescriptor: CInt = -1
     private var aboutWindowController: NSWindowController?
-    private let settingsStore = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+    private let settingsStore = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
     private static let devDeeplinkEnvKey = "RETRACE_DEV_DEEPLINK_URL"
-    private static let externalDashboardRevealNotification = Notification.Name("io.retrace.app.externalDashboardReveal")
+    private static let externalDashboardRevealNotification = Notification.Name("\(AppPaths.settingsSuiteName).externalDashboardReveal")
     private static let showDockIconPreferenceKey = "showDockIcon"
     private static let dashboardShortcutDefaultsKey = "dashboardShortcutConfig"
     private static let recordingShortcutDefaultsKey = "recordingShortcutConfig"
     private static let systemMonitorShortcutDefaultsKey = "systemMonitorShortcutConfig"
-    private static let canonicalBundleIdentifier = "io.retrace.app"
-    private static let singleInstanceLockPath = "/tmp/io.retrace.app.instance.lock"
+    private static let canonicalBundleIdentifier = AppPaths.settingsSuiteName
+    private static let singleInstanceLockPath = "/tmp/\(AppPaths.settingsSuiteName).instance.lock"
     private static let relaunchLockRetryAttempts = 30
     private static let singleInstanceLockRetryDelay: Duration = .milliseconds(100)
     nonisolated private static let watchdogSleepSuspensionSeconds: TimeInterval = 12 * 60 * 60
@@ -809,7 +810,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func configureWatchdogAutoQuit() {
         MainThreadWatchdog.shared.setAutoQuitHandler { blockedSeconds in
+            guard Self.watchdogRecoveryState.isRecoveryAllowed else { return }
             Task.detached(priority: .userInitiated) {
+                guard Self.watchdogRecoveryState.isRecoveryAllowed else { return }
                 let blockedFor = String(format: "%.1f", blockedSeconds)
 
                 let displayCount = Self.activeDisplayCount()
@@ -832,37 +835,42 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     category: .ui
                 )
 
-                let hangSamplePath = await CrashRecoveryManager.captureWatchdogHangSample(
-                    trigger: "watchdog_auto_quit"
-                )
-                if hangSamplePath != nil {
-                    Log.info("[Watchdog] Helper captured watchdog hang sample for watchdog report merge", category: .ui)
-                } else {
-                    Log.warning("[Watchdog] Helper hang sample was unavailable before auto-quit", category: .ui)
-                }
+                await Self.watchdogRecoveryState.recoverAfterDiagnostics {
+                    await CrashRecoveryManager.captureWatchdogHangSample(trigger: "watchdog_auto_quit")
+                } recover: { hangSamplePath in
+                    if hangSamplePath != nil {
+                        Log.info("[Watchdog] Helper captured watchdog hang sample for watchdog report merge", category: .ui)
+                    } else {
+                        Log.warning("[Watchdog] Helper hang sample was unavailable before auto-quit", category: .ui)
+                    }
 
-                EmergencyDiagnostics.capture(
-                    trigger: "watchdog_auto_quit",
-                    supplementalReportPaths: hangSamplePath.map { [$0] } ?? [],
-                    cleanupSupplementalReports: true
-                )
-
-                let relaunchDecision = CrashRecoverySupport.evaluateAndRecordCrashAutoRestart()
-                guard relaunchDecision.shouldRelaunch else {
-                    Log.critical(
-                        "[Watchdog] Auto-relaunch suppressed to prevent restart loop (\(relaunchDecision.recentCount) relaunches in last 5 minutes). Exiting without relaunch.",
-                        category: .ui
+                    EmergencyDiagnostics.capture(
+                        trigger: "watchdog_auto_quit",
+                        supplementalReportPaths: hangSamplePath.map { [$0] } ?? [],
+                        cleanupSupplementalReports: true
                     )
-                    Darwin.exit(0)
-                }
 
-                // Ensure we still terminate if relaunch scheduling fails unexpectedly.
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 3.0) {
-                    Log.critical("[Watchdog] Relaunch did not complete after auto-quit trigger. Force exiting.", category: .ui)
-                    Darwin.exit(0)
-                }
+                    guard Self.watchdogRecoveryState.isRecoveryAllowed else { return }
+                    let relaunchDecision = CrashRecoverySupport.evaluateAndRecordCrashAutoRestart()
+                    guard relaunchDecision.shouldRelaunch else {
+                        Log.critical(
+                            "[Watchdog] Auto-relaunch suppressed to prevent restart loop (\(relaunchDecision.recentCount) relaunches in last 5 minutes). Exiting without relaunch.",
+                            category: .ui
+                        )
+                        Self.watchdogRecoveryState.performRecoveryIfAllowed { Darwin.exit(0) }
+                        return
+                    }
 
-                AppRelaunch.relaunchForCrashRecovery()
+                    // Ensure we still terminate if relaunch scheduling fails unexpectedly.
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 3.0) {
+                        guard Self.watchdogRecoveryState.isRecoveryAllowed else { return }
+                        Log.critical("[Watchdog] Relaunch did not complete after auto-quit trigger. Force exiting.", category: .ui)
+                        Self.watchdogRecoveryState.performRecoveryIfAllowed { Darwin.exit(0) }
+                    }
+
+                    guard Self.watchdogRecoveryState.isRecoveryAllowed else { return }
+                    AppRelaunch.relaunchForCrashRecovery(recoveryState: Self.watchdogRecoveryState)
+                }
             }
         }
     }
@@ -983,6 +991,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func beginTerminationFlush() {
         guard !isTerminationFlushInProgress else { return }
 
+        // Shut down recovery synchronously before saving state or awaiting the helper.
+        // The recovery state also cancels work already waiting on diagnostics.
+        Self.watchdogRecoveryState.beginExpectedExit()
+        MainThreadWatchdog.shared.suspendAutoQuit(reason: "user-confirmed quit")
+        MainThreadWatchdog.shared.stop()
         isTerminationFlushInProgress = true
         Self.isApplicationTerminating = true
         let pendingRestartDebuggingSession = CrashRecoverySupport.markRestartDebuggingPendingForNextLaunch()
@@ -998,7 +1011,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Use terminateLater to avoid blocking the main thread during shutdown.
         Task { @MainActor [weak self] in
             await CrashRecoveryManager.shared.prepareForExpectedExit()
+            await ProcessCPUMonitor.shared.stopAndFlush()
             _ = await TimelineWindowController.shared.forceRecordSessionMetrics(timeoutMs: 350)
+            Log.info("[AppDelegate] Application terminating", category: .app)
+            await Log.flush()
             self?.isTerminationFlushInProgress = false
             NSApp.reply(toApplicationShouldTerminate: true)
         }
@@ -1276,7 +1292,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Returns true if app should continue, false if user chose to quit
     @MainActor
     private func checkStoragePathAvailable() async -> Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
         // Only check if user has set a custom path (not new users)
         guard let customPath = defaults.string(forKey: "customRetraceDBLocation") else {
@@ -2614,8 +2630,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DistributedNotificationCenter.default().removeObserver(self)
         ProcessCPUMonitor.shared.stop()
         HotkeyManager.shared.shutdown()
-
-        Log.info("[AppDelegate] Application terminating", category: .app)
     }
     // MARK: - URL Handling
 

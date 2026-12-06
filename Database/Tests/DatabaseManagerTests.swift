@@ -1609,6 +1609,27 @@ final class DatabaseManagerTests: XCTestCase {
         }
     }
 
+    func testPermanentMarkerFlowsIntoRewritePlanAndDoesNotRequireMasterKeyRecovery() async throws {
+        let frameID = try await insertTestFrame(browserURL: nil)
+        try await database.insertNodes(frameID: frameID,
+            nodes: [(textOffset: 0, textLength: 6, bounds: CGRect(x: 10,y: 10,width: 120,height: 24),windowIndex: nil)],
+            encryptedTexts: [0: PhraseRedactionMode.permanentTextMarker],frameWidth: 1_000,frameHeight: 1_000)
+        try await database.updateFrameProcessingStatus(frameID: frameID.value, status: 5, rewritePurpose: "redaction")
+        let videoIDs = try await database.getVideoIDsWithPendingNodeRedactions()
+        let videoID = try XCTUnwrap(videoIDs.first)
+        let jobs = try await database.getPendingNodeRedactionJobs(videoID: videoID)
+        XCTAssertEqual(jobs.first?.mode, .permanent)
+        let optionalPlan = try await database.buildVideoRewritePlan(videoID: videoID)
+        let plan = try XCTUnwrap(optionalPlan)
+        XCTAssertFalse(plan.segmentRewritePlan.requiresRedactionSecret)
+        let needsRecovery = try await database.hasProtectedPhraseRedactionData()
+        let pendingScramble = try await database.hasPendingScrambleRedactions()
+        XCTAssertFalse(needsRecovery)
+        XCTAssertFalse(pendingScramble)
+        let nodes = try await database.getOCRNodesWithText(frameID: frameID)
+        XCTAssertTrue(nodes.first?.isPermanentlyRedacted ?? false)
+    }
+
     func testHasProtectedPhraseRedactionDataReturnsTrueWhenEncryptedNodesExist() async throws {
         let frameID = try await insertTestFrame(browserURL: nil)
         let hasProtectedDataBeforeInsert = try await database.hasProtectedPhraseRedactionData()
@@ -2723,49 +2744,8 @@ final class DatabaseManagerTests: XCTestCase {
             removeSQLiteTestArtifacts(atPath: dbPath)
         }
 
-        try executeRawSQL(Schema.createSchemaMigrationsTable, db: db)
-        try executeRawSQL(
-            """
-            CREATE TABLE frame (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                imagePath TEXT NOT NULL,
-                timestamp INTEGER NOT NULL,
-                segmentId INTEGER NOT NULL,
-                videoId INTEGER,
-                ocrText TEXT,
-                imageWidth INTEGER NOT NULL,
-                imageHeight INTEGER NOT NULL,
-                isRedacted BOOLEAN DEFAULT 0,
-                redactionConfidence REAL,
-                processingStatus INTEGER DEFAULT 0,
-                processedAt INTEGER,
-                redactionReason INTEGER,
-                metadata TEXT,
-                mousePosition TEXT,
-                scrollPosition TEXT,
-                videoCurrentTime REAL,
-                rewritePurpose INTEGER,
-                rewrittenAt INTEGER
-            );
-            """,
-            db: db
-        )
-        try executeRawSQL(
-            """
-            CREATE TABLE daily_metrics (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp INTEGER NOT NULL,
-                metricType INTEGER NOT NULL,
-                value INTEGER NOT NULL DEFAULT 0,
-                metadata TEXT
-            );
-            """,
-            db: db
-        )
-        try executeRawSQL(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (16, \(Int64(Date().timeIntervalSince1970 * 1_000)));",
-            db: db
-        )
+        try await runLegacyMigrations(throughVersion: 16, db: db)
+        try executeRawSQL("ALTER TABLE frame DROP COLUMN capture_trigger;", db: db)
 
         var preMigrationStatement: OpaquePointer?
         defer { sqlite3_finalize(preMigrationStatement) }

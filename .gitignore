@@ -119,6 +119,7 @@ scripts/release.sh
 
 # Release artifacts
 releases/
+.build_codex_check/
 local/
 
 # llama.cpp built for the semantic search helper (scripts/build_llama_embedding.sh)

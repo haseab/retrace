@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import Darwin
 import Foundation
+import ImageIO
 import Shared
 import CoreMedia
 
@@ -177,7 +178,7 @@ fileprivate actor SegmentRewriteExecutor {
             )
         }
 
-        if request.plan.hasRedactionTargets, request.secret == nil {
+        if request.plan.requiresRedactionSecret, request.secret == nil {
             throw StorageError.fileWriteFailed(
                 path: request.segmentURL.path,
                 underlying: "Missing rewrite secret for redaction targets"
@@ -230,7 +231,9 @@ fileprivate actor SegmentRewriteExecutor {
                             imageWidth: width,
                             imageHeight: height
                         )
-                        guard pixelRect.width > 1, pixelRect.height > 1 else { continue }
+                        guard pixelRect.width > 0, pixelRect.height > 0 else {
+                            throw StorageModuleError.encodingFailed(underlying: "Invalid redaction rectangle")
+                        }
                         if loggedTargets < 20 {
                             Log.debug(
                                 "[PhraseRedaction][Storage] Scramble mapping node=\(target.nodeID) frame=\(target.frameID) normalized=(\(String(format: "%.4f", target.normalizedRect.origin.x)),\(String(format: "%.4f", target.normalizedRect.origin.y)),\(String(format: "%.4f", target.normalizedRect.width)),\(String(format: "%.4f", target.normalizedRect.height))) pixelRect=(x=\(Int(pixelRect.origin.x)),y=\(Int(pixelRect.origin.y)),w=\(Int(pixelRect.width)),h=\(Int(pixelRect.height))) image=\(width)x\(height)",
@@ -243,17 +246,23 @@ fileprivate actor SegmentRewriteExecutor {
                             frameBytesPerRow: width * 4,
                             rect: pixelRect
                         ) else {
-                            continue
+                            throw StorageModuleError.encodingFailed(underlying: "Unable to extract protected region")
                         }
-                        ReversibleOCRScrambler.scramblePatchBGRA(
-                            &patch.data,
-                            width: patch.width,
-                            height: patch.height,
-                            bytesPerRow: patch.bytesPerRow,
-                            frameID: target.frameID,
-                            nodeID: target.nodeID,
-                            secret: request.secret ?? ""
-                        )
+                        if target.mode == .permanent {
+                            guard ReversibleOCRScrambler.permanentlyRedactPatchBGRA(
+                                &patch.data, width: patch.width, height: patch.height, bytesPerRow: patch.bytesPerRow
+                            ) else { throw StorageModuleError.encodingFailed(underlying: "Unable to permanently redact region") }
+                        } else {
+                            ReversibleOCRScrambler.scramblePatchBGRA(
+                                &patch.data,
+                                width: patch.width,
+                                height: patch.height,
+                                bytesPerRow: patch.bytesPerRow,
+                                frameID: target.frameID,
+                                nodeID: target.nodeID,
+                                secret: request.secret ?? ""
+                            )
+                        }
                         BGRAImageUtilities.writePatch(
                             patch,
                             into: &bgra,
@@ -293,33 +302,9 @@ fileprivate actor SegmentRewriteExecutor {
     }
 
     private func decodeAllFrames(from url: URL, segmentID: Int64) async throws -> [DecodedFrame] {
-        let assetURL: URL
-        if url.pathExtension.lowercased() == "mp4" {
-            assetURL = url
-        } else {
-            let tempDir = FileManager.default.temporaryDirectory
-            let symlinkPath = tempDir.appendingPathComponent("\(UUID().uuidString).mp4")
-
-            do {
-                try FileManager.default.createSymbolicLink(
-                    atPath: symlinkPath.path,
-                    withDestinationPath: url.path
-                )
-            } catch {
-                Log.error(
-                    "[StorageManager] Failed to create symlink for segment \(segmentID): \(symlinkPath.path)",
-                    category: .storage,
-                    error: error
-                )
-                throw StorageError.fileWriteFailed(
-                    path: symlinkPath.path,
-                    underlying: error.localizedDescription
-                )
-            }
-            assetURL = symlinkPath
-        }
-
-        let asset = AVAsset(url: assetURL)
+        let videoLink = try TemporaryVideoLink(source: url)
+        defer { videoLink.cleanup() }
+        let asset = AVAsset(url: videoLink.url)
         _ = try await asset.load(.duration)
 
         guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
@@ -422,7 +407,7 @@ public actor StorageManager: StorageProtocol {
     private static let memoryLedgerGeneratorCacheTag = "storage.videoDecoding.generatorCache"
     private static let memoryLedgerDecoderHeapTag = "storage.videoDecoding.decoderHeap"
     private static let memoryLedgerDecodeSurfaceTag = "storage.videoDecoding.decodeSurface"
-    private static let memoryLedgerAppKitBridgeTag = "storage.videoDecoding.appKitBridge"
+    private static let memoryLedgerJPEGEncodingTag = "storage.videoDecoding.jpegEncoding"
     private static let memoryLedgerFrameCacheTag = "storage.videoDecoding.frameCache"
     private static let memoryLedgerCIContextTag = "storage.videoDecoding.ciContext"
     private static let discardableQuarantinedWALRetentionInterval: TimeInterval = 7 * 24 * 60 * 60
@@ -503,12 +488,12 @@ public actor StorageManager: StorageProtocol {
 
     private enum VideoDecodingTransientBucket {
         case decodeSurface
-        case appKitBridge
+        case jpegEncoding
         case ciContext
     }
 
     private var activeDecodeSurfaceBytesByToken: [UUID: Int64] = [:]
-    private var activeAppKitBridgeBytesByToken: [UUID: Int64] = [:]
+    private var activeJPEGEncodingBytesByToken: [UUID: Int64] = [:]
     private var activeCIContextBytesByToken: [UUID: Int64] = [:]
     private var decodeRetainedGenerationByCacheKey: [String: UInt64] = [:]
 
@@ -1087,27 +1072,10 @@ public actor StorageManager: StorageProtocol {
 
         // Handle extensionless files by creating symlink
         // Use UUID to avoid conflicts when multiple workers process same video
-        // Note: We don't delete symlinks immediately as AVAsset may still need them
-        let assetURL: URL
-        if url.pathExtension.lowercased() == "mp4" {
-            assetURL = url
-        } else {
-            let tempDir = FileManager.default.temporaryDirectory
-            let symlinkPath = tempDir.appendingPathComponent("\(UUID().uuidString).mp4")
-
-            do {
-                try FileManager.default.createSymbolicLink(
-                    atPath: symlinkPath.path,
-                    withDestinationPath: url.path
-                )
-            } catch {
-                Log.error("[StorageManager] Failed to create symlink for segment \(segmentID): \(symlinkPath.path)", category: .storage, error: error)
-                throw StorageError.fileWriteFailed(path: symlinkPath.path, underlying: error.localizedDescription)
-            }
-            assetURL = symlinkPath
-        }
-
-        let asset = AVAsset(url: assetURL)
+        // Keep the scoped link until the reader finishes, including failure paths.
+        let videoLink = try TemporaryVideoLink(source: url)
+        defer { videoLink.cleanup() }
+        let asset = AVAsset(url: videoLink.url)
 
         // Load asset duration (validates asset is readable)
         _ = try await asset.load(.duration)
@@ -1215,25 +1183,40 @@ public actor StorageManager: StorageProtocol {
     /// Convert CGImage to JPEG data
     private func convertCGImageToJPEG(_ cgImage: CGImage) throws -> Data {
         let bridgeToken = beginVideoDecodingTransientBytes(
-            bucket: .appKitBridge,
-            bytes: Self.estimatedAppKitBridgeBytes(width: cgImage.width, height: cgImage.height),
-            reason: "storage.video_decoding.jpeg_bridge"
+            bucket: .jpegEncoding,
+            bytes: Self.estimatedJPEGEncodingBytes(width: cgImage.width, height: cgImage.height),
+            reason: "storage.video_decoding.jpeg_encoding"
         )
         defer {
             endVideoDecodingTransientBytes(
-                bucket: .appKitBridge,
+                bucket: .jpegEncoding,
                 token: bridgeToken,
-                reason: "storage.video_decoding.jpeg_bridge"
+                reason: "storage.video_decoding.jpeg_encoding"
             )
         }
 
-        let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        guard let tiffData = nsImage.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiffData),
-              let jpegData = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.8]) else {
+        // Encode straight from the CGImage via ImageIO, avoiding the
+        // NSImage -> tiffRepresentation -> NSBitmapImageRep round-trip (a full
+        // uncompressed frame copy + re-decode). The ledger tracks an estimated
+        // ImageIO scratch/output budget rather than the removed TIFF bridge.
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            data as CFMutableData,
+            "public.jpeg" as CFString,
+            1,
+            nil
+        ) else {
             throw StorageError.fileReadFailed(path: "", underlying: "Failed to convert CGImage to JPEG")
         }
-        return jpegData
+        CGImageDestinationAddImage(
+            destination,
+            cgImage,
+            [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary
+        )
+        guard CGImageDestinationFinalize(destination) else {
+            throw StorageError.fileReadFailed(path: "", underlying: "Failed to convert CGImage to JPEG")
+        }
+        return data as Data
     }
 
     static func makeBGRAData(from image: CGImage) throws -> Data {
@@ -1330,21 +1313,9 @@ public actor StorageManager: StorageProtocol {
 
         // Handle extensionless files by creating symlink
         // Use UUID to avoid conflicts when multiple workers process same video
-        let assetURL: URL
-        if segmentURL.pathExtension.lowercased() == "mp4" {
-            assetURL = segmentURL
-        } else {
-            let tempDir = FileManager.default.temporaryDirectory
-            let symlinkPath = tempDir.appendingPathComponent("\(UUID().uuidString).mp4")
-
-            try FileManager.default.createSymbolicLink(
-                atPath: symlinkPath.path,
-                withDestinationPath: segmentURL.path
-            )
-            assetURL = symlinkPath
-        }
-
-        let asset = AVAsset(url: assetURL)
+        let videoLink = try TemporaryVideoLink(source: segmentURL)
+        defer { videoLink.cleanup() }
+        let asset = AVAsset(url: videoLink.url)
 
         guard let videoTrack = try? await asset.loadTracks(withMediaType: .video).first else {
             return 0
@@ -1395,21 +1366,9 @@ public actor StorageManager: StorageProtocol {
 
         // Handle extensionless files by creating symlink
         // Use UUID to avoid conflicts when multiple workers process same video
-        let assetURL: URL
-        if segmentURL.pathExtension.lowercased() == "mp4" {
-            assetURL = segmentURL
-        } else {
-            let tempDir = FileManager.default.temporaryDirectory
-            let symlinkPath = tempDir.appendingPathComponent("\(UUID().uuidString).mp4")
-
-            try FileManager.default.createSymbolicLink(
-                atPath: symlinkPath.path,
-                withDestinationPath: segmentURL.path
-            )
-            assetURL = symlinkPath
-        }
-
-        let asset = AVAsset(url: assetURL)
+        let videoLink = try TemporaryVideoLink(source: segmentURL)
+        defer { videoLink.cleanup() }
+        let asset = AVAsset(url: videoLink.url)
 
         guard let videoTrack = try? await asset.loadTracks(withMediaType: .video).first else {
             return false
@@ -2116,8 +2075,8 @@ public actor StorageManager: StorageProtocol {
         switch bucket {
         case .decodeSurface:
             activeDecodeSurfaceBytesByToken[token] = max(0, bytes)
-        case .appKitBridge:
-            activeAppKitBridgeBytesByToken[token] = max(0, bytes)
+        case .jpegEncoding:
+            activeJPEGEncodingBytesByToken[token] = max(0, bytes)
         case .ciContext:
             activeCIContextBytesByToken[token] = max(0, bytes)
         }
@@ -2141,8 +2100,8 @@ public actor StorageManager: StorageProtocol {
         switch bucket {
         case .decodeSurface:
             activeDecodeSurfaceBytesByToken.removeValue(forKey: token)
-        case .appKitBridge:
-            activeAppKitBridgeBytesByToken.removeValue(forKey: token)
+        case .jpegEncoding:
+            activeJPEGEncodingBytesByToken.removeValue(forKey: token)
         case .ciContext:
             activeCIContextBytesByToken.removeValue(forKey: token)
         }
@@ -2167,7 +2126,7 @@ public actor StorageManager: StorageProtocol {
         let decodeSurfaceBytes = activeDecodeSurfaceBytesByToken.values.reduce(into: Int64(0)) { partialResult, bytes in
             partialResult += bytes
         }
-        let appKitBridgeBytes = activeAppKitBridgeBytesByToken.values.reduce(into: Int64(0)) { partialResult, bytes in
+        let jpegEncodingBytes = activeJPEGEncodingBytesByToken.values.reduce(into: Int64(0)) { partialResult, bytes in
             partialResult += bytes
         }
         let ciContextBytes = activeCIContextBytesByToken.values.reduce(into: Int64(0)) { partialResult, bytes in
@@ -2212,12 +2171,12 @@ public actor StorageManager: StorageProtocol {
             note: "estimated-native"
         )
         MemoryLedger.set(
-            tag: Self.memoryLedgerAppKitBridgeTag,
-            bytes: appKitBridgeBytes,
-            count: activeAppKitBridgeBytesByToken.count,
-            unit: "bridges",
+            tag: Self.memoryLedgerJPEGEncodingTag,
+            bytes: jpegEncodingBytes,
+            count: activeJPEGEncodingBytesByToken.count,
+            unit: "encoders",
             function: "storage.video_decoding",
-            kind: "appkit-jpeg-bridge",
+            kind: "imageio-jpeg-encoding",
             note: "proxy-native"
         )
         MemoryLedger.set(
@@ -2253,10 +2212,11 @@ public actor StorageManager: StorageProtocol {
         return max(frameBytes / 2, 8 * 1_024 * 1_024)
     }
 
-    private static func estimatedAppKitBridgeBytes(width: Int, height: Int) -> Int64 {
+    private static func estimatedJPEGEncodingBytes(width: Int, height: Int) -> Int64 {
         let frameBytes = estimatedFrameBytes(width: width, height: height)
         guard frameBytes > 0 else { return 0 }
-        return max(frameBytes * 2, 16 * 1_024 * 1_024)
+        // Proxy for encoder scratch and output headroom, not an allocation cap.
+        return frameBytes + 1 * 1_024 * 1_024
     }
 
     private static func estimatedCIContextBytes() -> Int64 {

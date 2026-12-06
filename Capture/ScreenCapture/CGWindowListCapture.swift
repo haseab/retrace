@@ -443,6 +443,7 @@ public actor CGWindowListCapture {
     }
 
     private struct ExclusionComputationResult: Sendable {
+        let includedCaptureWindowIDs: [CGWindowID]
         let excludedWindowIDs: Set<CGWindowID>
         let redactedWindowIDs: Set<CGWindowID>
         let redactionContextByWindowID: [CGWindowID: RedactionWindowContext]
@@ -452,7 +453,8 @@ public actor CGWindowListCapture {
         let captureBlockReason: String?
     }
 
-    private struct FilteredCaptureResult {
+    // CGImage is an immutable Core Graphics object safe to transfer after rendering.
+    struct FilteredCaptureResult: @unchecked Sendable {
         let image: CGImage
         let visibleExcludedWindowIDs: Set<CGWindowID>
     }
@@ -476,7 +478,23 @@ public actor CGWindowListCapture {
     private var lastDisplaySurfaceBytes: Int64 = 0
     private var onConferenceFramePrivacyEvent: (@Sendable (ConferenceFramePrivacyEvent) async -> Void)?
     private var conferenceCallConsent = ConferenceCallConsentState()
+    private let conferenceWindowImages: any ConferenceWindowImageProviding
+    private let conferenceCallObserver: any ConferenceCallObserving
+    private let conferenceObservationClock: @Sendable () -> Date
+
+    init(
+        conferenceCallObserver: any ConferenceCallObserving = ConferenceCallActivityProvider(),
+        conferenceWindowImages: any ConferenceWindowImageProviding = ConferenceWindowImageProvider(),
+        conferenceObservationClock: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.conferenceWindowImages = conferenceWindowImages
+        self.conferenceCallObserver = conferenceCallObserver
+        self.conferenceObservationClock = conferenceObservationClock
+    }
+
     private var lastConferenceObservationAt: Date?
+    private var lastConferenceWindowSummary: String?
+    private var capturePerformance = CapturePerformanceDiagnostics()
     private var cachedSystemMediaCaptureState = SystemMediaCaptureState(
         cameraInUse: false,
         microphoneInUse: false
@@ -501,6 +519,8 @@ public actor CGWindowListCapture {
         self.lastCaptureBlockReason = nil
         self.conferenceCallConsent.reset()
         self.lastConferenceObservationAt = nil
+        self.lastConferenceWindowSummary = nil
+        self.capturePerformance = CapturePerformanceDiagnostics()
         self.screenLockStateMonitor.start()
 
         // Use provided display ID or fall back to main display
@@ -515,6 +535,9 @@ public actor CGWindowListCapture {
         lastCaptureBlockReason = nil
         conferenceCallConsent.reset()
         lastConferenceObservationAt = nil
+        lastConferenceWindowSummary = nil
+        let reports = capturePerformance.flush(at: CapturePerformanceFrame.now())
+        capturePerformance.emit(reports)
         screenLockStateMonitor.stop()
         lastDisplaySurfaceBytes = 0
         updatePersistentCaptureNativeLedger()
@@ -547,7 +570,7 @@ public actor CGWindowListCapture {
         let freshnessInterval = max(8, (currentConfig?.captureIntervalSeconds ?? 2) * 3)
         guard isActive, !normalizedCallID.isEmpty,
               let lastConferenceObservationAt,
-              Date().timeIntervalSince(lastConferenceObservationAt) <= freshnessInterval else {
+              conferenceObservationClock().timeIntervalSince(lastConferenceObservationAt) <= freshnessInterval else {
             return false
         }
         return conferenceCallConsent.disableFaceBlur(callID: normalizedCallID)
@@ -557,12 +580,26 @@ public actor CGWindowListCapture {
 
     func captureFrame(displayID: CGDirectDisplayID) async -> CapturedFrame? {
         currentDisplayID = displayID
-        return await captureFrameInternal(displayID: displayID)
+        return await captureFrameInternal(displayID: displayID)?.materialize()
     }
 
     /// Capture a single frame with real-time filtering of excluded apps and private windows
-    private func captureFrameInternal(displayID: CGWindowID) async -> CapturedFrame? {
+    func captureCandidate(displayID: CGDirectDisplayID) async -> CaptureFrameCandidate? {
+        guard isActive else { return nil }
+        return await captureFrameInternal(displayID: displayID)
+    }
+
+    private func captureFrameInternal(displayID: CGWindowID) async -> CaptureFrameCandidate? {
         guard isActive, let config = currentConfig else { return nil }
+        let performance = CapturePerformanceFrame()
+        let performanceStart = CapturePerformanceFrame.now()
+        var completed = false
+        defer {
+            performance.record(.total, since: performanceStart)
+            performance.increment(completed ? .completed : .dropped)
+            let reports = capturePerformance.record(performance.snapshot(), at: CapturePerformanceFrame.now())
+            capturePerformance.emit(reports)
+        }
         let residualEpoch = await MemoryLedger.beginResidualEpoch(
             ownerFunction: "capture.screen_capture",
             candidateConcurrentFunctions: [
@@ -578,14 +615,17 @@ public actor CGWindowListCapture {
             }
         }
 
+        let metadataStart = CapturePerformanceFrame.now()
         let systemMediaCaptureState = currentSystemMediaCaptureState()
 
         // Compute excluded window IDs for THIS capture (real-time filtering)
         let exclusionResult = await computeExcludedWindowIDs(
             config: config,
             displayID: displayID,
-            systemMediaCaptureState: systemMediaCaptureState
+            systemMediaCaptureState: systemMediaCaptureState,
+            performance: performance
         )
+        performance.record(.metadata, since: metadataStart)
         let excludedIDs = exclusionResult.excludedWindowIDs
 
         if let captureBlockReason = screenLockStateMonitor.captureBlockReason() ?? exclusionResult.captureBlockReason {
@@ -594,15 +634,76 @@ public actor CGWindowListCapture {
         }
         logCaptureResumeIfNeeded()
 
+        let sourceStart = CapturePerformanceFrame.now()
+        let sourcesBeforeCapture = prepareConferenceWindowSources(
+            windows: exclusionResult.conferenceWindowContexts,
+            hasActiveMediaCapture: systemMediaCaptureState.hasActiveCapture)
+
+        performance.record(.sourceSnapshots, since: sourceStart)
+
         // Capture the frame using CGWindowList with filtering
-        guard let captureResult = captureWithFiltering(
+        let screenshotStart = CapturePerformanceFrame.now()
+        let captureResult = captureWithFiltering(
             displayID: displayID,
             excludedWindowIDs: excludedIDs,
+            includedWindowIDs: exclusionResult.includedCaptureWindowIDs,
             forceMasking: !exclusionResult.redactedWindowIDs.isEmpty
-        ) else {
+        )
+        performance.record(.screenshot, since: screenshotStart)
+        guard let captureResult else {
             Log.warning("[CGWindowListCapture] Failed to capture CGImage for displayID=\(displayID), excludedCount=\(excludedIDs.count)", category: .capture)
             return nil
         }
+        let screenshotTime = Date()
+        // Bracket the desktop capture before AX discovery or face processing can
+        // delay the second source snapshot. Changed content/geometry is untrusted.
+        let validationStart = CapturePerformanceFrame.now()
+        let validatedWindowSources = validateConferenceWindowSources(sourcesBeforeCapture)
+        performance.record(.sourceSnapshots, since: validationStart)
+        performance.dimensions(width: captureResult.image.width, height: captureResult.image.height)
+        // Best-effort capture-time OCR geometry. No AX calls, text or per-window captures.
+        let geometryStart = CapturePerformanceFrame.now()
+        let ocrRegions = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID) as? [[String: Any]]).flatMap {
+                let displayBounds = CGDisplayBounds(displayID)
+                var utilityByPID: [pid_t: Bool] = [:]
+                var ignoredWindowIDs = Set<CGWindowID>()
+                for window in $0 {
+                    guard let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+                          let id = window[kCGWindowNumber as String] as? CGWindowID,
+                          pid != ProcessInfo.processInfo.processIdentifier,
+                          pid != exclusionResult.visibleWindowContext?.ownerPID else { continue }
+                    let isUtility = utilityByPID[pid] ?? {
+                        let app = NSRunningApplication(processIdentifier: pid)
+                        return app?.activationPolicy != .regular
+                    }()
+                    utilityByPID[pid] = isUtility
+                    guard isUtility,
+                          let dict = window[kCGWindowBounds as String] as? [String: Any],
+                          let bounds = CGRect(dictionaryRepresentation: dict as CFDictionary) else { continue }
+                    let clipped = bounds.intersection(displayBounds)
+                    // Background accessory/system apps can publish a screen-sized,
+                    // nearly empty surface. It is not another application document.
+                    if !clipped.isNull,
+                       clipped.width * clipped.height >= displayBounds.width * displayBounds.height * 0.9 {
+                        ignoredWindowIDs.insert(id)
+                    }
+                }
+                return WindowOCRGeometry.normalizedRegions(windows: $0, displayBounds: displayBounds,
+                    imageSize: CGSize(width: captureResult.image.width, height: captureResult.image.height),
+                    excludedWindowIDs: excludedIDs, ignoredWindowIDs: ignoredWindowIDs)
+            }
+        performance.record(.ocrGeometry, since: geometryStart)
+        // AX must never recover content deliberately masked out.
+        let accessibilityStart = CapturePerformanceFrame.now()
+        let axContext = exclusionResult.visibleWindowContext
+        let axSnapshot = axContext.map { !excludedIDs.contains($0.windowID) && !exclusionResult.redactedWindowIDs.contains($0.windowID) } == true
+            ? AccessibilitySnapshotCollector.collect(
+                pid: axContext?.ownerPID, windowID: axContext?.windowID, windowBounds: axContext?.windowBounds,
+                displayBounds: CGDisplayBounds(displayID), width: captureResult.image.width,
+                height: captureResult.image.height, capturedAt: screenshotTime, capturedImage: captureResult.image)
+            : nil
+        performance.record(.accessibilitySnapshot, since: accessibilityStart)
         var cgImage = captureResult.image
         let displaySurfaceBytes = Self.estimatedImageSurfaceBytes(width: cgImage.width, height: cgImage.height)
         lastDisplaySurfaceBytes = displaySurfaceBytes
@@ -648,216 +749,41 @@ public actor CGWindowListCapture {
         let frameMetadataWindowName = redactionSummary == nil ? visibleWindowContext?.windowName : nil
         let frameMetadataBrowserURL = redactionSummary == nil ? visibleWindowContext?.browserURL : nil
 
-        let conferenceWindowMatches = matchedConferenceWindows(
-            from: exclusionResult.conferenceWindowContexts.tracked,
-            systemMediaCaptureState: systemMediaCaptureState
-        )
-        let observationTime = Date()
-        let freshnessInterval = max(8, config.captureIntervalSeconds * 3)
-        if let lastConferenceObservationAt,
-           observationTime.timeIntervalSince(lastConferenceObservationAt) > freshnessInterval {
-            conferenceCallConsent.reset()
-        }
-        let activeConferenceMatches = conferenceWindowMatches.filter { match in
-            guard let pid = match.context.ownerPID else { return false }
-            return ConferenceCallActivityProvider.hasActiveCallControl(
-                pid: pid, windowTitle: match.context.windowName
-            )
-        }
-        conferenceCallConsent.update(activeCallIDs: Set(activeConferenceMatches.map { $0.callIdentity.id }))
-        lastConferenceObservationAt = observationTime
-        let visibleConferenceWindowIDs = Set(exclusionResult.conferenceWindowContexts.visible.map(\.windowID))
-        let preferredConferenceCallID = preferredConferenceCallID(
-            from: activeConferenceMatches.filter { visibleConferenceWindowIDs.contains($0.context.windowID) },
-            visibleWindowContext: visibleWindowContext
-        )
-
-        for conferenceWindowMatch in conferenceWindowMatches
-            where visibleConferenceWindowIDs.contains(conferenceWindowMatch.context.windowID) {
-            let conferenceContext = conferenceWindowMatch.context
-            let conferenceMatch = conferenceWindowMatch.match
-            let callIdentity = conferenceWindowMatch.callIdentity
-            let callSessionID = conferenceCallConsent.sessionID(for: callIdentity.id)
-            let isPreferredMenuCandidate = callIdentity.id == preferredConferenceCallID
-
-            if let callSessionID, conferenceCallConsent.isBypassed(callID: callSessionID) {
-                await emitConferenceFramePrivacyOutcome(
-                    conferenceMatch: conferenceMatch,
-                    outcome: .consentBypassed,
-                    appBundleID: conferenceContext.appBundleID,
-                    faceCount: 0,
-                    windowLayer: conferenceContext.windowLayer,
-                    windowName: conferenceContext.windowName,
-                    browserURL: conferenceContext.browserURL,
-                    callID: callIdentity.id,
-                    consentSessionID: callSessionID,
-                    isPreferredMenuCandidate: isPreferredMenuCandidate
-                )
-                continue
-            }
-
-            guard let visionROI = normalizedVisionRegionOfInterest(
-                windowBounds: conferenceContext.windowBounds,
-                displayID: displayID
-            ) else {
-                if let fallbackBlurredImage = makeBlurredConferenceWindowImage(
-                    from: cgImage,
-                    windowBounds: conferenceContext.windowBounds,
-                    displayID: displayID
-                ) {
-                    cgImage = fallbackBlurredImage
-                    await emitConferenceFramePrivacyOutcome(
-                        conferenceMatch: conferenceMatch,
-                        outcome: .blurred,
-                        appBundleID: conferenceContext.appBundleID,
-                        faceCount: 0,
-                        windowLayer: conferenceContext.windowLayer,
-                        windowName: conferenceContext.windowName,
-                        browserURL: conferenceContext.browserURL,
-                        callID: callIdentity.id,
-                        consentSessionID: callSessionID,
-                        isPreferredMenuCandidate: isPreferredMenuCandidate
-                    )
-                    Log.warning(
-                        "[ConferencePrivacy] Missing ROI for conference-matched window; applied full-window blur fallback for \(conferenceMatch.kind.rawValue) layer=\(conferenceContext.windowLayer) bounds=\(conferenceContext.windowBounds.map { String(describing: $0) } ?? "nil")",
-                        category: .capture
-                    )
-                    continue
-                }
-
-                await emitConferenceFramePrivacyOutcome(
-                    conferenceMatch: conferenceMatch,
-                    outcome: .droppedDetectionFailure,
-                    appBundleID: conferenceContext.appBundleID,
-                    faceCount: 0,
-                    windowLayer: conferenceContext.windowLayer,
-                    windowName: conferenceContext.windowName,
-                    browserURL: conferenceContext.browserURL,
-                    callID: callIdentity.id,
-                    consentSessionID: callSessionID,
-                    isPreferredMenuCandidate: isPreferredMenuCandidate
-                )
-                Log.error(
-                    "[ConferencePrivacy] Dropping frame after missing ROI and failed full-window blur fallback for \(conferenceMatch.kind.rawValue) layer=\(conferenceContext.windowLayer)",
-                    category: .capture
-                )
-                return nil
-            }
-
-            do {
-                let blurredResult = try await conferenceFaceBlurProcessor.blurFaces(
-                    in: cgImage,
-                    regionOfInterest: visionROI,
-                    configuration: .production
-                )
-                Log.recordLatency(
-                    "capture.conference_face_blur",
-                    valueMs: blurredResult.detectionDurationMs,
-                    category: .capture
-                )
-                if let blurredImage = blurredResult.blurredImage {
-                    cgImage = blurredImage
-                    await emitConferenceFramePrivacyOutcome(
-                        conferenceMatch: conferenceMatch,
-                        outcome: .blurred,
-                        appBundleID: conferenceContext.appBundleID,
-                        faceCount: blurredResult.faceCount,
-                        windowLayer: conferenceContext.windowLayer,
-                        windowName: conferenceContext.windowName,
-                        browserURL: conferenceContext.browserURL,
-                        callID: callIdentity.id,
-                        consentSessionID: callSessionID,
-                        isPreferredMenuCandidate: isPreferredMenuCandidate
-                    )
-                } else {
-                    await emitConferenceFramePrivacyOutcome(
-                        conferenceMatch: conferenceMatch,
-                        outcome: .noFacesDetected,
-                        appBundleID: conferenceContext.appBundleID,
-                        faceCount: 0,
-                        windowLayer: conferenceContext.windowLayer,
-                        windowName: conferenceContext.windowName,
-                        browserURL: conferenceContext.browserURL,
-                        callID: callIdentity.id,
-                        consentSessionID: callSessionID,
-                        isPreferredMenuCandidate: isPreferredMenuCandidate
-                    )
-                }
-            } catch {
-                if let fallbackBlurredImage = makeBlurredConferenceWindowImage(
-                    from: cgImage,
-                    windowBounds: conferenceContext.windowBounds,
-                    displayID: displayID
-                ) {
-                    cgImage = fallbackBlurredImage
-                    await emitConferenceFramePrivacyOutcome(
-                        conferenceMatch: conferenceMatch,
-                        outcome: .blurred,
-                        appBundleID: conferenceContext.appBundleID,
-                        faceCount: 0,
-                        windowLayer: conferenceContext.windowLayer,
-                        windowName: conferenceContext.windowName,
-                        browserURL: conferenceContext.browserURL,
-                        callID: callIdentity.id,
-                        consentSessionID: callSessionID,
-                        isPreferredMenuCandidate: isPreferredMenuCandidate
-                    )
-                    Log.warning(
-                        "[ConferencePrivacy] Face detection failed; applied full-window blur fallback for \(conferenceMatch.kind.rawValue) layer=\(conferenceContext.windowLayer): \(error.localizedDescription)",
-                        category: .capture
-                    )
-                } else {
-                    await emitConferenceFramePrivacyOutcome(
-                        conferenceMatch: conferenceMatch,
-                        outcome: .droppedDetectionFailure,
-                        appBundleID: conferenceContext.appBundleID,
-                        faceCount: 0,
-                        windowLayer: conferenceContext.windowLayer,
-                        windowName: conferenceContext.windowName,
-                        browserURL: conferenceContext.browserURL,
-                        callID: callIdentity.id,
-                        consentSessionID: callSessionID,
-                        isPreferredMenuCandidate: isPreferredMenuCandidate
-                    )
-                    Log.error(
-                        "[ConferencePrivacy] Dropping frame after face detection failure and failed full-window blur fallback for \(conferenceMatch.kind.rawValue) layer=\(conferenceContext.windowLayer): \(error.localizedDescription)",
-                        category: .capture
-                    )
-                    return nil
-                }
-            }
-        }
-
-        // Convert final CGImage to BGRA data format after any conference privacy blur is applied.
-        guard let frameData = convertCGImageToBGRAData(cgImage) else {
-            Log.warning("[CGWindowListCapture] Failed to convert CGImage to BGRA data for displayID=\(displayID)", category: .capture)
-            return nil
-        }
+        guard let privacyImage = await applyConferencePrivacy(
+            to: cgImage,
+            windows: exclusionResult.conferenceWindowContexts,
+            visibleWindowContext: visibleWindowContext,
+            displayBounds: CGDisplayBounds(displayID),
+            hasActiveMediaCapture: systemMediaCaptureState.hasActiveCapture,
+            captureIntervalSeconds: config.captureIntervalSeconds,
+            validatedWindowSources: validatedWindowSources,
+            performance: performance
+        ) else { return nil }
+        cgImage = privacyImage
 
         // Get display info and captured image dimensions
         let width = cgImage.width
         let height = cgImage.height
-        let bytesPerRow = width * 4
 
         Log.verbose("[CGWindowListCapture] Frame captured: \(width)x\(height), excluded \(excludedIDs.count) windows", category: .capture)
 
         // Create captured frame
-        let frame = CapturedFrame(
-            timestamp: Date(),
-            imageData: frameData,
-            width: width,
-            height: height,
-            bytesPerRow: bytesPerRow,
+        let frame = CaptureFrameCandidate(
+            image: cgImage,
+            timestamp: screenshotTime,
             metadata: FrameMetadata(
                 appBundleID: frameMetadataAppBundleID,
                 appName: frameMetadataAppName,
                 windowName: frameMetadataWindowName,
                 browserURL: frameMetadataBrowserURL,
                 redactionReason: redactionSummary?.reason,
-                displayID: UInt32(displayID)
-            )
+                displayID: UInt32(displayID),
+                ocrRegions: ocrRegions
+            ),
+            accessibilitySnapshot: axSnapshot
         )
 
+        completed = true
         return frame
     }
 
@@ -866,9 +792,11 @@ public actor CGWindowListCapture {
     private func computeExcludedWindowIDs(
         config: CaptureConfig,
         displayID: CGWindowID,
-        systemMediaCaptureState: SystemMediaCaptureState
+        systemMediaCaptureState: SystemMediaCaptureState,
+        performance: CapturePerformanceFrame
     ) async -> ExclusionComputationResult {
         var excludedIDs = Set<CGWindowID>()
+        var captureEligibleWindowIDs: [CGWindowID] = []
         var redactedWindowIDs = Set<CGWindowID>()
         var redactionContextByWindowID: [CGWindowID: RedactionWindowContext] = [:]
         var redactionWindowOrder: [CGWindowID] = []
@@ -891,6 +819,7 @@ public actor CGWindowListCapture {
             kCGNullWindowID
         ) as? [[String: Any]] else {
             return ExclusionComputationResult(
+                includedCaptureWindowIDs: [],
                 excludedWindowIDs: excludedIDs,
                 redactedWindowIDs: redactedWindowIDs,
                 redactionContextByWindowID: redactionContextByWindowID,
@@ -899,7 +828,7 @@ public actor CGWindowListCapture {
                 conferenceWindowContexts: ConferenceWindowSelection(
                     contexts: [], visibleWindowIDs: [], redactedWindowIDs: []
                 ),
-                captureBlockReason: captureBlockReason
+                captureBlockReason: "window_list_unavailable"
             )
         }
 
@@ -920,6 +849,20 @@ public actor CGWindowListCapture {
         var seenWindowIDs = Set<CGWindowID>()
         let decisionTimestamp = Date()
         let displayBounds = CGDisplayBounds(displayID)
+        let metadataWindowID = ForegroundWindowSelection.preferredWindowID(
+            in: windowList,
+            foregroundPID: foregroundPID,
+            displayBounds: displayBounds,
+            allowOtherApps: config.recordAllDisplays,
+            bundleIDForPID: { pid in
+                if let cached = bundleIDCache[pid] { return cached }
+                guard !pidsWithoutBundleID.contains(pid) else { return nil }
+                let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+                if let bundleID { bundleIDCache[pid] = bundleID }
+                else { pidsWithoutBundleID.insert(pid) }
+                return bundleID
+            }
+        )
 
         func cachedBrowserURL(
             ownerPID: pid_t,
@@ -931,6 +874,7 @@ public actor CGWindowListCapture {
             let browserURLCacheKey = "\(ownerPID)|\(windowCacheKey.lowercased())"
 
             if let cachedResult = browserURLCache[browserURLCacheKey] {
+                performance.increment(.urlCacheHits)
                 switch cachedResult {
                 case let .found(cachedURL):
                     return cachedURL
@@ -939,10 +883,14 @@ public actor CGWindowListCapture {
                 }
             }
 
+            performance.increment(.urlLookups)
+            let urlStart = CapturePerformanceFrame.now()
+            defer { performance.record(.browserURL, since: urlStart) }
             let fetchedURL = await BrowserURLExtractor.getURLForWindow(
                 bundleID: bundleID,
                 pid: ownerPID,
-                windowCacheKey: windowCacheKey
+                windowCacheKey: windowCacheKey,
+                performance: performance
             )?.trimmingCharacters(in: .whitespacesAndNewlines)
 
             if let fetchedURL, !fetchedURL.isEmpty {
@@ -951,6 +899,7 @@ public actor CGWindowListCapture {
             }
 
             browserURLCache[browserURLCacheKey] = .unavailable
+            performance.increment(.urlUnavailable)
             return nil
         }
 
@@ -977,6 +926,9 @@ public actor CGWindowListCapture {
             }
 
             let layer = windowInfo[kCGWindowLayer as String] as? Int ?? 0
+            if layer == 0 && alpha > 0 && isOnScreen {
+                captureEligibleWindowIDs.append(windowID)
+            }
             let normalizedWindowName = normalizedWindowTitle(windowName)
             let appName = appDisplayName(ownerName: ownerName, bundleID: bundleID)
             let isCaptureEligible = isCaptureEligible(
@@ -1050,13 +1002,7 @@ public actor CGWindowListCapture {
                 captureBlockReason = Self.captureBlockReason(ownerName: ownerName, bundleID: bundleID)
             }
 
-            if visibleWindowContext == nil,
-               ForegroundWindowSelection.isEligible(
-                   windowInfo,
-                   foregroundPID: foregroundPID,
-                   bundleID: bundleID,
-                   displayBounds: displayBounds
-               ) {
+            if visibleWindowContext == nil, windowID == metadataWindowID {
                 visibleWindowContext = VisibleWindowContext(
                     windowID: windowID,
                     ownerPID: ownerPID,
@@ -1118,7 +1064,7 @@ public actor CGWindowListCapture {
 
             // Check 1: Excluded app bundle IDs (check by bundle ID from PID)
             if let bundleID, config.excludedAppBundleIDs.contains(bundleID) {
-                Log.info("[Exclusion] EXCLUDING app window: '\(windowName)' from \(ownerName) (bundleID: \(bundleID))", category: .capture)
+                Log.debug("[Exclusion] EXCLUDING app window: '\(windowName)' from \(ownerName) (bundleID: \(bundleID))", category: .capture)
                 excludedIDs.insert(windowID)
                 redactedWindowIDs.insert(windowID)
                 if redactionContextByWindowID[windowID] == nil {
@@ -1240,7 +1186,7 @@ public actor CGWindowListCapture {
                             appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                         )
                     }
-                    Log.info("[Redaction] Redacting private/incognito window \(windowID) via \(sourceLabel)", category: .capture)
+                    Log.debug("[Redaction] Redacting private/incognito window \(windowID) via \(sourceLabel)", category: .capture)
                     continue
                 }
             }
@@ -1258,7 +1204,7 @@ public actor CGWindowListCapture {
                         appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                     )
                 }
-                Log.info("[Redaction] Redacting window \(windowID) by title rule '\(matchedPattern)'", category: .capture)
+                Log.debug("[Redaction] Redacting window \(windowID) by title rule '\(matchedPattern)'", category: .capture)
                 continue
             }
 
@@ -1278,7 +1224,7 @@ public actor CGWindowListCapture {
                         appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                     )
                 }
-                Log.info("[Redaction] Redacting window \(windowID) by URL rule text in title '\(matchedPattern)'", category: .capture)
+                Log.debug("[Redaction] Redacting window \(windowID) by URL rule text in title '\(matchedPattern)'", category: .capture)
                 continue
             }
 
@@ -1314,7 +1260,7 @@ public actor CGWindowListCapture {
                     appName: appDisplayName(ownerName: ownerName, bundleID: bundleID)
                 )
             }
-            Log.info("[Redaction] Redacting window \(windowID) by URL rule '\(matchedPattern)'", category: .capture)
+            Log.debug("[Redaction] Redacting window \(windowID) by URL rule '\(matchedPattern)'", category: .capture)
 
         }
 
@@ -1337,7 +1283,7 @@ public actor CGWindowListCapture {
                 tracePrivateRedaction(
                     "companion-redaction windowID=\(candidate.windowID) pid=\(ownerPID)"
                 )
-                Log.info(
+                Log.debug(
                     "[Redaction] Redacting private/incognito companion window \(candidate.windowID) for pid \(ownerPID)",
                     category: .capture
                 )
@@ -1362,6 +1308,7 @@ public actor CGWindowListCapture {
         )
 
         return ExclusionComputationResult(
+            includedCaptureWindowIDs: captureEligibleWindowIDs.filter { !excludedIDs.contains($0) },
             excludedWindowIDs: excludedIDs,
             redactedWindowIDs: redactedWindowIDs,
             redactionContextByWindowID: redactionContextByWindowID,
@@ -1394,16 +1341,6 @@ public actor CGWindowListCapture {
         return true
     }
 
-    private func normalizedVisionRegionOfInterest(
-        windowBounds: CGRect?,
-        displayID: CGWindowID
-    ) -> CGRect? {
-        ConferenceROIPlanner.normalizedVisionRegionOfInterest(
-            windowBounds: windowBounds,
-            displayBounds: CGDisplayBounds(displayID)
-        )
-    }
-
     private func currentSystemMediaCaptureState() -> SystemMediaCaptureState {
         let now = Date()
         if now.timeIntervalSince(cachedSystemMediaCaptureObservedAt) < systemMediaCaptureCacheInterval {
@@ -1425,16 +1362,320 @@ public actor CGWindowListCapture {
         )
     }
 
+    /// Capture only sources that can be needed behind an already consented
+    /// foreground window. Keep at most two source surfaces per desktop frame.
+    func prepareConferenceWindowSources(
+        windows: ConferenceWindowSelection, hasActiveMediaCapture: Bool
+    ) -> [CGWindowID: ConferenceWindowImageSnapshot] {
+        let visibleIDs = Set(windows.visible.map(\.windowID))
+        let matches = matchedConferenceWindows(from: windows.tracked, hasActiveMediaCapture: hasActiveMediaCapture)
+        var consentedBounds: [CGRect] = []
+        var sources: [CGWindowID: ConferenceWindowImageSnapshot] = [:]
+        for match in matches where visibleIDs.contains(match.context.windowID) {
+            guard let bounds = match.context.windowBounds else { continue }
+            if conferenceCallConsent.shouldBypassFaceBlur(for: match.callIdentity.id) {
+                consentedBounds.append(bounds)
+            } else if sources.count < 2, consentedBounds.contains(where: { $0.intersects(bounds) }),
+                      let source = conferenceWindowImages.snapshot(for: match.context.windowID),
+                      source.bounds == bounds, source.ownerPID == match.context.ownerPID,
+                      ConferenceWindowImageProvider.isReadable(source.image) {
+                sources[match.context.windowID] = source
+            }
+        }
+        return sources
+    }
+
+    /// Only byte-identical source content with the same owner and geometry on
+    /// both sides of the desktop capture may supply masks or a no-face decision.
+    func validateConferenceWindowSources(
+        _ before: [CGWindowID: ConferenceWindowImageSnapshot]
+    ) -> [CGWindowID: ConferenceWindowImageSnapshot] {
+        var validated: [CGWindowID: ConferenceWindowImageSnapshot] = [:]
+        for (windowID, source) in before {
+            if let after = conferenceWindowImages.snapshot(for: windowID),
+               source.hasSameContent(as: after) {
+                validated[windowID] = source
+            }
+        }
+        return validated
+    }
+
+    /// The real pixel-processing stage accepts a captured image and observed
+    /// metadata, so integration tests can replay it without screen capture or a call.
+    func applyConferencePrivacy(
+        to image: CGImage,
+        windows: ConferenceWindowSelection,
+        visibleWindowContext: VisibleWindowContext?,
+        displayBounds: CGRect,
+        hasActiveMediaCapture: Bool,
+        captureIntervalSeconds: TimeInterval,
+        validatedWindowSources: [CGWindowID: ConferenceWindowImageSnapshot] = [:],
+        performance: CapturePerformanceFrame? = nil
+    ) async -> CGImage? {
+        let privacyStartedAt = CapturePerformanceFrame.now()
+        var cgImage = image
+        let conferenceWindowMatches = matchedConferenceWindows(
+            from: windows.tracked,
+            hasActiveMediaCapture: hasActiveMediaCapture
+        )
+        performance?.increment(.trackedWindows, by: windows.tracked.count)
+        performance?.increment(.visibleWindows, by: windows.visible.count)
+        performance?.increment(.conferenceWindows, by: conferenceWindowMatches.count)
+        defer { performance?.record(.privacy, since: privacyStartedAt) }
+        let observationTime = conferenceObservationClock()
+        let freshnessInterval = max(8, captureIntervalSeconds * 3)
+        if let lastConferenceObservationAt,
+           observationTime.timeIntervalSince(lastConferenceObservationAt) > freshnessInterval {
+            conferenceCallConsent.reset()
+        }
+        let activeCallIDs = conferenceCallConsent.observe(
+            conferenceWindowMatches.map {
+                ConferenceCallObservationTarget(identity: $0.callIdentity.id,
+                                                pid: $0.context.ownerPID,
+                                                windowTitle: $0.context.windowName)
+            },
+            using: PerformanceConferenceCallObserver(base: conferenceCallObserver, performance: performance),
+            at: observationTime,
+            uncertaintyGraceInterval: freshnessInterval
+        )
+        let activeConferenceMatches = conferenceWindowMatches.filter { activeCallIDs.contains($0.callIdentity.id) }
+        lastConferenceObservationAt = observationTime
+        let visibleConferenceWindowIDs = Set(windows.visible.map(\.windowID))
+        let visibleMatches = conferenceWindowMatches.filter { visibleConferenceWindowIDs.contains($0.context.windowID) }
+        let bypassedCount = visibleMatches.filter { conferenceCallConsent.shouldBypassFaceBlur(for: $0.callIdentity.id) }.count
+        let verifiedCount = visibleMatches.filter { activeCallIDs.contains($0.callIdentity.id) }.count
+        let windowSummary = "matched=\(conferenceWindowMatches.count) visible=\(visibleMatches.count) verified=\(verifiedCount) bypassed=\(bypassedCount) scanning=\(visibleMatches.count - bypassedCount)"
+        if windowSummary != lastConferenceWindowSummary {
+            lastConferenceWindowSummary = windowSummary
+            Log.info("[ConferencePrivacy] Window processing changed: matched=\(conferenceWindowMatches.count) visible=\(visibleMatches.count) verified=\(verifiedCount) bypassed=\(bypassedCount) scanning=\(visibleMatches.count - bypassedCount)", category: .capture)
+        }
+        let preferredConferenceCallID = preferredConferenceCallID(
+            from: activeConferenceMatches.filter { visibleConferenceWindowIDs.contains($0.context.windowID) },
+            visibleWindowContext: visibleWindowContext
+        )
+
+        // Tracked contexts preserve front-to-back CGWindow ordering. Never
+        // infer another window's face locations from consented foreground pixels.
+        var consentedForegroundBounds: [CGRect] = []
+        for conferenceWindowMatch in conferenceWindowMatches
+            where visibleConferenceWindowIDs.contains(conferenceWindowMatch.context.windowID) {
+            let conferenceContext = conferenceWindowMatch.context
+            let conferenceMatch = conferenceWindowMatch.match
+            let callIdentity = conferenceWindowMatch.callIdentity
+            let callSessionID = activeCallIDs.contains(callIdentity.id)
+                ? conferenceCallConsent.sessionID(for: callIdentity.id) : nil
+            let isPreferredMenuCandidate = callIdentity.id == preferredConferenceCallID
+
+            // Retained consent is dormant until the call is positively verified again.
+            if conferenceCallConsent.shouldBypassFaceBlur(for: callIdentity.id) {
+                performance?.increment(.consentBypassed)
+                if let bounds = conferenceContext.windowBounds { consentedForegroundBounds.append(bounds) }
+                await emitConferenceFramePrivacyOutcome(
+                    conferenceMatch: conferenceMatch,
+                    outcome: .consentBypassed,
+                    appBundleID: conferenceContext.appBundleID,
+                    faceCount: 0,
+                    windowLayer: conferenceContext.windowLayer,
+                    windowName: conferenceContext.windowName,
+                    browserURL: conferenceContext.browserURL,
+                    callID: callIdentity.id,
+                    consentSessionID: callSessionID,
+                    isPreferredMenuCandidate: isPreferredMenuCandidate
+                )
+                continue
+            }
+
+            guard let visionROI = ConferenceROIPlanner.normalizedVisionRegionOfInterest(
+                windowBounds: conferenceContext.windowBounds,
+                displayBounds: displayBounds
+            ) else {
+                performance?.increment(.fullWindowFallbacks)
+                if let fallbackBlurredImage = makeBlurredConferenceWindowImage(
+                    from: cgImage,
+                    windowBounds: conferenceContext.windowBounds,
+                    displayBounds: displayBounds,
+                    performance: performance
+                ) {
+                    cgImage = fallbackBlurredImage
+                    await emitConferenceFramePrivacyOutcome(
+                        conferenceMatch: conferenceMatch,
+                        outcome: .blurred,
+                        appBundleID: conferenceContext.appBundleID,
+                        faceCount: 0,
+                        windowLayer: conferenceContext.windowLayer,
+                        windowName: conferenceContext.windowName,
+                        browserURL: conferenceContext.browserURL,
+                        callID: callIdentity.id,
+                        consentSessionID: callSessionID,
+                        isPreferredMenuCandidate: isPreferredMenuCandidate
+                    )
+                    Log.warning(
+                        "[ConferencePrivacy] Missing ROI for conference-matched window; applied full-window blur fallback for \(conferenceMatch.kind.rawValue) layer=\(conferenceContext.windowLayer) bounds=\(conferenceContext.windowBounds.map { String(describing: $0) } ?? "nil")",
+                        category: .capture
+                    )
+                    continue
+                }
+
+                await emitConferenceFramePrivacyOutcome(
+                    conferenceMatch: conferenceMatch,
+                    outcome: .droppedDetectionFailure,
+                    appBundleID: conferenceContext.appBundleID,
+                    faceCount: 0,
+                    windowLayer: conferenceContext.windowLayer,
+                    windowName: conferenceContext.windowName,
+                    browserURL: conferenceContext.browserURL,
+                    callID: callIdentity.id,
+                    consentSessionID: callSessionID,
+                    isPreferredMenuCandidate: isPreferredMenuCandidate
+                )
+                Log.error(
+                    "[ConferencePrivacy] Dropping frame after missing ROI and failed full-window blur fallback for \(conferenceMatch.kind.rawValue) layer=\(conferenceContext.windowLayer)",
+                    category: .capture
+                )
+                return nil
+            }
+
+            do {
+                performance?.increment(.faceWindows)
+                let overlapsConsent = conferenceContext.windowBounds.map { bounds in
+                    consentedForegroundBounds.contains { $0.intersects(bounds) }
+                } ?? false
+                let blurredResult = try await blurConferenceWindow(
+                    in: cgImage, context: conferenceContext, regionOfInterest: visionROI,
+                    displayBounds: displayBounds, useWindowSource: overlapsConsent,
+                    validatedSource: validatedWindowSources[conferenceContext.windowID],
+                    performance: performance
+                )
+                performance?.increment(.faces, by: blurredResult.faceCount)
+                if let blurredImage = blurredResult.blurredImage {
+                    cgImage = blurredImage
+                    await emitConferenceFramePrivacyOutcome(
+                        conferenceMatch: conferenceMatch,
+                        outcome: .blurred,
+                        appBundleID: conferenceContext.appBundleID,
+                        faceCount: blurredResult.faceCount,
+                        windowLayer: conferenceContext.windowLayer,
+                        windowName: conferenceContext.windowName,
+                        browserURL: conferenceContext.browserURL,
+                        callID: callIdentity.id,
+                        consentSessionID: callSessionID,
+                        isPreferredMenuCandidate: isPreferredMenuCandidate
+                    )
+                } else {
+                    await emitConferenceFramePrivacyOutcome(
+                        conferenceMatch: conferenceMatch,
+                        outcome: .noFacesDetected,
+                        appBundleID: conferenceContext.appBundleID,
+                        faceCount: 0,
+                        windowLayer: conferenceContext.windowLayer,
+                        windowName: conferenceContext.windowName,
+                        browserURL: conferenceContext.browserURL,
+                        callID: callIdentity.id,
+                        consentSessionID: callSessionID,
+                        isPreferredMenuCandidate: isPreferredMenuCandidate
+                    )
+                }
+            } catch {
+                performance?.increment(.fullWindowFallbacks)
+                if let fallbackBlurredImage = makeBlurredConferenceWindowImage(
+                    from: cgImage,
+                    windowBounds: conferenceContext.windowBounds,
+                    displayBounds: displayBounds,
+                    performance: performance
+                ) {
+                    cgImage = fallbackBlurredImage
+                    await emitConferenceFramePrivacyOutcome(
+                        conferenceMatch: conferenceMatch,
+                        outcome: .blurred,
+                        appBundleID: conferenceContext.appBundleID,
+                        faceCount: 0,
+                        windowLayer: conferenceContext.windowLayer,
+                        windowName: conferenceContext.windowName,
+                        browserURL: conferenceContext.browserURL,
+                        callID: callIdentity.id,
+                        consentSessionID: callSessionID,
+                        isPreferredMenuCandidate: isPreferredMenuCandidate
+                    )
+                    Log.warning(
+                        "[ConferencePrivacy] Face detection failed; applied full-window blur fallback for \(conferenceMatch.kind.rawValue) layer=\(conferenceContext.windowLayer): \(error.localizedDescription)",
+                        category: .capture
+                    )
+                } else {
+                    await emitConferenceFramePrivacyOutcome(
+                        conferenceMatch: conferenceMatch,
+                        outcome: .droppedDetectionFailure,
+                        appBundleID: conferenceContext.appBundleID,
+                        faceCount: 0,
+                        windowLayer: conferenceContext.windowLayer,
+                        windowName: conferenceContext.windowName,
+                        browserURL: conferenceContext.browserURL,
+                        callID: callIdentity.id,
+                        consentSessionID: callSessionID,
+                        isPreferredMenuCandidate: isPreferredMenuCandidate
+                    )
+                    Log.error(
+                        "[ConferencePrivacy] Dropping frame after face detection failure and failed full-window blur fallback for \(conferenceMatch.kind.rawValue) layer=\(conferenceContext.windowLayer): \(error.localizedDescription)",
+                        category: .capture
+                    )
+                    return nil
+                }
+            }
+        }
+
+        return cgImage
+    }
+
+    private func blurConferenceWindow(
+        in image: CGImage, context: VisibleWindowContext, regionOfInterest: CGRect,
+        displayBounds: CGRect, useWindowSource: Bool,
+        validatedSource: ConferenceWindowImageSnapshot?,
+        performance: CapturePerformanceFrame?
+    ) async throws -> ConferenceFaceBlurResult {
+        guard useWindowSource, let windowBounds = context.windowBounds,
+              let snapshot = validatedSource,
+              snapshot.bounds == windowBounds, snapshot.ownerPID == context.ownerPID,
+              ConferenceWindowImageProvider.isReadable(snapshot.image) else {
+            // An unavailable window source must not silently disable protection.
+            performance?.increment(.desktopFallbacks)
+            return try await conferenceFaceBlurProcessor.blurFaces(
+                in: image, regionOfInterest: regionOfInterest, configuration: .production, performance: performance)
+        }
+        performance?.increment(.isolatedSources)
+        let source = snapshot.image
+        let detection = try await conferenceFaceBlurProcessor.detectFaces(
+            in: source, regionOfInterest: nil, configuration: .production, performance: performance)
+        let masks = ConferenceWindowMaskProjection.project(
+            detection.maskRects, sourceWidth: source.width, sourceHeight: source.height,
+            windowBounds: windowBounds, displayBounds: displayBounds,
+            imageWidth: image.width, imageHeight: image.height)
+        let output = try await conferenceFaceBlurProcessor.applyBlurMasks(in: image, maskRects: masks, performance: performance)
+        let sourceFaces = detection.normalizedFaceRects.map {
+            CGRect(x: $0.minX * CGFloat(source.width), y: $0.minY * CGFloat(source.height),
+                   width: $0.width * CGFloat(source.width), height: $0.height * CGFloat(source.height))
+        }
+        let faces = ConferenceWindowMaskProjection.project(
+            sourceFaces, sourceWidth: source.width, sourceHeight: source.height,
+            windowBounds: windowBounds, displayBounds: displayBounds,
+            imageWidth: image.width, imageHeight: image.height).map {
+                CGRect(x: $0.minX / CGFloat(image.width), y: $0.minY / CGFloat(image.height),
+                       width: $0.width / CGFloat(image.width), height: $0.height / CGFloat(image.height))
+            }
+        return ConferenceFaceBlurResult(
+            blurredImage: output, faceCount: masks.count,
+            detectionDurationMs: detection.detectionDurationMs, detectionMode: detection.detectionMode,
+            normalizedFaceRects: faces, maskRects: masks)
+    }
+
     private func matchedConferenceWindows(
         from contexts: [VisibleWindowContext],
-        systemMediaCaptureState: SystemMediaCaptureState
+        hasActiveMediaCapture: Bool
     ) -> [ConferenceWindowMatch] {
         contexts.compactMap { context in
             guard let match = ConferenceSessionPrivacyPolicy.match(
                 appBundleID: context.appBundleID,
                 browserURL: context.browserURL,
                 windowName: context.windowName,
-                hasActiveMediaCapture: systemMediaCaptureState.hasActiveCapture
+                hasActiveMediaCapture: hasActiveMediaCapture
             ) else {
                 return nil
             }
@@ -1696,118 +1937,67 @@ public actor CGWindowListCapture {
         )
     }
 
-    /// Capture with window filtering using CGWindowListCreateImageFromArray
-    private func captureWithFiltering(
+    /// Reuse normal on-screen window IDs from exclusion classification. Array
+    /// capture resolves those IDs' current images; masking still needs fresh bounds.
+    func captureWithFiltering(
         displayID: CGWindowID,
         excludedWindowIDs: Set<CGWindowID>,
-        forceMasking: Bool
+        includedWindowIDs: [CGWindowID],
+        forceMasking: Bool,
+        copyOnScreenWindows: @Sendable () -> [[String: Any]]? = {
+            CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        },
+        captureArray: @Sendable (CGRect, CFArray) -> CGImage? = { bounds, windows in
+            CGImage(windowListFromArrayScreenBounds: bounds, windowArray: windows, imageOption: [.bestResolution])
+        },
+        captureDisplay: @Sendable (CGDirectDisplayID) -> CGImage? = { CGDisplayCreateImage($0) }
     ) -> FilteredCaptureResult? {
-        // If no exclusions, use simple display capture
         if excludedWindowIDs.isEmpty {
-            guard let image = CGDisplayCreateImage(displayID) else { return nil }
+            guard let image = captureDisplay(displayID) else { return nil }
             return FilteredCaptureResult(image: image, visibleExcludedWindowIDs: [])
         }
 
-        // Get all on-screen windows
-        guard let windowList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
-            kCGNullWindowID
-        ) as? [[String: Any]] else {
-            guard let image = CGDisplayCreateImage(displayID) else { return nil }
-            return FilteredCaptureResult(image: image, visibleExcludedWindowIDs: [])
-        }
-
-        if forceMasking {
-            return captureWithMasking(displayID: displayID, excludedWindowIDs: excludedWindowIDs, windowList: windowList)
-        }
-
-        // Build list of window IDs to include (everything except excluded)
-        // CRITICAL: Only include windows with layer == 0 (normal app windows)
-        // System windows with extreme layer values (e.g., -2147483601) can cause
-        // CGWindowListCreateImageFromArray to return nil
-        var includedWindowIDs: [CGWindowID] = []
-
-        for windowInfo in windowList {
-            guard let windowID = windowInfo[kCGWindowNumber as String] as? CGWindowID else { continue }
-
-            // Filter out system/desktop/overlay windows by checking layer
-            // Layer 0 = normal application windows
-            // Non-zero layers are typically system windows that can break the API
-            let layer = windowInfo[kCGWindowLayer as String] as? Int ?? 0
-            if layer != 0 {
-                Log.debug("[Filtering] Skipping window \(windowID) with layer \(layer)", category: .capture)
-                continue
+        if forceMasking || arrayCaptureBroken || includedWindowIDs.isEmpty {
+            guard let windowList = copyOnScreenWindows() else {
+                Log.warning("[Filtering] Dropping frame because the exclusion window list is unavailable", category: .capture)
+                return nil
             }
-
-            // Also verify window has valid properties
-            let alpha = windowInfo[kCGWindowAlpha as String] as? Double ?? 0
-            let isOnScreen = windowInfo[kCGWindowIsOnscreen as String] as? Bool ?? false
-            if alpha <= 0 || !isOnScreen {
-                continue
-            }
-
-            if !excludedWindowIDs.contains(windowID) {
-                includedWindowIDs.append(windowID)
-            }
-        }
-
-        // If we filtered everything, capture just desktop
-        if includedWindowIDs.isEmpty {
-            guard let image = CGDisplayCreateImage(displayID) else { return nil }
-            return FilteredCaptureResult(image: image, visibleExcludedWindowIDs: [])
+            return captureWithMasking(displayID: displayID, excludedWindowIDs: excludedWindowIDs,
+                windowList: windowList, captureDisplay: captureDisplay)
         }
 
         let displayBounds = CGDisplayBounds(displayID)
 
-        Log.info("[Filtering] Display bounds: \(displayBounds), displayID: \(displayID)", category: .capture)
-        Log.info("[Filtering] Attempting to capture \(includedWindowIDs.count) windows, excluding \(excludedWindowIDs.count)", category: .capture)
-        Log.info("[Filtering] Included window IDs: \(includedWindowIDs.prefix(10))...", category: .capture)
-        Log.info("[Filtering] Excluded window IDs: \(excludedWindowIDs)", category: .capture)
-
-        // Log details about included windows
-        for windowInfo in windowList {
-            guard let windowID = windowInfo[kCGWindowNumber as String] as? CGWindowID else { continue }
-            if includedWindowIDs.contains(windowID) {
-                let name = windowInfo[kCGWindowName as String] as? String ?? "(no name)"
-                let owner = windowInfo[kCGWindowOwnerName as String] as? String ?? "(no owner)"
-                let layer = windowInfo[kCGWindowLayer as String] as? Int ?? -1
-                let bounds = windowInfo[kCGWindowBounds as String] as? [String: Any]
-                let alpha = windowInfo[kCGWindowAlpha as String] as? Double ?? -1
-                let onScreen = windowInfo[kCGWindowIsOnscreen as String] as? Bool ?? false
-                Log.debug("[Filtering] Including window \(windowID): '\(name)' from \(owner), layer=\(layer), alpha=\(alpha), onScreen=\(onScreen), bounds=\(bounds ?? [:])", category: .capture)
-            }
-        }
+        Log.debug("[Filtering] Display bounds: \(displayBounds), displayID: \(displayID)", category: .capture)
+        Log.debug("[Filtering] Attempting to capture \(includedWindowIDs.count) windows, excluding \(excludedWindowIDs.count)", category: .capture)
+        Log.debug("[Filtering] Included window IDs: \(includedWindowIDs.prefix(10))...", category: .capture)
+        Log.debug("[Filtering] Excluded window IDs: \(excludedWindowIDs)", category: .capture)
 
         // Create CFArray of window IDs properly - must be CGWindowID (UInt32) wrapped as NSNumber/CFNumber
         let windowNumbers: [NSNumber] = includedWindowIDs.map { NSNumber(value: $0) }
         let windowArray: CFArray = windowNumbers as CFArray
 
-        Log.info("[Filtering] Created CFArray with \(CFArrayGetCount(windowArray)) elements", category: .capture)
-
-        // If we already know array capture is broken on this system, skip straight to fallback
-        if arrayCaptureBroken {
-            return captureWithMasking(displayID: displayID, excludedWindowIDs: excludedWindowIDs, windowList: windowList)
-        }
+        Log.debug("[Filtering] Created CFArray with \(CFArrayGetCount(windowArray)) elements", category: .capture)
 
         // Try the array-based capture first
-        if let image = CGImage(
-            windowListFromArrayScreenBounds: displayBounds,
-            windowArray: windowArray,
-            imageOption: [.bestResolution]
-        ) {
-            Log.info("[Filtering] SUCCESS with array capture: \(image.width)x\(image.height)", category: .capture)
+        if let image = captureArray(displayBounds, windowArray) {
+            Log.recordRoutine(.captureArraySucceeded)
             return FilteredCaptureResult(image: image, visibleExcludedWindowIDs: [])
+        }
+
+        // Array capture failed. Refresh geometry only now: privacy/AX checks can
+        // suspend while windows move, so masking must not reuse the initial bounds.
+        arrayCaptureBroken = true
+        guard let windowList = copyOnScreenWindows() else {
+            Log.warning("[Filtering] Dropping frame because the exclusion window list is unavailable", category: .capture)
+            return nil
         }
 
         // Array capture failed - run diagnostic ONCE to log which windows fail
         Log.warning("[Filtering] Array capture failed on macOS, testing individual windows (one-time diagnostic)...", category: .capture)
         for windowID in includedWindowIDs {
             let singleArray: CFArray = [NSNumber(value: windowID)] as CFArray
-            if CGImage(
-                windowListFromArrayScreenBounds: displayBounds,
-                windowArray: singleArray,
-                imageOption: [.bestResolution]
-            ) == nil {
+            if captureArray(displayBounds, singleArray) == nil {
                 let info = windowList.first { ($0[kCGWindowNumber as String] as? CGWindowID) == windowID }
                 let name = info?[kCGWindowName as String] as? String ?? "(no name)"
                 let owner = info?[kCGWindowOwnerName as String] as? String ?? "(no owner)"
@@ -1817,10 +2007,9 @@ public actor CGWindowListCapture {
 
         // Mark as broken so we skip directly to fallback on future captures
         Log.warning("[Filtering] CGWindowListCreateImageFromArray is broken on this macOS version. Using masking fallback permanently.", category: .capture)
-        arrayCaptureBroken = true
 
         // FALLBACK: Capture full screen and mask out excluded windows
-        return captureWithMasking(displayID: displayID, excludedWindowIDs: excludedWindowIDs, windowList: windowList)
+        return captureWithMasking(displayID: displayID, excludedWindowIDs: excludedWindowIDs, windowList: windowList, captureDisplay: captureDisplay)
     }
 
     /// Fallback capture method: capture full screen and mask out VISIBLE portions of excluded windows
@@ -1829,10 +2018,11 @@ public actor CGWindowListCapture {
     private func captureWithMasking(
         displayID: CGWindowID,
         excludedWindowIDs: Set<CGWindowID>,
-        windowList: [[String: Any]]
+        windowList: [[String: Any]],
+        captureDisplay: @Sendable (CGDirectDisplayID) -> CGImage?
     ) -> FilteredCaptureResult? {
         // Capture the full screen first
-        guard let fullScreenImage = CGDisplayCreateImage(displayID) else {
+        guard let fullScreenImage = captureDisplay(displayID) else {
             Log.error("[Masking] Failed to capture full screen", category: .capture)
             return nil
         }
@@ -1871,144 +2061,61 @@ public actor CGWindowListCapture {
         let displayBounds = CGDisplayBounds(displayID)
         let scale = CGFloat(fullScreenImage.width) / displayBounds.width
 
-        // Build ordered list of window bounds (front to back, as returned by CGWindowListCopyWindowInfo)
-        // Windows earlier in the list are in front of windows later in the list
-        var windowBoundsInOrder: [(windowID: CGWindowID, rect: CGRect, isExcluded: Bool)] = []
-
-        for windowInfo in windowList {
-            guard let windowID = windowInfo[kCGWindowNumber as String] as? CGWindowID,
-                  let boundsDict = windowInfo[kCGWindowBounds as String] as? [String: Any],
-                  let x = boundsDict["X"] as? CGFloat,
-                  let y = boundsDict["Y"] as? CGFloat,
-                  let width = boundsDict["Width"] as? CGFloat,
-                  let height = boundsDict["Height"] as? CGFloat else {
+        // Window Server orders windows front to back. Restore the exposed-area
+        // calculation: a covered excluded window must not blur the app above it.
+        // Explicitly transparent windows cannot establish coverage.
+        var coveringBounds: [CGRect] = []
+        var visibleExcludedRegions: [(windowID: CGWindowID, rect: CGRect)] = []
+        for info in windowList {
+            guard let id = info[kCGWindowNumber as String] as? CGWindowID,
+                  (info[kCGWindowIsOnscreen as String] as? Bool) != false else { continue }
+            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1
+            guard alpha > 0 else { continue }
+            let isExcluded = excludedWindowIDs.contains(id)
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
+            guard isExcluded || (layer == 0 && alpha >= 1) else { continue }
+            guard let dictionary = info[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: dictionary as CFDictionary),
+                  bounds.minX.isFinite, bounds.minY.isFinite, bounds.width.isFinite, bounds.height.isFinite,
+                  bounds.width > 0, bounds.height > 0 else {
+                if isExcluded { return nil }
                 continue
             }
-
-            // Only consider layer 0 windows (normal app windows)
-            let layer = windowInfo[kCGWindowLayer as String] as? Int ?? 0
-            guard layer == 0 else { continue }
-
-            // Convert to image coordinates and scale
-            let rect = CGRect(
-                x: (x - displayBounds.origin.x) * scale,
-                y: (y - displayBounds.origin.y) * scale,
-                width: width * scale,
-                height: height * scale
-            )
-
-            windowBoundsInOrder.append((windowID, rect, excludedWindowIDs.contains(windowID)))
-        }
-
-        // Calculate visible regions for each excluded window
-        // For each excluded window, subtract all windows that are in front of it
-        var visibleExcludedRegions: [(windowID: CGWindowID, rect: CGRect)] = []
-
-        for (index, window) in windowBoundsInOrder.enumerated() {
-            guard window.isExcluded else { continue }
-
-            // Start with the full window rect
-            var visibleRegions = [window.rect]
-
-            // Subtract all windows in front of this one (earlier in the list)
-            for frontIndex in 0..<index {
-                let frontWindow = windowBoundsInOrder[frontIndex]
-                visibleRegions = subtractRect(frontWindow.rect, from: visibleRegions)
+            let clipped = bounds.intersection(displayBounds)
+            guard !clipped.isNull, !clipped.isEmpty else { continue }
+            if isExcluded {
+                var exposed = [clipped]
+                for covering in coveringBounds {
+                    exposed = subtractRect(covering, from: exposed)
+                    // Bound fragmentation without returning an unprotected image.
+                    guard exposed.count <= 256 else { return nil }
+                    if exposed.isEmpty { break }
+                }
+                for rect in exposed {
+                    visibleExcludedRegions.append((id, CGRect(
+                        x: (rect.minX - displayBounds.minX) * scale,
+                        y: (rect.minY - displayBounds.minY) * scale,
+                        width: rect.width * scale, height: rect.height * scale)))
+                }
             }
-
-            // Add remaining visible regions to mask list
-            for region in visibleRegions where region.width > 1 && region.height > 1 {
-                visibleExcludedRegions.append((window.windowID, region))
-                Log.debug("[Masking] Visible region for window \(window.windowID): \(region)", category: .capture)
-            }
+            if layer == 0 && alpha >= 1 { coveringBounds.append(clipped) }
         }
 
         // If no visible regions to mask, return the full capture
         if visibleExcludedRegions.isEmpty {
-            Log.info("[Masking] Excluded windows are fully occluded, no masking needed", category: .capture)
+            Log.recordRoutine(.captureMaskNotNeeded)
             return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
         }
 
-        // Create a new image with visible excluded regions blurred
-        let width = fullScreenImage.width
-        let height = fullScreenImage.height
-
-        guard let colorSpace = fullScreenImage.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
-                data: nil,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width * 4,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else {
-            Log.error("[Masking] Failed to create graphics context", category: .capture)
-            return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
-        }
-
-        // Draw the full screen image
-        context.draw(fullScreenImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-        let fullImageRect = CGRect(x: 0, y: 0, width: width, height: height)
-        guard let blurredImage = makeBlurredRedactionImage(from: fullScreenImage) else {
-            Log.error("[Masking] Failed to create blurred redaction image", category: .capture)
-            return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
-        }
-
-        var maskPaths: [CGPath] = []
-        for (_, rect) in visibleExcludedRegions {
-            // Flip Y coordinate for CGContext (origin is bottom-left)
-            let flippedRect = CGRect(
-                x: rect.origin.x,
-                y: CGFloat(height) - rect.origin.y - rect.height,
-                width: rect.width,
-                height: rect.height
-            )
-
-            let strokeInset = redactionBorderWidth / 2
-            let blurRect = flippedRect.insetBy(dx: strokeInset, dy: strokeInset)
-            guard blurRect.width > 1, blurRect.height > 1 else { continue }
-
-            let maskPath = CGPath(
-                roundedRect: blurRect,
-                cornerWidth: redactionMaskCornerRadius,
-                cornerHeight: redactionMaskCornerRadius,
-                transform: nil
-            )
-            maskPaths.append(maskPath)
-        }
-
-        if maskPaths.isEmpty {
-            Log.info("[Masking] Visible regions were too small after insetting, skipping blur masking", category: .capture)
-            return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
-        }
-
-        // Composite the blurred source once using a combined clip across all masked regions.
-        context.saveGState()
-        for maskPath in maskPaths {
-            context.addPath(maskPath)
-        }
-        context.clip()
-        context.draw(blurredImage, in: fullImageRect)
-        context.restoreGState()
-
-        context.saveGState()
-        context.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.35))
-        context.setLineWidth(redactionBorderWidth)
-        for maskPath in maskPaths {
-            context.addPath(maskPath)
-        }
-        context.strokePath()
-        context.restoreGState()
-
-        guard let maskedImage = context.makeImage() else {
-            Log.error("[Masking] Failed to create masked image", category: .capture)
-            return FilteredCaptureResult(image: fullScreenImage, visibleExcludedWindowIDs: [])
+        guard let maskedImage = ExcludedWindowMasker.mask(
+            fullScreenImage, regions: visibleExcludedRegions.map(\.rect), blur: makeBlurredRedactionImage
+        ) else {
+            Log.warning("[Masking] Dropping frame because excluded-window protection failed", category: .capture)
+            return nil
         }
 
         let visibleExcludedWindowIDs = Set(visibleExcludedRegions.map { $0.windowID })
-        Log.info("[Masking] Successfully masked \(visibleExcludedRegions.count) visible regions", category: .capture)
+        Log.recordRoutine(.captureMasked, count: visibleExcludedRegions.count)
         return FilteredCaptureResult(image: maskedImage, visibleExcludedWindowIDs: visibleExcludedWindowIDs)
     }
 
@@ -2031,13 +2138,15 @@ public actor CGWindowListCapture {
     private func makeBlurredConferenceWindowImage(
         from image: CGImage,
         windowBounds: CGRect?,
-        displayID: CGWindowID
+        displayBounds: CGRect,
+        performance: CapturePerformanceFrame? = nil
     ) -> CGImage? {
+        let start = CapturePerformanceFrame.now()
+        defer { performance?.record(.faceRender, since: start) }
         guard let windowBounds else {
             return nil
         }
 
-        let displayBounds = CGDisplayBounds(displayID)
         guard displayBounds.width > 1, displayBounds.height > 1 else {
             return nil
         }
@@ -2185,39 +2294,6 @@ public actor CGWindowListCapture {
     }
 
     /// Convert CGImage to BGRA Data format (matching ScreenCaptureKit's kCVPixelFormatType_32BGRA)
-    private func convertCGImageToBGRAData(_ cgImage: CGImage) -> Data? {
-        let width = cgImage.width
-        let height = cgImage.height
-        let bytesPerRow = width * 4 // BGRA = 4 bytes per pixel
-        let dataSize = bytesPerRow * height
-
-        // Allocate buffer
-        var pixelData = Data(count: dataSize)
-
-        // Create bitmap context and draw within the same closure to ensure pointer validity
-        let success = pixelData.withUnsafeMutableBytes { rawBufferPointer -> Bool in
-            guard let baseAddress = rawBufferPointer.baseAddress else { return false }
-
-            guard let context = CGContext(
-                data: baseAddress,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: bytesPerRow,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-            ) else {
-                return false
-            }
-
-            // Draw the image into the context (converts to BGRA)
-            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-
-        return success ? pixelData : nil
-    }
-
     private static func estimatedImageSurfaceBytes(width: Int, height: Int, copies: Int64 = 1) -> Int64 {
         guard width > 0, height > 0, copies > 0 else { return 0 }
         let rowBytes = Int64(width) * 4

@@ -28,20 +28,45 @@ public enum WALQuarantineDisposition: Sendable {
 ///       ├── frames.bin      # Independent versioned records (header, metadata, LZFSE pixels)
 ///       └── metadata.json   # Segment metadata (videoID, startTime, frameCount)
 public actor WALManager {
+    private var appendHandles: [Int64: FileHandle] = [:]
+    private var appendHandleUses: [Int64: UInt64] = [:]
+    private var appendUseSequence: UInt64 = 0
+    private static let maximumAppendHandles = 8
+    private var indexBuildCount = 0
+    private var writerOpenCount = 0
     private let walRootURL: URL
     private var frameOffsetIndexCache: [Int64: WALFrameOffsetIndex] = [:]
     private var frameIDOffsetIndexCache: [Int64: WALFrameIDOffsetIndex] = [:]
     private var debugRawReadOffsetsByVideoID: [Int64: [UInt64]] = [:]
     private static let eagerReadSafetyLimitBytes: Int64 = 512 * 1024 * 1024
     private static let maximumFrameBytes = 256 * 1024 * 1024
-    private static let recordMagic = Data("RTRCWAL2".utf8)
+    private static let legacyRecordMagic = Data("RTRCWAL2".utf8)
+    private static let recordMagic = Data("RTRCWAL3".utf8)
     private static let recordExtensionSize = 48  // magic + codec + decoded size + SHA-256
+    // Reconstructible frame counts/dimensions need only occasional sidecar checkpoints.
+    // Durable video frontier updates still persist immediately and must never regress.
+    private var activeMetadata: [Int64: WALMetadata] = [:]
+    private var metadataCheckpointTimes: [Int64: TimeInterval] = [:]
+    private let metadataCheckpointInterval: TimeInterval
+    private let seekForAppend: @Sendable (FileHandle) throws -> UInt64
     private var compressionTotals: [Int64: WALCompressionTotals] = [:]
     private static let discardableQuarantinePrefix = "quarantined_segment_"
     private static let retainedQuarantinePrefix = "retained_segment_"
 
     public init(walRoot: URL) {
         self.walRootURL = walRoot
+        self.metadataCheckpointInterval = 30
+        self.seekForAppend = { try $0.seekToEnd() }
+    }
+
+    init(
+        walRoot: URL,
+        metadataCheckpointInterval: TimeInterval,
+        seekForAppend: @escaping @Sendable (FileHandle) throws -> UInt64 = { try $0.seekToEnd() }
+    ) {
+        self.walRootURL = walRoot
+        self.metadataCheckpointInterval = max(0, metadataCheckpointInterval)
+        self.seekForAppend = seekForAppend
     }
 
     public func initialize() async throws {
@@ -81,6 +106,7 @@ public actor WALManager {
     /// Create a new WAL session for a video segment
     public func createSession(videoID: VideoSegmentID) async throws -> WALSession {
         try await initialize()
+        clearSessionCaches(videoIDValue: videoID.value)
 
         let sessionDir = walRootURL.appendingPathComponent("active_segment_\(videoID.value)")
 
@@ -123,6 +149,9 @@ public actor WALManager {
             )
         }
 
+        frameOffsetIndexCache[videoID.value] = WALFrameOffsetIndex(fileSize: 0, offsets: [])
+        activeMetadata[videoID.value] = metadata
+        metadataCheckpointTimes[videoID.value] = ProcessInfo.processInfo.systemUptime
         return WALSession(
             videoID: videoID,
             sessionDir: sessionDir,
@@ -172,24 +201,43 @@ public actor WALManager {
             appendLittleEndian(value, to: &headerData)
         }
         for string in strings { appendLittleEndian(UInt16(string.count), to: &headerData) }
+        appendLittleEndian(UInt32(frame.metadata.isFocused ? 1 : 0), to: &headerData)
 
         let fileHandle: FileHandle
         do {
-            fileHandle = try FileHandle(forWritingTo: session.framesURL)
+            if let existing = appendHandles[session.videoID.value] {
+                fileHandle = existing
+            } else {
+                if appendHandles.count >= Self.maximumAppendHandles,
+                   let oldest = appendHandleUses.min(by: { $0.value < $1.value })?.key {
+                    try? appendHandles.removeValue(forKey: oldest)?.close()
+                    appendHandleUses.removeValue(forKey: oldest)
+                }
+                fileHandle = try FileHandle(forWritingTo: session.framesURL)
+                appendHandles[session.videoID.value] = fileHandle
+                writerOpenCount += 1
+            }
         } catch {
             throw makeStorageWriteError(path: session.framesURL.path, error: error, fallback: "Cannot open WAL for appending")
         }
-        defer { try? fileHandle.close() }
-        let recordOffset = try fileHandle.seekToEnd()
+        appendUseSequence &+= 1
+        appendHandleUses[session.videoID.value] = appendUseSequence
+        let recordOffset: UInt64
+        var rollbackOffset: UInt64?
         do {
+            recordOffset = try seekForAppend(fileHandle)
+            rollbackOffset = recordOffset
             try fileHandle.write(contentsOf: headerData)
             for string in strings { try fileHandle.write(contentsOf: string) }
             try fileHandle.write(contentsOf: payload)
         } catch {
             // A failed append must not strand a partial record before the next append.
             // A process crash still leaves a recoverable prefix, as with legacy WALs.
-            try? fileHandle.truncate(atOffset: recordOffset)
+            // A failed seek gives us no safe truncation point.
+            if let rollbackOffset { try? fileHandle.truncate(atOffset: rollbackOffset) }
+            closeAppendHandle(videoIDValue: session.videoID.value)
             frameOffsetIndexCache.removeValue(forKey: session.videoID.value)
+            frameIDOffsetIndexCache.removeValue(forKey: session.videoID.value)
             throw makeStorageWriteError(path: session.framesURL.path, error: error, fallback: "Failed to append frame to WAL")
         }
         var totals = compressionTotals[session.videoID.value, default: WALCompressionTotals()]
@@ -200,25 +248,49 @@ public actor WALManager {
         totals.compressionMilliseconds += compressionMs
         compressionTotals[session.videoID.value] = totals
 
-        // Update session metadata
+        // The caller holds a value copy of the session; preserve any newer durable
+        // frontier published between appends before checkpointing that copy.
+        if let current = activeMetadata[session.videoID.value] {
+            session.metadata.durableReadableFrameCount = max(session.metadata.durableReadableFrameCount, current.durableReadableFrameCount)
+            session.metadata.durableVideoFileSizeBytes = max(session.metadata.durableVideoFileSizeBytes, current.durableVideoFileSizeBytes)
+        }
         session.metadata.frameCount += 1
         if session.metadata.width == 0 {
             session.metadata.width = frame.width
             session.metadata.height = frame.height
         }
 
-        do {
-            try saveMetadata(session.metadata, to: session.sessionDir)
-        } catch {
-            Log.warning(
-                "[WAL] Failed to update metadata sidecar for session \(session.videoID.value): \(error.localizedDescription)",
-                category: .storage
-            )
+        activeMetadata[session.videoID.value] = session.metadata
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - (metadataCheckpointTimes[session.videoID.value] ?? 0) >= metadataCheckpointInterval {
+            do {
+                try saveMetadata(session.metadata, to: session.sessionDir)
+                metadataCheckpointTimes[session.videoID.value] = now
+            } catch {
+                Log.warning(
+                    "[WAL] Failed to checkpoint screenshot metadata for session \(session.videoID.value)",
+                    category: .storage
+                )
+            }
         }
 
-        // Invalidate frame offset index cache so the next random-access read
-        // can rebuild with the newly appended frame.
-        frameOffsetIndexCache.removeValue(forKey: session.videoID.value)
+        // Extend in place: copying the cached array into a local value here would
+        // introduce copy-on-write work proportional to the segment length.
+        if frameOffsetIndexCache[session.videoID.value]?.fileSize == Int64(recordOffset) {
+            frameOffsetIndexCache[session.videoID.value]?.offsets.append(recordOffset)
+            frameOffsetIndexCache[session.videoID.value]?.fileSize = Int64(recordOffset) + Int64(headerData.count + strings.reduce(0) { $0 + $1.count } + payload.count)
+        } else {
+            frameOffsetIndexCache.removeValue(forKey: session.videoID.value)
+        }
+    }
+
+    /// Complete capture admission only after the journal bytes have been flushed.
+    public func synchronizeSession(videoID: VideoSegmentID) throws {
+        guard let handle = appendHandles[videoID.value] else {
+            throw StorageError.walUnavailable(reason: "Missing active journal writer")
+        }
+        do { try handle.synchronize() }
+        catch { throw makeStorageWriteError(path: "WAL", error: error, fallback: "Failed to synchronize captured frame") }
     }
 
     /// Persist the readable frontier of the fragmented MP4 so recovery can
@@ -233,7 +305,12 @@ public actor WALManager {
             throw StorageError.fileNotFound(path: sessionDir.path)
         }
 
-        var metadata = try loadMetadata(from: sessionDir)
+        var metadata: WALMetadata
+        if let current = activeMetadata[videoID.value] {
+            metadata = current
+        } else {
+            metadata = try loadMetadata(from: sessionDir)
+        }
         let nextReadableFrameCount = max(metadata.durableReadableFrameCount, readableFrameCount)
         let nextDurableVideoFileSizeBytes = max(metadata.durableVideoFileSizeBytes, durableVideoFileSizeBytes)
 
@@ -245,6 +322,8 @@ public actor WALManager {
         metadata.durableReadableFrameCount = nextReadableFrameCount
         metadata.durableVideoFileSizeBytes = nextDurableVideoFileSizeBytes
         try saveMetadata(metadata, to: sessionDir)
+        activeMetadata[videoID.value] = metadata
+        metadataCheckpointTimes[videoID.value] = ProcessInfo.processInfo.systemUptime
     }
 
     /// Persist a stable mapping from database frameID -> WAL frame offset.
@@ -320,6 +399,7 @@ public actor WALManager {
 
     /// Finalize a WAL session (after successful video encoding)
     public func finalizeSession(_ session: WALSession) async throws {
+        closeAppendHandle(videoIDValue: session.videoID.value)
         // Delete the WAL directory - video is now safely encoded
         // Use try? to handle case where directory was already deleted (e.g., double-finalize)
         if FileManager.default.fileExists(atPath: session.sessionDir.path) {
@@ -345,6 +425,7 @@ public actor WALManager {
             )
         }
 
+        closeAppendHandle(videoIDValue: videoID.value)
         try FileManager.default.removeItem(at: sessionDir)
         clearSessionCaches(videoIDValue: videoID.value)
         return true
@@ -353,6 +434,11 @@ public actor WALManager {
     /// Clear ALL WAL sessions (used when changing database location)
     /// WARNING: This deletes unrecovered frame data! Only call when intentionally switching databases.
     public func clearAllSessions() async throws {
+        // Close first: even a partially failed directory removal must not leave a
+        // writer successfully appending to an unlinked, unrecoverable inode.
+        for handle in appendHandles.values { try? handle.close() }
+        appendHandles.removeAll()
+        appendHandleUses.removeAll()
         guard FileManager.default.fileExists(atPath: walRootURL.path) else {
             return
         }
@@ -379,6 +465,8 @@ public actor WALManager {
         frameOffsetIndexCache.removeAll()
         frameIDOffsetIndexCache.removeAll()
         compressionTotals.removeAll()
+        activeMetadata.removeAll()
+        metadataCheckpointTimes.removeAll()
     }
 
     /// Delete discardable quarantined WAL sessions older than the provided cutoff date.
@@ -561,7 +649,8 @@ public actor WALManager {
         return try frameOffsets(
             for: session.videoID.value,
             framesURL: session.framesURL,
-            currentFileSize: fileSize
+            currentFileSize: fileSize,
+            forceValidation: true
         ).count
     }
 
@@ -596,7 +685,8 @@ public actor WALManager {
         let recoverableOffsets = try frameOffsets(
             for: session.videoID.value,
             framesURL: session.framesURL,
-            currentFileSize: fileSize
+            currentFileSize: fileSize,
+            forceValidation: true
         )
         let offsetToFrameIndex = Dictionary(uniqueKeysWithValues: recoverableOffsets.enumerated().map { ($0.element, $0.offset) })
 
@@ -882,7 +972,7 @@ public actor WALManager {
             throw StorageError.fileReadFailed(path: path, underlying: "Incomplete WAL record prefix")
         }
         let record: WALRecordHeader
-        if prefix == Self.recordMagic {
+        if prefix == Self.recordMagic || prefix == Self.legacyRecordMagic {
             let ext = try readExact(fileHandle: fileHandle, count: Self.recordExtensionSize - 8, path: path, label: "V2 record extension")
             let codecValue = ext.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
             guard let codec = WALPayloadCodec(rawValue: codecValue) else {
@@ -893,9 +983,20 @@ public actor WALManager {
                 from: readExact(
                     fileHandle: fileHandle, count: Self.headerSize, path: path, label: "V2 frame header"
                 ))
+            let flags: UInt32
+            if prefix == Self.recordMagic {
+                let bytes = try readExact(fileHandle: fileHandle, count: 4, path: path, label: "V3 focus flags")
+                flags = bytes.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
+                guard flags <= 1 else {
+                    throw StorageError.fileReadFailed(path: path, underlying: "Unsupported WAL focus flags")
+                }
+            } else {
+                flags = 1 // Legacy records predate focus tracking.
+            }
             record = WALRecordHeader(
                 frame: header, codec: codec, decodedSize: decodedSize,
-                checksum: Data(ext[8..<40]), headerByteCount: Self.headerSize + Self.recordExtensionSize
+                checksum: Data(ext[8..<40]), headerByteCount: Self.headerSize + Self.recordExtensionSize + (prefix == Self.recordMagic ? 4 : 0),
+                isFocused: flags == 1
             )
         } else {
             var data = prefix
@@ -949,11 +1050,12 @@ public actor WALManager {
         return byteCount
     }
 
-    private func frameOffsets(for videoIDValue: Int64, framesURL: URL, currentFileSize: Int64) throws -> [UInt64] {
-        if let cached = frameOffsetIndexCache[videoIDValue], cached.fileSize == currentFileSize {
+    private func frameOffsets(for videoIDValue: Int64, framesURL: URL, currentFileSize: Int64, forceValidation: Bool = false) throws -> [UInt64] {
+        if !forceValidation, let cached = frameOffsetIndexCache[videoIDValue], cached.fileSize == currentFileSize {
             return cached.offsets
         }
 
+        indexBuildCount += 1
         let offsets = try buildFrameOffsetIndex(framesURL: framesURL, currentFileSize: currentFileSize)
         frameOffsetIndexCache[videoIDValue] = WALFrameOffsetIndex(fileSize: currentFileSize, offsets: offsets)
         return offsets
@@ -1373,7 +1475,8 @@ public actor WALManager {
                 appName: appName,
                 windowName: windowName,
                 browserURL: browserURL,
-                displayID: header.displayID
+                displayID: header.displayID,
+                isFocused: record.isFocused
             )
         )
     }
@@ -1411,7 +1514,19 @@ public actor WALManager {
         return data
     }
 
+    func debugIndexAndWriterCounts() -> (indexBuilds: Int, writerOpens: Int, activeWriters: Int) {
+        (indexBuildCount, writerOpenCount, appendHandles.count)
+    }
+
+    private func closeAppendHandle(videoIDValue: Int64) {
+        try? appendHandles.removeValue(forKey: videoIDValue)?.close()
+        appendHandleUses.removeValue(forKey: videoIDValue)
+    }
+
     private func clearSessionCaches(videoIDValue: Int64) {
+        closeAppendHandle(videoIDValue: videoIDValue)
+        activeMetadata.removeValue(forKey: videoIDValue)
+        metadataCheckpointTimes.removeValue(forKey: videoIDValue)
         compressionTotals.removeValue(forKey: videoIDValue)
         frameOffsetIndexCache.removeValue(forKey: videoIDValue)
         frameIDOffsetIndexCache.removeValue(forKey: videoIDValue)
@@ -1508,7 +1623,10 @@ public actor WALManager {
             return metadata
         }
 
-        let needsRepair = metadataNeedsRepair(metadata)
+        // A valid checkpoint can intentionally lag appended frame records. Reconcile
+        // once during recovery, including truncated tails, rather than trusting its count.
+        let offsets = try frameOffsets(for: videoID.value, framesURL: framesURL, currentFileSize: framesFileSize)
+        let needsRepair = metadataNeedsRepair(metadata) || metadata.frameCount != offsets.count
         guard needsRepair, let rebuiltMetadata = try rebuildMetadata(videoID: videoID, framesURL: framesURL) else {
             return metadata
         }
@@ -1682,6 +1800,7 @@ private struct WALRecordHeader {
     let decodedSize: UInt32
     let checksum: Data?
     let headerByteCount: Int
+    var isFocused: Bool = true
 
     var metadataByteCount: Int {
         Int(frame.appBundleIDLength) + Int(frame.appNameLength)
@@ -1698,8 +1817,8 @@ private struct WALCompressionTotals {
 }
 
 private struct WALFrameOffsetIndex {
-    let fileSize: Int64
-    let offsets: [UInt64]
+    var fileSize: Int64
+    var offsets: [UInt64]
 }
 
 struct WALRecoveryIndex: Sendable {

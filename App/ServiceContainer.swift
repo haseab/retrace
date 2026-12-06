@@ -43,6 +43,20 @@ public actor ServiceContainer {
     public private(set) var semanticChecker: SemanticCheckService?
     public private(set) var textReranker: EttinReranker?
 
+    #if DEBUG
+    /// Supplies the real queue to controlled-stream pipeline tests without
+    /// starting background workers or connecting optional external data sources.
+    func prepareProcessingQueueForTesting() {
+        processingQueue = FrameProcessingQueue(
+            database: database,
+            storage: storage,
+            processing: processing,
+            search: search,
+            config: .default
+        )
+    }
+    #endif
+
     // MARK: - Configuration
 
     private let databasePath: String
@@ -348,7 +362,7 @@ public actor ServiceContainer {
         )
 
         // Register Rewind source if user opted in
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let useRewindData = defaults.bool(forKey: "useRewindData")
         Log.info("Checking Rewind source during initialization: useRewindData=\(useRewindData)", category: .app)
 
@@ -414,7 +428,7 @@ public actor ServiceContainer {
         self.semanticIndexer = indexer
         await adapter.setSemanticSearch(semanticService)
         // The result check (prototype): only when the defaults name a server binary and model files.
-        let rerankDefaults = UserDefaults(suiteName: "io.retrace.app")
+        let rerankDefaults = UserDefaults(suiteName: AppPaths.settingsSuiteName)
         if let python = rerankDefaults?.string(forKey: TextRerankSettings.pythonPathKey),
            let model = rerankDefaults?.string(forKey: TextRerankSettings.modelPathKey),
            FileManager.default.isExecutableFile(atPath: python),
@@ -470,7 +484,7 @@ public actor ServiceContainer {
             return
         }
 
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let useRewindData = defaults.bool(forKey: "useRewindData")
         Log.info("Checking if Rewind source should be registered: useRewindData=\(useRewindData)", category: .app)
 
@@ -503,7 +517,7 @@ public actor ServiceContainer {
         }
 
         // Save preference
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         defaults.set(enabled, forKey: "useRewindData")
 
         if enabled {
@@ -535,7 +549,7 @@ public actor ServiceContainer {
             return false
         }
 
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         guard defaults.bool(forKey: "useRewindData") else {
             Log.info("Rewind cutoff updated in settings while Rewind data is disabled", category: .app)
             return false
@@ -579,7 +593,7 @@ public actor ServiceContainer {
             return
         }
 
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let cutoffDate = Self.rewindCutoffDate(in: defaults)
         if Self.storedRewindCutoffDate(in: defaults) != nil {
             Log.info("[ServiceContainer] Using user-configured Rewind cutoff \(cutoffDate)", category: .app)
@@ -815,7 +829,7 @@ public actor ServiceContainer {
         }
         let reranker = EttinReranker(executableURL: runtime, modelPath: Self.rerankerModelURL.path)
         textReranker = reranker
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         await dataAdapter?.setTextReranker(reranker, isEnabled: Self.rerankEnabledProvider(defaults: defaults))
     }
 
@@ -987,7 +1001,7 @@ extension StorageConfig {
     public static var `default`: StorageConfig {
         // Read settings from UserDefaults (synced with Settings UI)
         // Defaults: retention = forever (0/nil), storage = unlimited (500GB max)
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let retentionDays = defaults.object(forKey: "retentionDays") as? Int ?? 0
         let maxStorageGB = defaults.object(forKey: "maxStorageGB") as? Double ?? 500.0
 
@@ -1003,7 +1017,7 @@ extension StorageConfig {
 extension CaptureConfig {
     public static var `default`: CaptureConfig {
         // Read settings from UserDefaults (synced with Settings UI)
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let captureIntervalSeconds = defaults.object(forKey: "captureIntervalSeconds") as? Double ?? 2.0
         // Private/incognito redaction toggle (AXTitle marker-based)
         let excludePrivateWindows = defaults.object(forKey: "excludePrivateWindows") as? Bool ?? false
@@ -1045,6 +1059,9 @@ extension CaptureConfig {
         let captureOnWindowChange = defaults.object(forKey: "captureOnWindowChange") as? Bool ?? true
         let captureOnMouseClick = defaults.object(forKey: "captureOnMouseClick") as? Bool ?? false
 
+        // Multi-display recording - opt-in via settings
+        let recordAllDisplays = defaults.object(forKey: "recordAllDisplays") as? Bool ?? false
+
         return CaptureConfig(
             captureIntervalSeconds: captureIntervalSeconds,
             adaptiveCaptureEnabled: deleteDuplicateFrames, // Controlled by "Delete duplicate frames" setting
@@ -1057,6 +1074,7 @@ extension CaptureConfig {
             redactWindowTitlePatterns: redactWindowTitlePatterns,
             redactBrowserURLPatterns: redactBrowserURLPatterns,
             captureOnWindowChange: captureOnWindowChange,
+            recordAllDisplays: recordAllDisplays,
             captureOnMouseClick: captureOnMouseClick
         )
     }
@@ -1073,7 +1091,7 @@ extension CaptureConfig {
 extension ProcessingConfig {
     public static var `default`: ProcessingConfig {
         ProcessingConfig(
-            accessibilityEnabled: false,  // Disabled - reads live screen, not video frames
+            accessibilityEnabled: true,  // Correct OCR using saved capture-time references only
             ocrAccuracyLevel: .accurate,
             recognitionLanguages: ["en-US"],
             minimumConfidence: 0.5
