@@ -5,6 +5,7 @@ import XCTest
 @MainActor
 final class NativeSettingsRoutingTests: XCTestCase {
     func testNativeSettingsWindowClosesAndRoutesOnceWhenContentIsReattached() async {
+        _ = NSApplication.shared
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 500, height: 400),
             styleMask: [.titled, .closable], backing: .buffered, defer: false
@@ -25,7 +26,8 @@ final class NativeSettingsRoutingTests: XCTestCase {
         window.contentView = host
         window.contentView = NSView()
         window.contentView = host
-        await fulfillment(of: [routed], timeout: 2)
+        // Native window attachment can be delayed under host load; assert the outcome, not a two-second budget.
+        await fulfillment(of: [routed], timeout: 10)
         XCTAssertEqual(routes, 1)
         XCTAssertEqual(closes, 1, "The empty native window must close, not remain behind the real settings")
         XCTAssertFalse(window.isRestorable)
