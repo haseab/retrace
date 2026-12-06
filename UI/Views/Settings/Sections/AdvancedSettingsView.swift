@@ -211,7 +211,7 @@ extension SettingsView {
                     .disabled(!canRemoveRetraceCLI)
                 }
 
-                Text("After installation, run `retrace help` in Terminal. `/Applications/Retrace.app` is the supported install location.")
+                Text("After installation, run `\(CLILauncherManager.defaultCommandName) help` in Terminal. `\(CLILauncherManager.defaultSupportedAppBundlePath)` is the supported install location.")
                     .font(.retraceCaption2)
                     .foregroundColor(.retraceSecondary.opacity(0.75))
             }

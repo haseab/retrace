@@ -4,7 +4,7 @@ import AppKit
 import Processing
 import Shared
 
-private let retraceCLISettingsSuiteName = "io.retrace.app"
+private let retraceCLISettingsSuiteName = AppPaths.settingsSuiteName
 
 private enum CLIConfigStoredValueType: String {
     case bool
@@ -2334,7 +2334,7 @@ public actor RetraceCLIService {
     // Called only once a CLI query or normal app startup has initialized the database.
     public static func flushPendingMetrics(
         coordinator: AppCoordinator,
-        defaults: UserDefaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        defaults: UserDefaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
     ) async {
         var pending = defaults.stringArray(forKey: "cliPendingMetrics") ?? []
         while let metadata = pending.first {

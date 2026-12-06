@@ -103,14 +103,29 @@ public enum CrashRecoverySupport {
         }
     }
 
-    public static let launchAgentLabel = "io.retrace.app.crash-recovery"
-    public static let launchAgentPlistName = "io.retrace.app.crash-recovery.plist"
+    public static let launchAgentLabel = "\(preferencesSuiteName).crash-recovery"
+    public static let launchAgentPlistName = "\(launchAgentLabel).plist"
     public static let machServiceName = launchAgentLabel
     public static let crashRecoveryLaunchArgument = "--retrace-crash-recovery-relaunch"
     public static let crashRecoverySourceArgument = "--retrace-crash-recovery-source"
     public static let registeredBuildKey = "crashRecoveryRegisteredBuild"
     public static let registeredLaunchTargetPathKey = "crashRecoveryRegisteredLaunchTargetPath"
-    public static let preferencesSuiteName = Bundle.main.bundleIdentifier == "io.retrace.app.dev" ? "io.retrace.app.dev" : "io.retrace.app"
+    public static let preferencesSuiteName = preferencesSuiteName(
+        bundleIdentifier: Bundle.main.bundleIdentifier, executableURL: Bundle.main.executableURL
+    )
+
+    /// Nested helpers have no main bundle ID; resolve their containing application's identity.
+    public static func preferencesSuiteName(bundleIdentifier: String?, executableURL: URL?) -> String {
+        if bundleIdentifier == "io.retrace.app.dev" { return "io.retrace.app.dev" }
+        if let executableURL {
+            let appURL = executableURL.deletingLastPathComponent().deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent()
+            if appURL.pathExtension == "app", Bundle(url: appURL)?.bundleIdentifier == "io.retrace.app.dev" {
+                return "io.retrace.app.dev"
+            }
+        }
+        return "io.retrace.app"
+    }
     public static let restartDebuggingLabelName = "restartDebugging"
     public static let restartDebuggingPendingMaxAgeSeconds: TimeInterval = 15 * 60
     public static let disconnectSuppressionMaxAgeSeconds: TimeInterval = 20

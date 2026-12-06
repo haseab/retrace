@@ -67,14 +67,14 @@ extension SettingsView {
         refreshRetraceCLIStatus()
 
         if enabled {
-            showSettingsToast("CLI installation controls shown. Install the command below to use `retrace` in Terminal.")
+            showSettingsToast("CLI installation controls shown. Install the command below to use `\(CLILauncherManager.defaultCommandName)` in Terminal.")
         }
     }
 
     func installRetraceCLILauncher() {
         performRetraceCLILauncherOperation(
             action: .install,
-            successMessage: "Installed `retrace` at \(retraceCLIStatus.launcherPath)"
+            successMessage: "Installed `\(CLILauncherManager.defaultCommandName)` at \(retraceCLIStatus.launcherPath)"
         ) { manager in
             try manager.installLauncher()
         }
@@ -83,7 +83,7 @@ extension SettingsView {
     func repairRetraceCLILauncher() {
         performRetraceCLILauncherOperation(
             action: .repair,
-            successMessage: "Repaired `retrace` at \(retraceCLIStatus.launcherPath)"
+            successMessage: "Repaired `\(CLILauncherManager.defaultCommandName)` at \(retraceCLIStatus.launcherPath)"
         ) { manager in
             try manager.repairLauncher()
         }
@@ -92,7 +92,7 @@ extension SettingsView {
     func removeRetraceCLILauncher() {
         performRetraceCLILauncherOperation(
             action: .remove,
-            successMessage: "Removed `retrace` from \(retraceCLIStatus.launcherPath)"
+            successMessage: "Removed `\(CLILauncherManager.defaultCommandName)` from \(retraceCLIStatus.launcherPath)"
         ) { manager in
             try manager.removeLauncher()
         }

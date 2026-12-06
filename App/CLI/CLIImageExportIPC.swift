@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Darwin
+import Shared
 
 public struct CLIImageExportRequest: Codable, Sendable, Equatable {
     public let requestID: String
@@ -51,8 +52,8 @@ public struct CLIImageExportResponse: Codable, Sendable, Equatable {
 }
 
 public enum CLIImageExportIPC {
-    public static let appBundleIdentifier = "io.retrace.app"
-    public static let requestNotification = Notification.Name("io.retrace.app.cliImageExportRequested")
+    public static let appBundleIdentifier = AppPaths.settingsSuiteName
+    public static let requestNotification = Notification.Name("\(AppPaths.settingsSuiteName).cliImageExportRequested")
 
     private static let requestPathUserInfoKey = "requestPath"
     private static let requestIDUserInfoKey = "requestID"
@@ -200,7 +201,7 @@ public enum CLIImageExportIPC {
 
     private static var ipcDirectoryURL: URL {
         FileManager.default.temporaryDirectory
-            .appendingPathComponent("io.retrace.app", isDirectory: true)
+            .appendingPathComponent(AppPaths.settingsSuiteName, isDirectory: true)
             .appendingPathComponent("cli-image-export", isDirectory: true)
     }
 

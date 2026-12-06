@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Shared
 
 public enum CLIDeeplinkBuilder {
     private static let payloadQueryItem = "state"
@@ -20,7 +21,7 @@ public enum CLIDeeplinkBuilder {
         }
 
         var components = URLComponents()
-        components.scheme = "retrace"
+        components.scheme = AppPaths.isDevelopment ? "retrace-dev" : "retrace"
         components.host = "timeline"
         components.queryItems = [URLQueryItem(name: payloadQueryItem, value: encodedState)]
         return components.url
@@ -42,7 +43,7 @@ public enum CLIDeeplinkBuilder {
         }
 
         var components = URLComponents()
-        components.scheme = "retrace"
+        components.scheme = AppPaths.isDevelopment ? "retrace-dev" : "retrace"
         components.host = "search"
         components.queryItems = [URLQueryItem(name: payloadQueryItem, value: encodedState)]
         return components.url

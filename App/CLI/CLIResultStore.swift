@@ -1,4 +1,5 @@
 import Foundation
+import Shared
 
 struct CLIStoredSearchResults: Codable, Equatable {
     let storedAt: Date
@@ -11,7 +12,7 @@ struct CLIResultStore {
 
     init(
         fileURL: URL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("retrace-cli")
+            .appendingPathComponent(AppPaths.isDevelopment ? "retrace-dev-cli" : "retrace-cli")
             .appendingPathComponent("latest-search-results.json")
     ) {
         self.fileURL = fileURL

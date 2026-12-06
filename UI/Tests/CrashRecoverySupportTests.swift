@@ -62,6 +62,21 @@ private final class TestCrashRecoveryHelperProxy: NSObject, CrashRecoveryHelperX
 }
 
 final class CrashRecoverySupportTests: XCTestCase {
+    func testNestedDevelopmentHelperUsesContainingAppNamespace() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for (name, identifier) in [("Development", "io.retrace.app.dev"), ("Production", "io.retrace.app")] {
+            let app = root.appendingPathComponent(name + ".app")
+            let contents = app.appendingPathComponent("Contents")
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            let info: [String: Any] = ["CFBundleIdentifier": identifier, "CFBundlePackageType": "APPL"]
+            try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+            let helper = contents.appendingPathComponent("Library/Helpers/RetraceCrashRecoveryHelper")
+            XCTAssertEqual(CrashRecoverySupport.preferencesSuiteName(bundleIdentifier: nil, executableURL: helper), identifier)
+        }
+    }
+
     @MainActor
     private func blockMainActorForTesting(
         started: XCTestExpectation,

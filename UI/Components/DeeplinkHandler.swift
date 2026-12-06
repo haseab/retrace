@@ -34,7 +34,7 @@ public class DeeplinkHandler: ObservableObject {
 
     /// Parse a deeplink URL into a route, accepting both `t` and `timestamp`.
     public static func route(for url: URL, calendar: Calendar = .current) -> DeeplinkRoute? {
-        guard url.scheme == "retrace" else {
+        guard url.scheme == (AppPaths.isDevelopment ? "retrace-dev" : "retrace") else {
             Log.warning("[DeeplinkHandler] Invalid scheme: \(url.scheme ?? "none")", category: .ui)
             return nil
         }
@@ -174,7 +174,7 @@ public class DeeplinkHandler: ObservableObject {
 
     public static func generateDashboardLink(start: Date? = nil, end: Date? = nil) -> URL? {
         var components = URLComponents()
-        components.scheme = "retrace"
+        components.scheme = AppPaths.isDevelopment ? "retrace-dev" : "retrace"
         components.host = "dashboard"
         if start != nil || end != nil {
             guard let start, let end else { return nil }

@@ -67,7 +67,7 @@ public enum CLILauncherManagerError: LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         switch self {
         case .unsupportedAppLocation(let currentPath, let supportedPath):
-            return "Retrace CLI installation is only supported when Retrace.app is installed at \(supportedPath). Current location: \(currentPath)."
+            return "Retrace CLI installation is only supported when the app is installed at \(supportedPath). Current location: \(currentPath)."
         case .bundledCLIMissing(let path):
             return "The bundled RetraceCLI executable was not found at \(path)."
         case .privilegedOperationCancelled:
@@ -85,8 +85,9 @@ public enum CLILauncherManagerError: LocalizedError, Sendable, Equatable {
 public struct CLILauncherManager {
     public typealias PrivilegedCommandRunner = (String) throws -> Void
 
-    public static let defaultSupportedAppBundlePath = "/Applications/Retrace.app"
-    public static let defaultLauncherPath = "/usr/local/bin/retrace"
+    public static let defaultCommandName = AppPaths.isDevelopment ? "retrace-dev" : "retrace"
+    public static let defaultSupportedAppBundlePath = "/Applications/\(AppPaths.applicationSupportName).app"
+    public static let defaultLauncherPath = "/usr/local/bin/\(defaultCommandName)"
 
     private let fileManager: FileManager
     private let supportedAppBundlePath: String
@@ -132,7 +133,7 @@ public struct CLILauncherManager {
                 supportedAppBundlePath: supportedAppBundlePath,
                 bundledCLIExecutablePath: bundledCLIExecutablePath,
                 launcherPath: launcherPath,
-                detail: "Move Retrace.app to /Applications to install the `retrace` terminal command."
+                detail: "Move the app to \(supportedAppBundlePath) to install its terminal command."
             )
         }
 

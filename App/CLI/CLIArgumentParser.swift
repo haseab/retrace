@@ -1354,14 +1354,14 @@ public enum CLIError: LocalizedError, Sendable, Equatable {
         case .imageExportHostUnavailable:
             return CLIErrorPayload(
                 code: "image_export_host_unavailable",
-                message: "`retrace extract image` requires a running Retrace.app export host.",
-                details: ["bundleIdentifier": "io.retrace.app"]
+                message: "`retrace extract image` requires a running \(AppPaths.applicationSupportName).app export host.",
+                details: ["bundleIdentifier": AppPaths.settingsSuiteName]
             )
         case .imageExportTimedOut(let frameID):
             return CLIErrorPayload(
                 code: "image_export_timed_out",
-                message: "Timed out waiting for Retrace.app to export frame `\(frameID)`.",
-                details: ["bundleIdentifier": "io.retrace.app"]
+                message: "Timed out waiting for \(AppPaths.applicationSupportName).app to export frame `\(frameID)`.",
+                details: ["bundleIdentifier": AppPaths.settingsSuiteName]
             )
         case .imageExportFailed(let message):
             return CLIErrorPayload(

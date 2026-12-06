@@ -307,8 +307,9 @@ Created with ♥ by [@haseab](https://github.com/haseab)
 ### Terminal CLI (development)
 
 The app bundles `RetraceCLI`. In Settings → Advanced, show the CLI installation
-controls and install `retrace`. The launcher expects `/Applications/Retrace.app`;
-use Remove to uninstall it. Hiding the controls leaves an installed command usable.
+controls and install `retrace`. Production uses `/Applications/Retrace.app`; Dev uses `/Applications/Retrace Dev.app`
+and a separate `retrace-dev` launcher;
+use Remove to uninstall the selected app’s launcher. Hiding the controls leaves an installed command usable.
 
 Run `retrace --help` for the JSON command interface. Search, usage, and extraction
 read local recordings. Relevance search uses the same opt-in Smarter Search index
