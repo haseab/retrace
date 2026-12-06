@@ -410,23 +410,18 @@ final class FrameEmbeddingTests: XCTestCase {
         let stored = try await database.frameEmbeddings(kind: .text, model: model, afterFrameID: -1, limit: 10)
         XCTAssertEqual(stored.map(\.frameID), [kept.frameID], "its vector goes when it is marked, not when the video is rewritten")
 
-        // The indexer still sees the frame's document. It is told the frame is deleted, and a vector for it is
-        // refused whether it was made before or after the deletion.
-        let asReadNow = try await current(deleted)
-        XCTAssertTrue(asReadNow.isMarkedForDeletion)
-        XCTAssertEqual(asReadNow.imageState, .unavailable)
+        // Deleted history is excluded from the cursor entirely. A stale in-flight write
+        // cannot restore either its vector or a completion marker after deletion.
+        let offered = try await database.embeddingSources(beforeDocID: deleted.docID + 1, limit: 10)
+        XCTAssertFalse(offered.contains { $0.frameID == deleted.frameID })
         var written = try await store([(deleted, vector(2))])
         XCTAssertTrue(written.isEmpty)
-        written = try await store([(asReadNow, vector(2))])
-        XCTAssertTrue(written.isEmpty)
-
-        // What is recorded instead is that there is nothing to embed, so the walk moves on.
         written = try await database.storeFrameEmbeddings(
-            [marker(asReadNow, .nothingToEmbed, kind: .text)],
-            from: [asReadNow],
+            [marker(deleted, .nothingToEmbed, kind: .text)],
+            from: [deleted],
             model: model
         )
-        XCTAssertEqual(written.count, 1)
+        XCTAssertTrue(written.isEmpty)
         let present = try await database.framesWithEmbedding(kind: .text, model: model, among: [kept.frameID, deleted.frameID])
         XCTAssertEqual(present, [kept.frameID])
     }
