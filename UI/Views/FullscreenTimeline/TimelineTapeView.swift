@@ -48,7 +48,7 @@ public struct TimelineTapeView: View {
     }
 
     /// Shared UserDefaults store for accessing settings
-    private static let settingsStore = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+    private static let settingsStore = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
     /// Scrubbing animation duration from settings (0 = no animation, max 0.20)
     /// Using @AppStorage so the view automatically updates when the setting changes
@@ -60,25 +60,39 @@ public struct TimelineTapeView: View {
     // MARK: - Body
 
     public var body: some View {
-        ZStack {
-            // Background (tap to clear selection)
-            Rectangle()
-                .fill(Color.clear)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    viewModel.clearSelection()
+        VStack(spacing: 0) {
+            ZStack {
+                // Background (tap to clear selection)
+                Rectangle()
+                    .fill(Color.clear)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        viewModel.clearSelection()
+                    }
+
+                // Scrollable tape content (right-click handled per-frame)
+                // Use id to force view recreation on peek toggle, enabling transition animation
+                tapeContent
+                    .id("tape-\(viewModel.isPeeking)")
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+
+                // Fixed center playhead (on top of everything)
+                playhead
+            }
+            .frame(height: tapeHeight)
+
+            // Secondary display activity strip (thin indicator below tape)
+            if viewModel.availableDisplayIDs.count > 1 {
+                HStack(spacing: 4) {
+                    ForEach(viewModel.secondaryDisplayFrames, id: \.displayID) { secondary in
+                        Circle()
+                            .fill(secondary.videoInfo != nil ? Color.cyan.opacity(0.7) : Color.gray.opacity(0.3))
+                            .frame(width: 5, height: 5)
+                    }
                 }
-
-            // Scrollable tape content (right-click handled per-frame)
-            // Use id to force view recreation on peek toggle, enabling transition animation
-            tapeContent
-                .id("tape-\(viewModel.isPeeking)")
-                .transition(.opacity.combined(with: .scale(scale: 0.98)))
-
-            // Fixed center playhead (on top of everything)
-            playhead
+                .frame(height: 8)
+            }
         }
-        .frame(height: tapeHeight)
         .animation(.easeInOut(duration: 0.2), value: viewModel.isPeeking)
     }
 
@@ -1444,6 +1458,20 @@ struct FilterButton: View {
                 }
             }
         }
+        .overlay(alignment: .bottom) {
+            if !viewModel.activeQuickFilters.isEmpty {
+                Text(viewModel.activeQuickFilterLabel)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.black.opacity(0.8)))
+                    .fixedSize()
+                    .offset(y: 26)
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityValue(viewModel.activeQuickFilterLabel)
         .instantTooltip(viewModel.activeFilterCount > 0 && isBadgeHovering ? "Clear filters" : "Filter (⌘⇧F)", isVisible: .constant(isHovering || isBadgeHovering))
     }
 }
@@ -1584,6 +1612,8 @@ struct SearchButton: View {
             viewModel.openSearchOverlay(recentEntriesRevealDelay: 0.3)
             // Record search dialog open metric
             DashboardViewModel.recordSearchDialogOpen(coordinator: coordinatorWrapper.coordinator)
+            // Load the semantic index and model now, so the first search doesn't wait for them
+            coordinatorWrapper.coordinator.prepareSemanticSearch()
         }) {
             HStack(spacing: TimelineScaleFactor.iconSpacing) {
                 Image(systemName: "magnifyingglass")
@@ -2907,7 +2937,7 @@ struct GapHatchPattern: View {
 // MARK: - Theme-aware Control Button Style
 
 /// Shared UserDefaults store for accessing settings
-private let timelineSettingsStore = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+private let timelineSettingsStore = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
 /// View modifier that applies theme-based border styling to circular control buttons
 struct ThemeAwareCircleButtonStyle: ViewModifier {

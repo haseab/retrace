@@ -7,6 +7,7 @@ import Processing
 import Search
 import Migration
 import CoreGraphics
+import AppKit
 import ImageIO
 import CryptoKit
 
@@ -14,6 +15,7 @@ import CryptoKit
 
 public enum OCRPowerSettingsNotification {
     public static let didChange = Notification.Name("PowerSettingsDidChange")
+    public static let didApply = Notification.Name("PowerSettingsDidApply")
 }
 
 public enum RecordingUnexpectedStopNotification {
@@ -221,7 +223,7 @@ public struct OCRPowerSettingsSnapshot: Sendable {
     }
 
     public static func fromDefaults(
-        _ defaults: UserDefaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        _ defaults: UserDefaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
     ) -> OCRPowerSettingsSnapshot {
         OCRPowerSettingsSnapshot(
             ocrEnabled: defaults.object(forKey: "ocrEnabled") as? Bool ?? true,
@@ -256,6 +258,7 @@ private enum SegmentLogSanitizer {
 public final class PipelineStatusHolder: @unchecked Sendable {
     private let lock = NSLock()
     private var _isRunning = false
+    private var _isInterrupted = false
     private var _framesProcessed = 0
     private var _errors = 0
     private var _startTime: Date?
@@ -273,7 +276,8 @@ public final class PipelineStatusHolder: @unchecked Sendable {
             isRunning: _isRunning,
             framesProcessed: _framesProcessed,
             errors: _errors,
-            startTime: _startTime
+            startTime: _startTime,
+            isInterrupted: _isInterrupted
         )
     }
 
@@ -284,10 +288,11 @@ public final class PipelineStatusHolder: @unchecked Sendable {
         return (_pendingActorRequests, _maxPendingRequests, _slowResponseCount)
     }
 
-    func update(isRunning: Bool? = nil, framesProcessed: Int? = nil, errors: Int? = nil, startTime: Date?? = nil) {
+    func update(isRunning: Bool? = nil, isInterrupted: Bool? = nil, framesProcessed: Int? = nil, errors: Int? = nil, startTime: Date?? = nil) {
         lock.lock()
         defer { lock.unlock() }
         if let isRunning = isRunning { _isRunning = isRunning }
+        if let isInterrupted { _isInterrupted = isInterrupted }
         if let framesProcessed = framesProcessed { _framesProcessed = framesProcessed }
         if let errors = errors { _errors = errors }
         if let startTime = startTime { _startTime = startTime }
@@ -335,6 +340,38 @@ public final class PipelineStatusHolder: @unchecked Sendable {
         defer { lock.unlock() }
         _maxPendingRequests = _pendingActorRequests
         _slowResponseCount = 0
+    }
+}
+
+/// Secondary display payload associated with a primary timeline frame.
+/// `videoInfo` is nil when the display was connected but has no prior frame to carry forward yet.
+public struct SecondaryDisplayFrameInfo: Sendable, Equatable {
+    public let displayID: UInt32
+    public let videoInfo: FrameVideoInfo?
+
+    public init(displayID: UInt32, videoInfo: FrameVideoInfo?) {
+        self.displayID = displayID
+        self.videoInfo = videoInfo
+    }
+}
+
+/// Timeline payload with primary frame + embedded secondary display rows.
+public struct TimelineFramePayload: Sendable, Equatable {
+    public let frame: FrameReference
+    public let videoInfo: FrameVideoInfo?
+    public let processingStatus: Int
+    public let secondaryFrames: [SecondaryDisplayFrameInfo]
+
+    public init(
+        frame: FrameReference,
+        videoInfo: FrameVideoInfo?,
+        processingStatus: Int,
+        secondaryFrames: [SecondaryDisplayFrameInfo]
+    ) {
+        self.frame = frame
+        self.videoInfo = videoInfo
+        self.processingStatus = processingStatus
+        self.secondaryFrames = secondaryFrames
     }
 }
 
@@ -459,17 +496,11 @@ actor TimelineStillDiskWriter {
                 let destinationURL = destinationResolver(request.frameID)
                 do {
                     let jpegData = try encoder(request.frame)
-                    let privacyDefaults = UserDefaults(suiteName: ReversibleOCRScrambler.settingsSuiteName) ?? .standard
-                    guard !PhraseRedactionMode.isEnabled(in: privacyDefaults) else { continue }
                     try FileManager.default.createDirectory(
                         at: destinationURL.deletingLastPathComponent(),
                         withIntermediateDirectories: true
                     )
                     try jpegData.write(to: destinationURL, options: [.atomic])
-                    if PhraseRedactionMode.isEnabled(in: privacyDefaults) {
-                        try? FileManager.default.removeItem(at: destinationURL)
-                        continue
-                    }
                     await self.recordWriteSuccess(directory: destinationURL.deletingLastPathComponent())
                 } catch {
                     await self.recordWriteFailure(
@@ -784,6 +815,7 @@ public actor AppCoordinator {
 
     private nonisolated let services: ServiceContainer
     private var captureTask: Task<Void, Never>?
+    private var isPipelineLoopActive = false
     // ⚠️ RELEASE 2 ONLY
     // private var audioTask: Task<Void, Never>?
     private var isRunning = false
@@ -796,9 +828,11 @@ public actor AppCoordinator {
     /// Thread-safe status holder for UI polling without actor hop
     public nonisolated let statusHolder = PipelineStatusHolder()
 
-    // Segment tracking (app focus sessions - Rewind compatible)
-    private var currentSegmentID: Int64?
+    // Segment tracking keyed by display ID (one app/session stream per display)
+    private var currentSegmentIDsByDisplay: [UInt32: Int64] = [:]
 
+    // Idle detection per display
+    private var lastFrameTimestampByDisplay: [UInt32: Date] = [:]
     private struct RecentClosedNilBrowserURLSegment: Sendable {
         let segmentID: Int64
         let bundleID: String
@@ -810,15 +844,17 @@ public actor AppCoordinator {
     private let recentClosedSegmentBackfillWindowSeconds: TimeInterval = 3.0
 
     // Idle detection - track last frame timestamp to detect gaps
-    private var lastFrameTimestamp: Date?
 
     // Timeline visibility tracking - pause capture when timeline is open
     private var isTimelineVisible = false
     private var timelineVisibilityGeneration: UInt64 = 0
+    // Reject captures delivered after close if their pixels were acquired before close.
+    private var lastTimelineHiddenAt: Date?
 
     // Signal to flush pending frames to the OCR queue
     private var shouldFlushPendingFrames = false
     private var pendingVideoWriterRotationReason: String?
+    private var captureWALJournal: CaptureWALJournal?
 
     // Permission monitoring - stops recording gracefully if permissions are revoked
     private var permissionMonitorSetup = false
@@ -826,6 +862,11 @@ public actor AppCoordinator {
     // Storage health notifications (volume mount, used to trigger cache validation)
     private var storageHealthObserverTokens: [NSObjectProtocol] = []
 
+    // Display topology monitoring (tracks connect/disconnect display sessions)
+    private var displayTopologyObserver: NSObjectProtocol?
+    private var displaySessionFallbackTask: Task<Void, Never>?
+    /// Coalesced cadence for lightweight background maintenance checks (2 minutes).
+    private static let displaySessionMaintenanceInterval: Duration = .seconds(120)
     // Critical crash recovery can start in the background during launch, but capture
     // start must join the same task so WAL recovery and live writes never overlap.
     // Best-effort orphaned-frame re-enqueue is deferred to a separate background task.
@@ -850,6 +891,8 @@ public actor AppCoordinator {
     private var latestConferenceConsentMenuState: ConferenceConsentMenuState?
     private var conferenceConsentMenuStateByCallID: [String: ConferenceConsentMenuSelectionCandidate] = [:]
     private var conferencePrivacyMetricState = ConferencePrivacyMetricState()
+    private nonisolated let recordingDefaults: UserDefaults
+    private var captureIngressIsRetrying = false
     private var unexpectedRecordingStopState: UnexpectedRecordingStopState?
     private var hasLoadedUnexpectedRecordingStopState = false
     private var unexpectedRecordingStopCounters = UnexpectedRecordingStopCounters()
@@ -862,12 +905,14 @@ public actor AppCoordinator {
 
     // MARK: - Initialization
 
-    public init(services: ServiceContainer) {
+    public init(services: ServiceContainer, recordingDefaults: UserDefaults? = nil, timelineStillDirectory: URL? = nil) {
         self.services = services
+        self.recordingDefaults = recordingDefaults ?? Self.userDefaultsSuite
         self.timelineStillDiskWriter = TimelineStillDiskWriter(
             bufferLimit: Self.timelineStillWriterBufferLimit,
             destinationResolver: { frameID in
-                Self.timelineDiskFrameBufferURL(for: frameID)
+                if let timelineStillDirectory { return timelineStillDirectory.appendingPathComponent("\(frameID).jpg") }
+                return Self.timelineDiskFrameBufferURL(for: frameID)
             },
             encoder: { frame in
                 try Self.encodeCapturedFrameAsJPEG(frame)
@@ -886,6 +931,7 @@ public actor AppCoordinator {
     public init() {
         let services = ServiceContainer()
         self.services = services
+        self.recordingDefaults = Self.userDefaultsSuite
         self.timelineStillDiskWriter = TimelineStillDiskWriter(
             bufferLimit: Self.timelineStillWriterBufferLimit,
             destinationResolver: { frameID in
@@ -955,7 +1001,12 @@ public actor AppCoordinator {
         )
 
         if isRunning {
-            pendingVideoWriterRotationReason = "video_quality_update"
+            if let journal = captureWALJournal {
+                await journal.rotate()
+                pendingVideoWriterRotationReason = nil
+            } else {
+                pendingVideoWriterRotationReason = "video_quality_update"
+            }
             Log.info(
                 "[AppCoordinator] Video quality updated to \(clampedQuality); active video writers will rotate on the next frame",
                 category: .app
@@ -1002,7 +1053,11 @@ public actor AppCoordinator {
             timelineVisibilityGeneration &+= 1
         }
 
+        if isTimelineVisible && !visible {
+            lastTimelineHiddenAt = Date()
+        }
         isTimelineVisible = visible
+        Log.debug("[TimelineVisibility] capture suppression visible=\(visible) generation=\(timelineVisibilityGeneration)", category: .app)
         // When timeline becomes visible, signal to flush any buffered frames to OCR queue
         if visible {
             shouldFlushPendingFrames = true
@@ -1018,6 +1073,16 @@ public actor AppCoordinator {
     ) -> Bool {
         guard let incomingGeneration else { return true }
         return incomingGeneration > currentGeneration
+    }
+
+    nonisolated static func shouldSuppressTimelineCapture(
+        capturedAt: Date,
+        isTimelineVisible: Bool,
+        lastTimelineHiddenAt: Date?
+    ) -> Bool {
+        if isTimelineVisible { return true }
+        guard let lastTimelineHiddenAt else { return false }
+        return capturedAt <= lastTimelineHiddenAt
     }
 
     public func setTimelineScrubbing(_ scrubbing: Bool) async {
@@ -1322,12 +1387,12 @@ public actor AppCoordinator {
     private static let phraseLevelRedactionEnabledKey = "phraseLevelRedactionEnabled"
     private static let abandonedMissingMasterKeyRewritePurpose = "redaction_missing_master_key_abandoned"
     /// Use a fixed suite name so it works regardless of how the app is launched (swift build vs .app bundle)
-    private static let userDefaultsSuite = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+    private static let userDefaultsSuite = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
     /// Save recording state to UserDefaults for persistence across app restarts
     private nonisolated func saveRecordingState(_ isRecording: Bool) {
-        Self.userDefaultsSuite.set(isRecording, forKey: Self.recordingStateKey)
-        Self.userDefaultsSuite.synchronize()  // Force immediate write to disk
+        recordingDefaults.set(isRecording, forKey: Self.recordingStateKey)
+        recordingDefaults.synchronize()  // Force immediate write to disk
         Log.debug("[AppCoordinator] saveRecordingState(\(isRecording)) - saved to UserDefaults", category: .app)
     }
 
@@ -1335,7 +1400,7 @@ public actor AppCoordinator {
         guard !hasLoadedUnexpectedRecordingStopState else { return }
         hasLoadedUnexpectedRecordingStopState = true
 
-        guard let data = Self.userDefaultsSuite.data(
+        guard let data = recordingDefaults.data(
             forKey: Self.unexpectedRecordingStopStateStorageKey
         ) else {
             unexpectedRecordingStopState = nil
@@ -1349,10 +1414,10 @@ public actor AppCoordinator {
             )
         } catch {
             unexpectedRecordingStopState = nil
-            Self.userDefaultsSuite.removeObject(
+            recordingDefaults.removeObject(
                 forKey: Self.unexpectedRecordingStopStateStorageKey
             )
-            Self.userDefaultsSuite.synchronize()
+            recordingDefaults.synchronize()
             Log.warning(
                 "[RECORDING-STOP] Failed to decode persisted unexpected-stop state: \(error.localizedDescription)",
                 category: .app
@@ -1367,7 +1432,7 @@ public actor AppCoordinator {
         if let state {
             do {
                 let data = try JSONEncoder().encode(state)
-                Self.userDefaultsSuite.set(
+                recordingDefaults.set(
                     data,
                     forKey: Self.unexpectedRecordingStopStateStorageKey
                 )
@@ -1378,12 +1443,12 @@ public actor AppCoordinator {
                 )
             }
         } else {
-            Self.userDefaultsSuite.removeObject(
+            recordingDefaults.removeObject(
                 forKey: Self.unexpectedRecordingStopStateStorageKey
             )
         }
 
-        Self.userDefaultsSuite.synchronize()
+        recordingDefaults.synchronize()
     }
 
     public func getUnexpectedRecordingStopState() -> UnexpectedRecordingStopState? {
@@ -1396,6 +1461,23 @@ public actor AppCoordinator {
     }
 
     #if DEBUG
+    /// Runs the production recording loop with a controlled capture source. Tests
+    /// use real storage/encoding while isolating capture permissions and user data.
+    func startPipelineForTesting(frameStream: AsyncStream<CapturedFrame>, journal: CaptureWALJournal? = nil) {
+        captureWALJournal = journal
+        precondition(!isRunning)
+        isRunning = true
+        pipelineStartTime = Date()
+        statusHolder.update(isRunning: true, startTime: pipelineStartTime)
+        resetUnexpectedRecordingProgressTracking()
+        saveRecordingState(true)
+        captureTask = Task { await runPipeline(frameStream: frameStream) }
+    }
+
+    func waitForPipelineForTesting() async {
+        await captureTask?.value
+    }
+
     public func debugInterruptCapturePipeline() async {
         guard isRunning else {
             Log.warning(
@@ -1495,6 +1577,17 @@ public actor AppCoordinator {
             await self.updateConferenceConsentMenuState(with: event)
         }
 
+        // Persist privacy-filtered pixels before capture's delivery queue. The
+        // same writer/record is reused by the encoding consumer.
+        let journal = CaptureWALJournal(storage: services.storage)
+        captureWALJournal = journal
+        await services.capture.setFramePersistenceHandler { [weak self, journal] frame in
+            guard let self, await self.shouldJournalCapturedFrame(frame) else { return nil }
+            return await self.persistCapturedFrameWithRecovery(frame, journal: journal)
+        }
+        await services.capture.setDisplayJournalRetirementHandler { [journal] displays in
+            await journal.retireDisconnectedDisplays(keeping: displays)
+        }
         // Start screen capture
         try await services.capture.startCapture(config: await services.capture.getConfig())
 
@@ -1526,6 +1619,9 @@ public actor AppCoordinator {
         // Save recording state for persistence across restarts
         saveRecordingState(true)
 
+        // Start display session monitoring and reconcile current connected displays.
+        await startDisplaySegmentMonitoring()
+
         // Start unified storage health monitoring (disk space, I/O latency, volume events, keep-alive)
         startStorageHealthNotifications()
         let storageRoot = await services.storage.getStorageDirectory().path
@@ -1550,21 +1646,32 @@ public actor AppCoordinator {
 
         Log.info("Stopping capture pipeline...", category: .app)
 
-        await suspendPipelineInfrastructure()
+        let drainingTask = captureTask
+        let cancelRetries = statusHolder.status.isInterrupted
+        // Mark intentional stop before ending the stream, so a fast drain cannot
+        // be misclassified as an unexpected capture failure.
+        finalizePipelineStopped(persistState: persistState, clearCaptureTask: false, cancelCaptureTask: cancelRetries)
 
-        // Stop screen capture
-        try await services.capture.stopCapture()
+        // Stop producing, finish the current WAL admission, then drain accepted
+        // frames through encoding/metadata/finalization before closing services.
+        try await services.capture.stopCapture(drain: !cancelRetries)
+        await services.capture.setFramePersistenceHandler(nil)
+        await services.capture.setDisplayJournalRetirementHandler(nil)
+        captureWALJournal = nil
+        await suspendPipelineInfrastructure()
 
         // ⚠️ RELEASE 2 ONLY
         // // Stop audio capture
         // try await services.audioCapture.stopCapture()
 
-        finalizePipelineStopped(persistState: persistState, clearCaptureTask: true)
+        await drainingTask?.value
 
         Log.info("Capture pipeline stopped successfully", category: .app)
     }
 
     private func suspendPipelineInfrastructure() async {
+        await stopDisplaySegmentMonitoring()
+        _ = try? await services.database.closeAllOpenDisplaySegments(disconnectedAt: Date())
         await stopPermissionMonitoring()
         let storageRoot = await services.storage.getStorageDirectory().path
         StorageHealthMonitor.shared.startMonitoring(
@@ -1575,9 +1682,10 @@ public actor AppCoordinator {
 
     private func finalizePipelineStopped(
         persistState: Bool,
-        clearCaptureTask: Bool
+        clearCaptureTask: Bool,
+        cancelCaptureTask: Bool = true
     ) {
-        captureTask?.cancel()
+        if cancelCaptureTask { captureTask?.cancel() }
         if clearCaptureTask {
             captureTask = nil
         }
@@ -1589,7 +1697,7 @@ public actor AppCoordinator {
         #endif
 
         isRunning = false
-        statusHolder.update(isRunning: false)
+        statusHolder.update(isRunning: false, isInterrupted: false)
         latestConferenceConsentMenuState = nil
         conferenceConsentMenuStateByCallID.removeAll()
         conferencePrivacyMetricState = ConferencePrivacyMetricState()
@@ -1633,10 +1741,34 @@ public actor AppCoordinator {
         await services.storage.validateCaches()
     }
 
+    /// Fixed diagnostic vocabulary deliberately excludes paths and error messages.
+    private nonisolated static func recordingRecoveryReason(_ error: Error) -> String {
+        if case StorageError.fileWriteFailed(_, let detail) = error {
+            if detail == "Writer cancelled" { return "writer_cancelled" }
+            if detail == "Invalid WAL frame dimensions or metadata" { return "invalid_frame" }
+            if detail.hasPrefix("Cannot open WAL") { return "wal_open_failed" }
+            if detail.hasPrefix("Failed to append frame to WAL") { return "wal_append_failed" }
+            if detail.contains("LZFSE") { return "wal_compression_failed" }
+        }
+        return (error as? StorageError)?.errorCode
+            ?? (error is StorageModuleError ? "encoder_failure" : "system_io_failure")
+    }
+
+    private func setRecordingInterrupted(_ interrupted: Bool, reason: String) async {
+        guard !interrupted || isRunning else { return }
+        guard interrupted || !captureIngressIsRetrying else { return }
+        guard statusHolder.status.isInterrupted != interrupted else { return }
+        statusHolder.update(isInterrupted: interrupted)
+        try? await recordMetricEvent(
+            metricType: .recordingRecoveryAction,
+            metadata: Self.metricMetadata(["action": interrupted ? "interrupted" : "resumed", "reason": reason])
+        )
+    }
+
     private func handleStorageCriticalError() async {
-        Log.error("[AppCoordinator] Storage critical error - invalidating StorageManager caches and stopping pipeline", category: .app)
+        guard isRunning else { return }
+        await setRecordingInterrupted(true, reason: "storage_unavailable")
         await services.storage.invalidateAllCaches()
-        try? await stopPipeline()
     }
 
     /// Shutdown all services
@@ -1776,10 +1908,143 @@ public actor AppCoordinator {
             Log.warning("[AppCoordinator] processingQueue is nil, cannot apply power config", category: .app)
         }
 
+        await services.semanticIndexer?.settingsDidChange()
+        NotificationCenter.default.post(name: OCRPowerSettingsNotification.didApply, object: nil)
+
         Log.info(
             "[AppCoordinator] Applied power settings: ocrEnabled=\(ocrEnabled), level=\(processingLevel), workers=\(workerCount), priority=\(taskPriority), maxFPS=\(maxFPS), preferBgProcessing=\(preferBackground), pauseOnBattery=\(pauseOnBattery), pauseOnLowPowerMode=\(pauseOnLowPowerMode), isLowPowerModeEnabled=\(isLowPowerModeEnabled), power=\(powerSource)",
             category: .app
         )
+    }
+
+    // MARK: - Display Session Monitoring
+
+    private func startDisplaySegmentMonitoring() async {
+        await stopDisplaySegmentMonitoring()
+
+        let observer = await MainActor.run { () -> NSObjectProtocol in
+            NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self = self else { return }
+                Task { await self.reconcileDisplaySegments(reason: "didChangeScreenParameters") }
+            }
+        }
+        displayTopologyObserver = observer
+
+        startDisplaySessionFallbackMonitoring()
+        await reconcileDisplaySegments(reason: "pipeline-start")
+    }
+
+    private func stopDisplaySegmentMonitoring() async {
+        stopDisplaySessionFallbackMonitoring()
+
+        guard let observer = displayTopologyObserver else { return }
+        await MainActor.run {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        displayTopologyObserver = nil
+    }
+
+    private func startDisplaySessionFallbackMonitoring() {
+        stopDisplaySessionFallbackMonitoring()
+
+        displaySessionFallbackTask = Task { [weak self] in
+            guard let self = self else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.displaySessionMaintenanceInterval, clock: .continuous)
+                guard !Task.isCancelled else { break }
+                await self.reconcileDisplaySegments(reason: "fallback-2m")
+            }
+        }
+        Log.info("[DisplaySession] Fallback reconcile monitor started (120s interval)", category: .app)
+    }
+
+    private func stopDisplaySessionFallbackMonitoring() {
+        displaySessionFallbackTask?.cancel()
+        displaySessionFallbackTask = nil
+    }
+
+    @MainActor
+    private func runtimeDisplayName(for displayID: UInt32) -> String? {
+        for screen in NSScreen.screens {
+            guard
+                let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                screenNumber.uint32Value == displayID
+            else {
+                continue
+            }
+
+            let localized = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !localized.isEmpty else { return nil }
+
+            if CGDisplayIsBuiltin(CGDirectDisplayID(displayID)) != 0 {
+                if let hostName = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !hostName.isEmpty {
+                    return hostName
+                }
+            }
+
+            return localized
+        }
+        return nil
+    }
+
+    /// Convert runtime CGDirectDisplayID into a stable hardware-derived ID for persistence.
+    /// `displayID` columns keep their name, but this value is stable across runtime ID reuse.
+    private func stableDisplayID(forRuntimeDisplayID runtimeDisplayID: UInt32) -> UInt32 {
+        DisplayIdentityRegistry.shared.displayID(for: runtimeDisplayID)
+    }
+
+    private func reconcileDisplaySegments(reason: String) async {
+        guard isRunning else { return }
+
+        do {
+            let now = Date()
+            let displays = try await services.capture.getAvailableDisplays()
+            let connectedDisplayIDs = Set(displays.map { stableDisplayID(forRuntimeDisplayID: $0.id) })
+            let openDisplayIDs = Set(try await services.database.getOpenDisplaySegmentIDs())
+
+            for display in displays {
+                let stableDisplayID = self.stableDisplayID(forRuntimeDisplayID: display.id)
+                let runtimeName = await runtimeDisplayName(for: display.id)
+                let name = runtimeName ??
+                    display.name.flatMap { $0.isEmpty ? nil : $0 } ??
+                    "Display \(display.id)"
+                try await services.database.upsertDisplayName(
+                    displayID: stableDisplayID,
+                    name: name,
+                    seenAt: now
+                )
+            }
+
+            let displayIDsToOpen = connectedDisplayIDs.subtracting(openDisplayIDs)
+            for displayID in Array(displayIDsToOpen).sorted() {
+                _ = try await services.database.openDisplaySegment(
+                    displayID: displayID,
+                    connectedAt: now
+                )
+            }
+
+            let displayIDsToClose = openDisplayIDs.subtracting(connectedDisplayIDs)
+            for displayID in Array(displayIDsToClose).sorted() {
+                _ = try await services.database.closeOpenDisplaySegment(
+                    displayID: displayID,
+                    disconnectedAt: now
+                )
+            }
+
+            if !displayIDsToOpen.isEmpty || !displayIDsToClose.isEmpty {
+                Log.info(
+                    "[DisplaySession] Reconciled (\(reason)) opened=\(Array(displayIDsToOpen).sorted()) closed=\(Array(displayIDsToClose).sorted())",
+                    category: .app
+                )
+            }
+        } catch {
+            Log.error("[DisplaySession] Failed to reconcile display segments (\(reason)): \(error)", category: .app)
+        }
     }
 
     // MARK: - Storage Health (delegated to StorageHealthMonitor)
@@ -2015,7 +2280,7 @@ public actor AppCoordinator {
         let acceptedAt: Date
     }
 
-    /// State for tracking a video writer by resolution
+    /// State for tracking a video writer by display + resolution
     private struct VideoWriterState {
         var writer: SegmentWriter
         var videoDBID: Int64
@@ -2026,6 +2291,50 @@ public actor AppCoordinator {
         var pendingFrames: [BufferedFrame]
         var width: Int
         var height: Int
+        /// Display ID this writer is associated with (for multi-display support)
+        var displayID: UInt32
+    }
+
+    /// Capture ingress and encoding use the same retry policy. Returning nil on
+    /// cancellation/privacy changes keeps intentional stops separate from I/O errors.
+    func persistCapturedFrameWithRecovery(_ frame: CapturedFrame, journal: CaptureWALJournal) async -> CapturedFrame? {
+        var attempt = 0
+        let recordingSession = pipelineStartTime
+        defer { captureIngressIsRetrying = false }
+        while !Task.isCancelled {
+            if attempt > 0 && (!isRunning || pipelineStartTime != recordingSession || Self.shouldSuppressTimelineCapture(
+                capturedAt: frame.timestamp, isTimelineVisible: isTimelineVisible,
+                lastTimelineHiddenAt: lastTimelineHiddenAt
+            )) { return nil }
+            do { return try await journal.persist(frame) }
+            catch {
+                guard isRunning, !Task.isCancelled else { return nil }
+                totalErrors += 1
+                statusHolder.incrementErrors()
+                captureIngressIsRetrying = true
+                await setRecordingInterrupted(true, reason: Self.recordingRecoveryReason(error))
+                await journal.rotate()
+                attempt += 1
+                let delay = min(30.0, 0.25 * pow(2.0, Double(min(attempt - 1, 7))))
+                let message: PrivacyLogMessage = "[RecordingRecovery] captureIngress=true attempt=\(attempt) retrySeconds=\(delay) systemCode=\((error as NSError).code)"
+                Log.warning(message, category: .app)
+                if case StorageError.fileWriteFailed(_, let detail) = error,
+                   detail == "Invalid WAL frame dimensions or metadata" { return nil }
+                do { try await Task.sleep(for: .seconds(delay)) }
+                catch { return nil }
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func frameWithoutJournalReceipt(_ frame: CapturedFrame) -> CapturedFrame {
+        CapturedFrame(timestamp: frame.timestamp, imageData: frame.imageData, width: frame.width,
+            height: frame.height, bytesPerRow: frame.bytesPerRow, metadata: frame.metadata,
+            accessibilitySnapshot: frame.accessibilitySnapshot)
+    }
+
+    private func shouldJournalCapturedFrame(_ frame: CapturedFrame) -> Bool {
+        !isTimelineVisible && frame.metadata.appBundleID != "com.apple.loginwindow"
     }
 
     /// Main pipeline: Capture → Storage → Processing → Database → Search
@@ -2034,20 +2343,30 @@ public actor AppCoordinator {
     /// preview-cache writes, or persisted stop notifications.
     func runPipeline(
         frameStream suppliedFrameStream: AsyncStream<CapturedFrame>? = nil,
+        eventStream suppliedEventStream: AsyncStream<CaptureStreamEvent>? = nil,
         cacheCapturedStills: Bool = true,
         reportUnexpectedStops: Bool = true
     ) async {
+        guard !isPipelineLoopActive else { return }
+        isPipelineLoopActive = true
+        defer { isPipelineLoopActive = false }
         Log.info("Pipeline processing started", category: .app)
 
-        let frameStream: AsyncStream<CapturedFrame>
-        if let suppliedFrameStream { frameStream = suppliedFrameStream }
-        else { frameStream = await services.capture.frameStream }
+        let eventStream: AsyncStream<CaptureStreamEvent>
+        if let suppliedEventStream { eventStream = suppliedEventStream }
+        else if let suppliedFrameStream {
+            // The unfolding adapter preserves backpressure without a pump task.
+            let iterator = CaptureFrameStreamIterator(stream: suppliedFrameStream)
+            eventStream = AsyncStream(unfolding: { await iterator.next() })
+        } else { eventStream = await services.capture.eventStream }
         var writersByResolution: [String: VideoWriterState] = [:]
         var pendingUnexpectedStop: PendingUnexpectedRecordingStop?
         var lastPipelineMemoryLogAt = Date.distantPast
         stalledUnreadableWriterWarningVideoIDs.removeAll()
         let maxFramesPerSegment = 150
         let videoUpdateInterval = 5
+        var failedWriterVideoIDs: Set<Int64> = []
+        var failedJournalSegments: Set<VideoSegmentID> = []
 
         func maybeLogPipelineMemory(reason: String) {
             let now = Date()
@@ -2071,7 +2390,31 @@ public actor AppCoordinator {
             )
         }
 
-        for await frame in frameStream {
+        captureLoop: for await event in eventStream {
+            if Task.isCancelled { break }
+            if case .retainDisplays(let displays) = event {
+                for key in Array(writersByResolution.keys) {
+                    guard var state = writersByResolution[key],
+                          !displays.contains(state.displayID) else { continue }
+                    do {
+                        try await finalizeWriter(&state, processingQueue: await services.processingQueue)
+                    } catch {
+                        totalErrors += 1
+                        statusHolder.incrementErrors()
+                        Log.error("Failed to close disconnected display writer", category: .app, error: error)
+                        // Finalization may already have finished encoding and
+                        // removed its WAL before the database update failed.
+                        // Cancellation deletes that video; preserve both files
+                        // here for recovery instead of discarding durable pixels.
+                    }
+                    writersByResolution.removeValue(forKey: key)
+                }
+                continue
+            }
+            guard case .frame(var frame) = event else { continue }
+            if let receipt = frame.journalReceipt, failedJournalSegments.contains(receipt.segmentID) {
+                frame = Self.frameWithoutJournalReceipt(frame)
+            }
             Log.verbose("[Pipeline] Received frame from stream: \(frame.width)x\(frame.height), app=\(frame.metadata.appName)", category: .app)
 
             if Task.isCancelled {
@@ -2079,15 +2422,22 @@ public actor AppCoordinator {
                 break
             }
 
-            await rotateActiveVideoWritersIfNeeded(&writersByResolution)
+            if frame.journalReceipt == nil {
+                await rotateActiveVideoWritersIfNeeded(&writersByResolution)
+            }
 
             // Skip frames entirely when loginwindow is frontmost (lock screen, login, etc.)
-            if frame.metadata.appBundleID == "com.apple.loginwindow" {
+            if frame.journalReceipt == nil, frame.metadata.appBundleID == "com.apple.loginwindow" {
                 continue
             }
 
-            // Skip frames when timeline is visible (don't record while user is viewing timeline)
-            if isTimelineVisible {
+            // Delivery can lag capture (privacy checks, deduplication, stream buffering).
+            // Never save timeline pixels just because the overlay closed before delivery.
+            if Self.shouldSuppressTimelineCapture(
+                capturedAt: frame.timestamp,
+                isTimelineVisible: isTimelineVisible,
+                lastTimelineHiddenAt: lastTimelineHiddenAt
+            ) {
                 // Check if we need to flush pending frames before pausing
                 if shouldFlushPendingFrames {
                     shouldFlushPendingFrames = false
@@ -2105,284 +2455,303 @@ public actor AppCoordinator {
                         }
                     }
                 }
-                continue
+                if frame.journalReceipt == nil { continue }
             }
 
-            do {
-                let resolutionKey = "\(frame.width)x\(frame.height)"
-                var writerState: VideoWriterState
+            var retryAttempt = 0
+            while !Task.isCancelled && (retryAttempt == 0 || isRunning || !reportUnexpectedStops) {
+                if frame.journalReceipt == nil && Self.shouldSuppressTimelineCapture(
+                    capturedAt: frame.timestamp, isTimelineVisible: isTimelineVisible,
+                    lastTimelineHiddenAt: lastTimelineHiddenAt
+                ) { continue captureLoop }
+                do {
+                    if retryAttempt > 0 { try await services.storage.validateCaptureReadiness() }
+                    // Key by displayID + resolution to prevent two same-resolution displays from sharing a video file
+                    let displayID = frame.metadata.displayID
+                    let resolutionKey = "\(displayID)_\(frame.width)x\(frame.height)"
+                    // A display has one resolution at a time. FIFO ordering ensures
+                    // all receipts for its previous resolution have already drained.
+                    for key in Array(writersByResolution.keys) where key != resolutionKey {
+                        guard var previous = writersByResolution[key], previous.displayID == displayID else { continue }
+                        try await finalizeWriter(&previous, processingQueue: await services.processingQueue)
+                        writersByResolution.removeValue(forKey: key)
+                    }
+                    var writerState: VideoWriterState
 
-                if var existingState = writersByResolution[resolutionKey] {
-                    if existingState.frameCount >= maxFramesPerSegment {
-                        try await finalizeWriter(&existingState, processingQueue: await services.processingQueue)
-                        writersByResolution.removeValue(forKey: resolutionKey)
-                        writerState = try await createNewWriterState(width: frame.width, height: frame.height)
+                    if let receipt = frame.journalReceipt {
+                        if let existing = writersByResolution[resolutionKey],
+                           await existing.writer.segmentID == receipt.segmentID {
+                            writerState = existing
+                        } else {
+                            if var previous = writersByResolution.removeValue(forKey: resolutionKey) {
+                                try await finalizeWriter(&previous, processingQueue: await services.processingQueue)
+                            }
+                            writerState = try await createNewWriterState(width: frame.width, height: frame.height,
+                                displayID: displayID, journalReceipt: receipt)
+                            writersByResolution[resolutionKey] = writerState
+                        }
+                    } else if var existingState = writersByResolution[resolutionKey] {
+                        if existingState.frameCount >= maxFramesPerSegment {
+                            try await finalizeWriter(&existingState, processingQueue: await services.processingQueue)
+                            writersByResolution.removeValue(forKey: resolutionKey)
+                            writerState = try await createNewWriterState(width: frame.width, height: frame.height, displayID: displayID)
+                            writersByResolution[resolutionKey] = writerState
+                        } else {
+                            writerState = existingState
+                        }
+                    } else {
+                        // Try display-aware lookup first, fall back to resolution-only for legacy
+                        if let unfinalised = try await services.database.getUnfinalisedVideoByDisplayAndResolution(
+                            displayID: displayID,
+                            width: frame.width,
+                            height: frame.height
+                        ), !failedWriterVideoIDs.contains(unfinalised.id), try await shouldResumeUnfinalisedVideo(unfinalised) {
+                            Log.info("Resuming unfinalised video \(unfinalised.id) for display \(displayID)", category: .app)
+                            writerState = try await resumeWriterState(from: unfinalised)
+                        } else {
+                            writerState = try await createNewWriterState(width: frame.width, height: frame.height, displayID: displayID)
+                        }
                         writersByResolution[resolutionKey] = writerState
-                    } else {
-                        writerState = existingState
                     }
-                } else {
-                    if let unfinalised = try await services.database.getUnfinalisedVideoByResolution(
-                        width: frame.width,
-                        height: frame.height
-                    ), try await shouldResumeUnfinalisedVideo(unfinalised) {
-                        Log.info("Resuming unfinalised video \(unfinalised.id) for resolution \(resolutionKey)", category: .app)
-                        writerState = try await resumeWriterState(from: unfinalised)
-                    } else {
-                        writerState = try await createNewWriterState(width: frame.width, height: frame.height)
-                    }
-                    writersByResolution[resolutionKey] = writerState
-                }
 
-                #if DEBUG
-                if debugInterruptEncodingOnNextAppend {
-                    debugInterruptEncodingOnNextAppend = false
-                    Log.warning(
-                        "[RECORDING-STOP][DEBUG] Interrupting active writer before append videoDBID=\(writerState.videoDBID) resolution=\(resolutionKey)",
+                    #if DEBUG
+                    if debugInterruptEncodingOnNextAppend {
+                        debugInterruptEncodingOnNextAppend = false
+                        Log.warning(
+                            "[RECORDING-STOP][DEBUG] Interrupting active writer before append videoDBID=\(writerState.videoDBID) resolution=\(resolutionKey)",
+                            category: .app
+                        )
+                        await cancelBrokenWriterPreservingRecoveryData(writerState.writer)
+                    }
+                    #endif
+
+                    try await writerState.writer.appendFrame(frame)
+
+                    // Verify encoder actually wrote the frame by checking its frame count
+                    // This detects if the encoder silently failed or auto-finalized
+                    let actualEncoderFrameCount = await writerState.writer.frameCount
+                    if actualEncoderFrameCount != writerState.frameCount + 1 {
+                        throw StorageModuleError.encodingFailed(underlying: "Encoder frame count mismatch")
+                    }
+
+                    writerState.frameCount += 1
+                    // Encoding already succeeded. Preserve its count and pending work even
+                    // when a later metadata/readability/enqueue operation throws.
+                    defer { writersByResolution[resolutionKey] = writerState }
+
+                    if writerState.width == 0 {
+                        writerState.width = await writerState.writer.frameWidth
+                        writerState.height = await writerState.writer.frameHeight
+                    }
+
+                    guard let appSegmentID = try await trackSessionChange(frame: frame) else {
+                        Log.warning("No segment available for frame insertion (display=\(frame.metadata.displayID))", category: .app)
+                        writersByResolution[resolutionKey] = writerState
+                        continue captureLoop
+                    }
+
+                    let frameIndexInSegment = writerState.frameCount - 1
+                    let frameRef = FrameReference(
+                        id: FrameID(value: 0),
+                        timestamp: frame.timestamp,
+                        segmentID: AppSegmentID(value: appSegmentID),
+                        videoID: VideoSegmentID(value: writerState.videoDBID),
+                        frameIndexInSegment: frameIndexInSegment,
+                        metadata: frame.metadata,
+                        source: .native
+                    )
+                    let frameID = try await services.database.insertFrame(frameRef, accessibilitySnapshot: frame.accessibilitySnapshot)
+                    let acceptedAt = Date()
+                    recordAcceptedFrameProgress(at: acceptedAt)
+                    await persistGlobalMousePositionIfNeeded(
+                        frameID: frameID,
+                        capturedFrame: frame
+                    )
+                    if cacheCapturedStills {
+                        await writeCapturedFrameStillToTimelineDiskCache(frameID: frameID, frame: frame)
+                    }
+                    scheduleInPageURLMetadataCaptureIfNeeded(
+                        frameID: frameID,
+                        frameMetadata: frame.metadata
+                    )
+
+                    // Persist WAL mapping for exact frameID -> raw frame lookup while segment is unfinalized.
+                    if let storageManager = services.storage as? StorageManager {
+                        let walVideoID = await writerState.writer.segmentID
+                        let walManager = await storageManager.getWALManager()
+                        do {
+                            try await walManager.registerFrameID(
+                                videoID: walVideoID,
+                                frameID: frameID,
+                                frameIndex: frameIndexInSegment
+                            )
+                        } catch {
+                            Log.warning(
+                                "[WAL] Failed to register frameID mapping for frame \(frameID) (video \(walVideoID.value), index \(frameIndexInSegment)): \(error)",
+                                category: .app
+                            )
+                        }
+                    }
+
+                    let appNameForLog = frame.metadata.appName ?? "nil"
+                    let appBundleIDForLog = frame.metadata.appBundleID ?? "nil"
+                    let windowNameForLog = Self.privateRedactionTracePreview(frame.metadata.windowName)
+                    let redactionReasonForLog = frame.metadata.redactionReason ?? "none"
+
+                    Log.verbose(
+                        "[CAPTURE-DEBUG] Captured frameID=\(frameID), videoDBID=\(writerState.videoDBID), frameIndexInSegment=\(frameIndexInSegment), bundleID=\(appBundleIDForLog), app=\(appNameForLog), window=\(windowNameForLog), redactionReason=\(redactionReasonForLog)",
                         category: .app
                     )
-                    await cancelBrokenWriterPreservingRecoveryData(writerState.writer)
-                }
-                #endif
 
-                try await writerState.writer.appendFrame(frame)
+                    if writerState.frameCount % videoUpdateInterval == 0 {
+                        let width = await writerState.writer.frameWidth
+                        let height = await writerState.writer.frameHeight
+                        let fileSize = await writerState.writer.currentFileSize
+                        try await services.database.updateVideoSegment(
+                            id: writerState.videoDBID,
+                            width: width,
+                            height: height,
+                            fileSize: fileSize,
+                            frameCount: writerState.frameCount
+                        )
+                    }
 
-                // Verify encoder actually wrote the frame by checking its frame count
-                // This detects if the encoder silently failed or auto-finalized
-                let actualEncoderFrameCount = await writerState.writer.frameCount
-                if actualEncoderFrameCount != writerState.frameCount + 1 {
-                    let summary =
-                        "Encoder frame count \(actualEncoderFrameCount) did not match expected \(writerState.frameCount + 1) " +
-                        "for videoDBID=\(writerState.videoDBID) at \(resolutionKey)."
-                    Log.error("[ENCODER-MISMATCH] \(summary)", category: .app)
-                    requestUnexpectedStop(
-                        reason: .encoderMismatch,
-                        summary: summary
+                    guard let processingQueue = await services.processingQueue else {
+                        Log.error("Processing queue not initialized", category: .app)
+                        writersByResolution[resolutionKey] = writerState
+                        continue captureLoop
+                    }
+
+                    // Track frame in pending buffer until it's confirmed flushed/readable.
+                    let bufferedFrame = BufferedFrame(
+                        frameID: frameID,
+                        frameIndexInSegment: frameIndexInSegment,
+                        acceptedAt: acceptedAt
                     )
-                    await cancelBrokenWriterPreservingRecoveryData(writerState.writer)
-                    writersByResolution.removeValue(forKey: resolutionKey)
-                    break
-                }
 
-                writerState.frameCount += 1
-                // Encoding already succeeded. Preserve its count and pending work even
-                // when a later metadata/readability/enqueue operation throws.
-                defer { writersByResolution[resolutionKey] = writerState }
+                    // Add frame to the pending buffer
+                    writerState.pendingFrames.append(bufferedFrame)
+                    if isTimelineVisible, frame.journalReceipt != nil {
+                        // This frame was captured before timeline opened. Its WAL
+                        // is readable now, even if the video fragment is not yet.
+                        try await processingQueue.enqueue(frameID: frameID)
+                    }
 
-                if writerState.width == 0 {
-                    writerState.width = await writerState.writer.frameWidth
-                    writerState.height = await writerState.writer.frameHeight
-                }
+                    // Check if first fragment has been written (makes video readable at all)
+                    if !writerState.isReadable {
+                        writerState.isReadable = await writerState.writer.hasFragmentWritten
+                        if writerState.isReadable {
+                            Log.info("First video fragment written for \(resolutionKey) - frames now readable from disk", category: .app)
+                        }
+                    }
 
-                try await trackSessionChange(frame: frame)
+                    // Get the count of frames confirmed flushed to disk
+                    // Frames with frameIndex < flushedCount are guaranteed to be readable
+                    let flushedCount = await writerState.writer.framesFlushedToDisk
 
-                guard let appSegmentID = currentSegmentID else {
-                    Log.warning("No current app segment ID for frame insertion", category: .app)
+                    // Mark frames as readable and enqueue for OCR if they've been flushed to disk
+                    while let firstFrame = writerState.pendingFrames.first,
+                          firstFrame.frameIndexInSegment < flushedCount {
+                        let frameToEnqueue = firstFrame
+                        // Keep pending work until both database operations succeed.
+                        try await services.database.markFrameReadable(frameID: frameToEnqueue.frameID)
+                        try await processingQueue.enqueue(frameID: frameToEnqueue.frameID)
+                        recordReadableFrameProgress(at: Date())
+                        writerState.pendingFrames.removeFirst()
+                    }
+
+                    if flushedCount > writerState.persistedReadableFrameCount {
+                        let storageManager = services.storage
+                        let walVideoID = await writerState.writer.segmentID
+                        let walManager = await storageManager.getWALManager()
+                        let durableFileSizeBytes: Int64
+                        if let incrementalWriter = writerState.writer as? IncrementalSegmentWriter {
+                            durableFileSizeBytes = await incrementalWriter.durableFileSizeBytes
+                        } else {
+                            durableFileSizeBytes = await writerState.writer.currentFileSize
+                        }
+
+                        do {
+                            try await walManager.updateDurableVideoState(
+                                videoID: walVideoID,
+                                readableFrameCount: flushedCount,
+                                durableVideoFileSizeBytes: durableFileSizeBytes
+                            )
+                            writerState.persistedReadableFrameCount = flushedCount
+                        } catch {
+                            Log.warning(
+                                "[WAL] Failed to persist durable video frontier for video \(walVideoID.value) at flushedCount=\(flushedCount): \(error)",
+                                category: .app
+                            )
+                        }
+                    }
+
                     writersByResolution[resolutionKey] = writerState
-                    continue
-                }
-
-                let frameIndexInSegment = writerState.frameCount - 1
-                let frameRef = FrameReference(
-                    id: FrameID(value: 0),
-                    timestamp: frame.timestamp,
-                    segmentID: AppSegmentID(value: appSegmentID),
-                    videoID: VideoSegmentID(value: writerState.videoDBID),
-                    frameIndexInSegment: frameIndexInSegment,
-                    metadata: frame.metadata,
-                    source: .native
-                )
-                let frameID = try await services.database.insertFrame(frameRef)
-                let acceptedAt = Date()
-                recordAcceptedFrameProgress(at: acceptedAt)
-                await persistGlobalMousePositionIfNeeded(
-                    frameID: frameID,
-                    capturedFrame: frame
-                )
-                if cacheCapturedStills {
-                    await writeCapturedFrameStillToTimelineDiskCache(frameID: frameID, frame: frame)
-                }
-                scheduleInPageURLMetadataCaptureIfNeeded(
-                    frameID: frameID,
-                    frameMetadata: frame.metadata
-                )
-
-                // Persist WAL mapping for exact frameID -> raw frame lookup while segment is unfinalized.
-                if let storageManager = services.storage as? StorageManager {
-                    let walVideoID = await writerState.writer.segmentID
-                    let walManager = await storageManager.getWALManager()
-                    do {
-                        try await walManager.registerFrameID(
-                            videoID: walVideoID,
-                            frameID: frameID,
-                            frameIndex: frameIndexInSegment
-                        )
-                    } catch {
-                        Log.warning(
-                            "[WAL] Failed to register frameID mapping for frame \(frameID) (video \(walVideoID.value), index \(frameIndexInSegment)): \(error)",
-                            category: .app
-                        )
+                    if let stalledWriter = Self.stalledUnreadableWriter(
+                        in: Self.unexpectedRecordingStopWriterSnapshots(from: writersByResolution),
+                        now: Date()
+                    ) {
+                        let activeVideoIDs = Set(writersByResolution.values.map(\.videoDBID))
+                        stalledUnreadableWriterWarningVideoIDs.formIntersection(activeVideoIDs)
+                        if !stalledUnreadableWriterWarningVideoIDs.contains(stalledWriter.videoDBID) {
+                            let pendingAgeSeconds = stalledWriter.oldestPendingUnreadableAt.map {
+                                max(0, Int(Date().timeIntervalSince($0)))
+                            } ?? 0
+                            Log.warning(
+                                "[Pipeline] Writer remains unreadable videoDBID=\(stalledWriter.videoDBID) resolution=\(stalledWriter.resolutionKey) " +
+                                    "pendingAgeSeconds=\(pendingAgeSeconds) pendingUnreadableFrames=\(stalledWriter.pendingUnreadableFrameCount); " +
+                                    "keeping writer active because at least one other writer is readable.",
+                                category: .app
+                            )
+                            stalledUnreadableWriterWarningVideoIDs.insert(stalledWriter.videoDBID)
+                        }
                     }
-                }
+                    maybeLogPipelineMemory(reason: "steady-state")
+                    totalFramesProcessed += 1
+                    statusHolder.incrementFrames()
 
-                let appNameForLog = frame.metadata.appName ?? "nil"
-                let appBundleIDForLog = frame.metadata.appBundleID ?? "nil"
-                let windowNameForLog = Self.privateRedactionTracePreview(frame.metadata.windowName)
-                let redactionReasonForLog = frame.metadata.redactionReason ?? "none"
-
-                Log.verbose(
-                    "[CAPTURE-DEBUG] Captured frameID=\(frameID), videoDBID=\(writerState.videoDBID), frameIndexInSegment=\(frameIndexInSegment), bundleID=\(appBundleIDForLog), app=\(appNameForLog), window=\(windowNameForLog), redactionReason=\(redactionReasonForLog)",
-                    category: .app
-                )
-
-                if writerState.frameCount % videoUpdateInterval == 0 {
-                    let width = await writerState.writer.frameWidth
-                    let height = await writerState.writer.frameHeight
-                    let fileSize = await writerState.writer.currentFileSize
-                    try await services.database.updateVideoSegment(
-                        id: writerState.videoDBID,
-                        width: width,
-                        height: height,
-                        fileSize: fileSize,
-                        frameCount: writerState.frameCount
-                    )
-                }
-
-                guard let processingQueue = await services.processingQueue else {
-                    Log.error("Processing queue not initialized", category: .app)
-                    writersByResolution[resolutionKey] = writerState
-                    continue
-                }
-
-                // Track frame in pending buffer until it's confirmed flushed/readable.
-                let bufferedFrame = BufferedFrame(
-                    frameID: frameID,
-                    frameIndexInSegment: frameIndexInSegment,
-                    acceptedAt: acceptedAt
-                )
-
-                // Add frame to the pending buffer
-                writerState.pendingFrames.append(bufferedFrame)
-
-                // Check if first fragment has been written (makes video readable at all)
-                if !writerState.isReadable {
-                    writerState.isReadable = await writerState.writer.hasFragmentWritten
-                    if writerState.isReadable {
-                        Log.info("First video fragment written for \(resolutionKey) - frames now readable from disk", category: .app)
+                    if totalFramesProcessed % 10 == 0 {
+                        Log.debug("Pipeline processed \(totalFramesProcessed) frames, \(writersByResolution.count) active writers", category: .app)
                     }
-                }
-
-                // Get the count of frames confirmed flushed to disk
-                // Frames with frameIndex < flushedCount are guaranteed to be readable
-                let flushedCount = await writerState.writer.framesFlushedToDisk
-
-                // Mark frames as readable and enqueue for OCR if they've been flushed to disk
-                while let firstFrame = writerState.pendingFrames.first,
-                      firstFrame.frameIndexInSegment < flushedCount {
-                    let frameToEnqueue = firstFrame
-                    // Keep pending work until both database operations succeed.
-                    try await services.database.markFrameReadable(frameID: frameToEnqueue.frameID)
-                    try await processingQueue.enqueue(frameID: frameToEnqueue.frameID)
-                    recordReadableFrameProgress(at: Date())
-                    writerState.pendingFrames.removeFirst()
-                }
-
-                if flushedCount > writerState.persistedReadableFrameCount {
-                    let storageManager = services.storage
-                    let walVideoID = await writerState.writer.segmentID
-                    let walManager = await storageManager.getWALManager()
-                    let durableFileSizeBytes: Int64
-                    if let incrementalWriter = writerState.writer as? IncrementalSegmentWriter {
-                        durableFileSizeBytes = await incrementalWriter.durableFileSizeBytes
-                    } else {
-                        durableFileSizeBytes = await writerState.writer.currentFileSize
+                    await setRecordingInterrupted(false, reason: "writes_resumed")
+                    continue captureLoop
+                } catch {
+                    if Task.isCancelled || (!isRunning && reportUnexpectedStops) { break captureLoop }
+                    totalErrors += 1
+                    statusHolder.incrementErrors()
+                    let systemError = error as NSError
+                    let retryable = error is StorageError || error is StorageModuleError
+                        || [NSCocoaErrorDomain, NSPOSIXErrorDomain, "AVFoundationErrorDomain"].contains(systemError.domain)
+                    guard retryable else {
+                        Log.error("[Pipeline] Error processing frame", category: .app, error: error)
+                        continue captureLoop
                     }
-
-                    do {
-                        try await walManager.updateDurableVideoState(
-                            videoID: walVideoID,
-                            readableFrameCount: flushedCount,
-                            durableVideoFileSizeBytes: durableFileSizeBytes
-                        )
-                        writerState.persistedReadableFrameCount = flushedCount
-                    } catch {
-                        Log.warning(
-                            "[WAL] Failed to persist durable video frontier for video \(walVideoID.value) at flushedCount=\(flushedCount): \(error)",
-                            category: .app
-                        )
+                    let resolutionKey = "\(frame.metadata.displayID)_\(frame.width)x\(frame.height)"
+                    if let broken = writersByResolution.removeValue(forKey: resolutionKey) {
+                        failedWriterVideoIDs.insert(broken.videoDBID)
+                        await cancelBrokenWriterPreservingRecoveryData(broken.writer)
                     }
-                }
-
-                writersByResolution[resolutionKey] = writerState
-                if let stalledWriter = Self.stalledUnreadableWriter(
-                    in: Self.unexpectedRecordingStopWriterSnapshots(from: writersByResolution),
-                    now: Date()
-                ) {
-                    let activeVideoIDs = Set(writersByResolution.values.map(\.videoDBID))
-                    stalledUnreadableWriterWarningVideoIDs.formIntersection(activeVideoIDs)
-                    if !stalledUnreadableWriterWarningVideoIDs.contains(stalledWriter.videoDBID) {
-                        let pendingAgeSeconds = stalledWriter.oldestPendingUnreadableAt.map {
-                            max(0, Int(Date().timeIntervalSince($0)))
-                        } ?? 0
-                        Log.warning(
-                            "[Pipeline] Writer remains unreadable videoDBID=\(stalledWriter.videoDBID) resolution=\(stalledWriter.resolutionKey) " +
-                                "pendingAgeSeconds=\(pendingAgeSeconds) pendingUnreadableFrames=\(stalledWriter.pendingUnreadableFrameCount); " +
-                                "keeping writer active because at least one other writer is readable.",
-                            category: .app
-                        )
-                        stalledUnreadableWriterWarningVideoIDs.insert(stalledWriter.videoDBID)
+                    if let receipt = frame.journalReceipt {
+                        failedJournalSegments.insert(receipt.segmentID)
+                        await captureWALJournal?.rotate()
+                        frame = Self.frameWithoutJournalReceipt(frame)
                     }
-                }
-                maybeLogPipelineMemory(reason: "steady-state")
-                totalFramesProcessed += 1
-                statusHolder.incrementFrames()
-
-                if totalFramesProcessed % 10 == 0 {
-                    Log.debug("Pipeline processed \(totalFramesProcessed) frames, \(writersByResolution.count) active writers", category: .app)
-                }
-
-            } catch let error as StorageError {
-                totalErrors += 1
-                statusHolder.incrementErrors()
-                Log.error("[Pipeline] Error processing frame", category: .app, error: error)
-
-                if case .insufficientDiskSpace = error {
-                    Task { @MainActor in
-                        NotificationCenter.default.post(
-                            name: .storageCriticalLow,
-                            object: ["availableGB": 0.0, "shouldStop": true]
-                        )
+                    await setRecordingInterrupted(true, reason: Self.recordingRecoveryReason(error))
+                    retryAttempt += 1
+                    // Keep one failed frame in memory, not an unbounded outage backlog.
+                    // Cancellation immediately interrupts the delay when the user stops.
+                    let delay = min(30.0, 0.25 * pow(2.0, Double(min(retryAttempt - 1, 7))))
+                    let message: PrivacyLogMessage = "[RecordingRecovery] attempt=\(retryAttempt) retrySeconds=\(delay) systemCode=\(systemError.code)"
+                    Log.warning(message, category: .app)
+                    // Invalid input cannot become valid through retries; allow the next
+                    // capture through while keeping the interrupted status visible.
+                    if case StorageError.fileWriteFailed(_, let detail) = error,
+                       detail == "Invalid WAL frame dimensions or metadata" {
+                        continue captureLoop
                     }
-                    Task { [weak self] in
-                        await self?.handleStorageCriticalError()
-                    }
-                    continue
+                    do { try await Task.sleep(for: .seconds(delay)) }
+                    catch { break captureLoop }
                 }
-
-                // File write failures mean the active writer is no longer trustworthy.
-                // Stop recording instead of pretending capture is still healthy.
-                if case .fileWriteFailed = error {
-                    let resolutionKey = "\(frame.width)x\(frame.height)"
-                    if let brokenWriter = writersByResolution[resolutionKey] {
-                        let summary =
-                            "File write failed for videoDBID=\(brokenWriter.videoDBID) at \(resolutionKey). " +
-                            "Recording was turned off to avoid claiming capture is healthy."
-                        Log.error("[RECORDING-STOP] \(summary)", category: .app)
-                        requestUnexpectedStop(
-                            reason: .fileWriteFailed,
-                            summary: summary
-                        )
-                        await cancelBrokenWriterPreservingRecoveryData(brokenWriter.writer)
-                        writersByResolution.removeValue(forKey: resolutionKey)
-                        break
-                    }
-                }
-                continue
-            } catch {
-                totalErrors += 1
-                statusHolder.incrementErrors()
-                Log.error("[Pipeline] Error processing frame", category: .app, error: error)
-                continue
             }
         }
 
@@ -2433,14 +2802,12 @@ public actor AppCoordinator {
             }
         }
 
-        if let segmentID = currentSegmentID {
-            let shutdownEndDate = Self.segmentEndDateForShutdown(
-                lastFrameTimestamp: lastFrameTimestamp,
-                shutdownTimestamp: Date()
-            )
-            try? await services.database.updateSegmentEndDate(id: segmentID, endDate: shutdownEndDate)
-            currentSegmentID = nil
+        for (displayID, segmentID) in currentSegmentIDsByDisplay {
+            let endDate = lastFrameTimestampByDisplay[displayID] ?? Date()
+            try? await services.database.updateSegmentEndDate(id: segmentID, endDate: endDate)
         }
+        currentSegmentIDsByDisplay.removeAll()
+        lastFrameTimestampByDisplay.removeAll()
 
         if let pendingUnexpectedStop, reportUnexpectedStops {
             let state = await recordUnexpectedRecordingStop(pendingUnexpectedStop)
@@ -2597,7 +2964,7 @@ public actor AppCoordinator {
         let cachesDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return cachesDirectory
-            .appendingPathComponent("io.retrace.app", isDirectory: true)
+            .appendingPathComponent(AppPaths.settingsSuiteName, isDirectory: true)
             .appendingPathComponent("TimelineFrameBuffer", isDirectory: true)
     }
 
@@ -2618,6 +2985,12 @@ public actor AppCoordinator {
         guard result.affectedFrameCount > 0 else { return .empty }
 
         removeTimelineDiskCacheStills(frameIDs: result.affectedFrameIDs)
+        // Publish persisted deletion intent before waiting for video rewrites.
+        // Queued deletions are already excluded by database display lookups.
+        await MainActor.run {
+            NotificationCenter.default.post(name: FrameDeletionNotification.didDelete, object: self,
+                userInfo: [FrameDeletionNotification.frameIDsKey: Set(result.affectedFrameIDs.map { FrameID(value: $0) })])
+        }
 
         let scheduledFrameIDs = Set(result.scheduledJobs.map(\.frameID))
         var queuedScheduledFrameIDs = Set<Int64>()
@@ -2698,7 +3071,7 @@ public actor AppCoordinator {
         frameID: Int64,
         frame: CapturedFrame
     ) async {
-        guard !PhraseRedactionMode.isEnabled(in: Self.userDefaultsSuite) else { return }
+        // Preserve the capture-time preview until the encoded frame is readable.
         await timelineStillDiskWriter.enqueue(frameID: frameID, frame: frame)
     }
 
@@ -2766,8 +3139,11 @@ public actor AppCoordinator {
         return outputData as Data
     }
 
-    private func createNewWriterState(width: Int, height: Int) async throws -> VideoWriterState {
-        let writer = try await services.storage.createSegmentWriter()
+    private func createNewWriterState(width: Int, height: Int, displayID: UInt32 = 0,
+                                      journalReceipt: CapturedFrameJournalReceipt? = nil) async throws -> VideoWriterState {
+        let writer: any SegmentWriter
+        if let receipt = journalReceipt { writer = receipt.writer }
+        else { writer = try await services.storage.createSegmentWriter() }
         let relativePath = await writer.relativePath
 
         let placeholderSegment = VideoSegment(
@@ -2780,8 +3156,8 @@ public actor AppCoordinator {
             width: width,
             height: height
         )
-        let videoDBID = try await services.database.insertVideoSegment(placeholderSegment)
-        Log.debug("New video segment created with DB ID: \(videoDBID) for resolution \(width)x\(height)", category: .app)
+        let videoDBID = try await services.database.insertVideoSegment(placeholderSegment, displayID: displayID)
+        Log.debug("New video segment created with DB ID: \(videoDBID) for display \(displayID) resolution \(width)x\(height)", category: .app)
 
         return VideoWriterState(
             writer: writer,
@@ -2791,7 +3167,8 @@ public actor AppCoordinator {
             persistedReadableFrameCount: 0,
             pendingFrames: [],
             width: width,
-            height: height
+            height: height,
+            displayID: displayID
         )
     }
 
@@ -2818,7 +3195,7 @@ public actor AppCoordinator {
             width: unfinalised.width,
             height: unfinalised.height
         )
-        let videoDBID = try await services.database.insertVideoSegment(placeholderSegment)
+        let videoDBID = try await services.database.insertVideoSegment(placeholderSegment, displayID: unfinalised.displayID)
 
         return VideoWriterState(
             writer: writer,
@@ -2828,7 +3205,8 @@ public actor AppCoordinator {
             persistedReadableFrameCount: 0,
             pendingFrames: [],
             width: unfinalised.width,
-            height: unfinalised.height
+            height: unfinalised.height,
+            displayID: unfinalised.displayID
         )
     }
 
@@ -3248,12 +3626,15 @@ public actor AppCoordinator {
         }
     }
 
-    /// Track app/window changes and create/close segments accordingly
+    /// Track app/window changes and create/close segments per display accordingly.
     /// Also handles idle detection - if no frames for longer than idleThresholdSeconds,
     /// closes the current segment and creates a new one on the next frame
-    private func trackSessionChange(frame: CapturedFrame) async throws {
+    /// - Returns: The active segment ID for this frame's display, or nil when frame
+    ///   metadata is insufficient to create/resolve a segment.
+    private func trackSessionChange(frame: CapturedFrame) async throws -> Int64? {
         let metadata = frame.metadata
         let captureConfig = await services.capture.getConfig()
+        let displayID = metadata.displayID
         let normalizedBrowserURL: String?
         if let rawBrowserURL = metadata.browserURL?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawBrowserURL.isEmpty {
@@ -3263,35 +3644,50 @@ public actor AppCoordinator {
         }
         pruneRecentClosedNilBrowserURLSegments(referenceTime: frame.timestamp)
 
-        // Get current segment if exists
+        let trimmedBundleID = metadata.appBundleID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasValidBundleID = trimmedBundleID != nil && !(trimmedBundleID?.isEmpty ?? true)
+
+        if !hasValidBundleID {
+            if let existingSegmentID = currentSegmentIDsByDisplay[displayID] {
+                lastFrameTimestampByDisplay[displayID] = frame.timestamp
+                return existingSegmentID
+            }
+
+            Log.warning("[Session] Skipping frame - no app metadata and no existing segment (display=\(displayID))", category: .app)
+            return nil
+        }
+
+        let bundleID = trimmedBundleID!
+
+        // Get current segment for this display if one exists.
         var currentSegment: Segment? = nil
-        if let segID = currentSegmentID {
+        if let segID = currentSegmentIDsByDisplay[displayID] {
             currentSegment = try await services.database.getSegment(id: segID)
         }
 
         // Check if app or window changed
-        let appChanged = currentSegment?.bundleID != metadata.appBundleID
+        let appChanged = currentSegment?.bundleID != bundleID
         let windowChanged = currentSegment?.windowName != metadata.windowName
 
-        // Check for idle gap - if time since last frame exceeds threshold, treat as idle
+        // Check for idle gap on this display.
         var idleDetected = false
-        if let lastTimestamp = lastFrameTimestamp,
+        if let lastTimestamp = lastFrameTimestampByDisplay[displayID],
            captureConfig.idleThresholdSeconds > 0,
            currentSegment != nil {
             let timeSinceLastFrame = frame.timestamp.timeIntervalSince(lastTimestamp)
             if timeSinceLastFrame > captureConfig.idleThresholdSeconds {
                 idleDetected = true
-                Log.info("Idle detected: \(Int(timeSinceLastFrame))s gap (threshold: \(Int(captureConfig.idleThresholdSeconds))s)", category: .app)
+                Log.info("Idle detected on display \(displayID): \(Int(timeSinceLastFrame))s gap (threshold: \(Int(captureConfig.idleThresholdSeconds))s)", category: .app)
             }
         }
 
         if appChanged || windowChanged || currentSegment == nil || idleDetected {
             // Close previous segment
-            if let segID = currentSegmentID {
+            if let segID = currentSegmentIDsByDisplay[displayID] {
                 // If we crossed an idle boundary, close at the last observed frame.
                 // Otherwise close at the current transition frame timestamp.
                 let segmentEndDate = Self.segmentEndDateForSessionTransition(
-                    lastFrameTimestamp: lastFrameTimestamp,
+                    lastFrameTimestamp: lastFrameTimestampByDisplay[displayID],
                     transitionTimestamp: frame.timestamp,
                     idleDetected: idleDetected
                 )
@@ -3312,9 +3708,9 @@ public actor AppCoordinator {
                 }
             }
 
-            // Create new segment
+            // Create new segment for this display.
             let newSegmentID = try await services.database.insertSegment(
-                bundleID: metadata.appBundleID ?? "unknown",
+                bundleID: bundleID,
                 startDate: frame.timestamp,
                 endDate: frame.timestamp,  // Will be updated as frames are captured
                 windowName: metadata.windowName,
@@ -3322,7 +3718,7 @@ public actor AppCoordinator {
                 type: 0  // 0 = screen capture
             )
 
-            currentSegmentID = newSegmentID
+            currentSegmentIDsByDisplay[displayID] = newSegmentID
             Log.debug(
                 "Started segment: \(metadata.appBundleID ?? "unknown") [segmentID=\(newSegmentID), windowToken=\(SegmentLogSanitizer.obfuscatedWindowToken(metadata.windowName)), browserURL=\(normalizedBrowserURL == nil ? "nil" : "present")]",
                 category: .app
@@ -3335,7 +3731,7 @@ public actor AppCoordinator {
                     referenceTime: frame.timestamp
                 )
             }
-        } else if let segID = currentSegmentID,
+        } else if let segID = currentSegmentIDsByDisplay[displayID],
                   let browserURL = normalizedBrowserURL {
             let existingBrowserURL: String?
             if let rawBrowserURL = currentSegment?.browserUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -3377,8 +3773,10 @@ public actor AppCoordinator {
             }
         }
 
-        // Update last frame timestamp for idle detection
-        lastFrameTimestamp = frame.timestamp
+        // Update last frame timestamp for idle detection on this display.
+        lastFrameTimestampByDisplay[displayID] = frame.timestamp
+
+        return currentSegmentIDsByDisplay[displayID]
     }
 
     /// Computes segment end time when transitioning between sessions.
@@ -3550,11 +3948,13 @@ public actor AppCoordinator {
 
     /// Advanced search with filters
     /// Routes to DataAdapter which prioritizes Rewind data source
-    public nonisolated func search(query: SearchQuery) async throws -> SearchResults {
+    public nonisolated func search(query: SearchQuery, rerank: Bool = true) async throws -> SearchResults {
         // Try DataAdapter first (routes to Rewind if available)
         if let adapter = await services.dataAdapter {
             do {
-                return try await adapter.search(query: query)
+                let results = try await adapter.search(query: query, rerank: rerank)
+                recordSemanticSearchMetricIfNeeded(for: results)
+                return results
             } catch {
                 Log.warning(
                     "[AppCoordinator] DataAdapter search failed, falling back to FTS: \(error)",
@@ -3565,6 +3965,352 @@ public actor AppCoordinator {
 
         // Fallback to native FTS search
         return try await services.search.search(query: query)
+    }
+
+    public nonisolated func refineSearchResults(_ results: SearchResults) async -> SearchResults {
+        guard let adapter = await services.dataAdapter else { return results }
+        return await adapter.refineSearchResults(results)
+    }
+
+    // MARK: - Semantic Search
+
+    /// Records, for every first page searched with semantic search able to run, how many results came from
+    /// meaning alone (zero included, so the share of searches it helped can be worked out).
+    private nonisolated func recordSemanticSearchMetricIfNeeded(for results: SearchResults) {
+        guard results.query.cursor == nil, results.query.offset == 0,
+              ServiceContainer.isSemanticSearchUsable else { return }
+        let semanticOnly = results.results.filter(\.isSemanticOnly).count
+        let fields: [String: Any] = [
+            "mode": results.query.mode.rawValue,
+            "keywordResults": results.results.count - semanticOnly,
+            "semanticOnlyResults": semanticOnly
+        ]
+        let metadata = Self.metricMetadata(fields)
+        Task {
+            try? await self.recordMetricEvent(metricType: .semanticSearchResults, metadata: metadata)
+        }
+    }
+
+    /// The result check (prototype) for a page of results already on screen: what it decides about each result
+    /// found by meaning alone, as each answer comes in. Empty when there is nothing to check. When it ends, how
+    /// many results it was asked about, answered for and left out is recorded as a daily metric.
+    public nonisolated func semanticCheckEvents(for results: SearchResults) -> AsyncStream<SemanticCheckEvent> {
+        AsyncStream { continuation in
+            let work = Task {
+                guard let adapter = await self.services.dataAdapter else {
+                    continuation.finish()
+                    return
+                }
+                var asked = 0, answered = 0, rejected = 0
+                let started = Date()
+                for await event in adapter.semanticCheckEvents(for: results) {
+                    switch event {
+                    case .started(let count):
+                        asked = count
+                    case .decided(_, _, let isKept):
+                        answered += 1
+                        if !isKept { rejected += 1 }
+                    }
+                    continuation.yield(event)
+                }
+                if asked > 0 {
+                    let metadata = Self.metricMetadata([
+                        "asked": asked,
+                        "answered": answered,
+                        "rejected": rejected,
+                        "ms": Int(Date().timeIntervalSince(started) * 1000)
+                    ])
+                    try? await self.recordMetricEvent(metricType: .semanticSearchCheck, metadata: metadata)
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in work.cancel() }
+        }
+    }
+
+    public nonisolated var isSemanticRerankEnabled: Bool {
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        return defaults.bool(forKey: TextRerankSettings.enabledKey)
+    }
+
+    public func semanticRerankAvailability() async -> Bool {
+        await services.textReranker != nil
+    }
+
+    public nonisolated func setSemanticRerankEnabled(_ enabled: Bool) {
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        guard defaults.bool(forKey: TextRerankSettings.enabledKey) != enabled else { return }
+        defaults.set(enabled, forKey: TextRerankSettings.enabledKey)
+        Task {
+            if !enabled {
+                let reranker = await self.services.textReranker
+                reranker?.shutdown()
+            }
+            try? await self.recordMetricEvent(metricType: .semanticSearchRerankToggled, metadata: enabled ? "on" : "off")
+        }
+    }
+
+    /// Looking for the helper checks several places on disk. It is part of the build, so it can't appear or
+    /// go away while the app runs: the answer is worked out once and kept.
+    private static let hasSemanticSearchHelper = ServiceContainer.hasSemanticSearchHelper
+
+    /// Whether this build can run the embedding model (the helper is built only when llama.cpp was).
+    /// The first read in a process touches the disk: on the main thread, await
+    /// `semanticSearchAvailabilityInBuild()` instead.
+    public nonisolated var isSemanticSearchAvailableInBuild: Bool {
+        Self.hasSemanticSearchHelper
+    }
+
+    /// `isSemanticSearchAvailableInBuild`, worked out off the caller's thread.
+    public nonisolated func semanticSearchAvailabilityInBuild() async -> Bool {
+        Self.hasSemanticSearchHelper
+    }
+
+    public nonisolated var isSemanticSearchEnabled: Bool {
+        SemanticSearchSettings.isEnabled
+    }
+
+    /// Turns semantic search on or off. The indexer notices within a few seconds: turning it off frees the
+    /// vectors in memory and stops the model; stored vectors are kept until `removeSemanticIndex()`.
+    /// Setting the position it already has does nothing (and records nothing).
+    public nonisolated func setSemanticSearchEnabled(_ enabled: Bool) {
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        guard defaults.bool(forKey: SemanticSearchSettings.enabledDefaultsKey) != enabled else { return }
+        defaults.set(enabled, forKey: SemanticSearchSettings.enabledDefaultsKey)
+        Task {
+            try? await self.recordMetricEvent(metricType: .semanticSearchToggled, metadata: enabled ? "on" : "off")
+        }
+    }
+
+    /// The position of the screenshots switch. Screenshots are indexed only while semantic search is also on.
+    public nonisolated var isSemanticImagesEnabled: Bool {
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        return defaults.bool(forKey: SemanticSearchSettings.imagesEnabledDefaultsKey)
+    }
+
+    /// Turns embedding of screenshots on or off (it only runs while semantic search itself is on).
+    /// Setting the position it already has does nothing (and records nothing).
+    public nonisolated func setSemanticImagesEnabled(_ enabled: Bool) {
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        guard defaults.bool(forKey: SemanticSearchSettings.imagesEnabledDefaultsKey) != enabled else { return }
+        defaults.set(enabled, forKey: SemanticSearchSettings.imagesEnabledDefaultsKey)
+        Task {
+            try? await self.recordMetricEvent(
+                metricType: .semanticSearchToggled,
+                metadata: enabled ? "images_on" : "images_off"
+            )
+        }
+    }
+
+    /// The models semantic search can download: the text model (always needed) and the image encoder.
+    public enum SemanticModel: String, Sendable {
+        case text
+        case imageEncoder
+
+        var info: ModelManager.ModelInfo {
+            switch self {
+            case .text: return ModelManager.embeddingModel
+            case .imageEncoder: return ModelManager.imageEncoderModel
+            }
+        }
+    }
+
+    public nonisolated func isSemanticModelDownloaded(_ model: SemanticModel = .text) async -> Bool {
+        await services.modelManager.isVerifiedModelDownloaded(model.info)
+    }
+
+    /// Size of a model download for the Settings description, in megabytes as Finder shows them
+    /// (1 MB = 1,000,000 bytes).
+    public nonisolated func semanticModelSizeMB(_ model: SemanticModel = .text) -> Int {
+        model.info.sizeMB
+    }
+
+    /// Downloads a model (once; callers asking for the same model at the same time share one download).
+    /// `progress` is called with 0…1 a few times a second, on any thread.
+    /// Cancelling the calling task throws `CancellationError`, which is not a failure: it is recorded as
+    /// `<model>_cancelled`.
+    public nonisolated func downloadSemanticModel(
+        _ model: SemanticModel = .text,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        do {
+            _ = try await services.modelManager.downloadModel(model.info) { update in
+                progress(update.percentage)
+            }
+            try? await recordMetricEvent(metricType: .semanticModelDownload, metadata: "\(model.rawValue)_succeeded")
+        } catch {
+            let cancelled = ModelManager.isCancellation(error)
+            try? await recordMetricEvent(
+                metricType: .semanticModelDownload,
+                metadata: "\(model.rawValue)_\(cancelled ? "cancelled" : "failed")"
+            )
+            throw cancelled ? CancellationError() : error
+        }
+    }
+
+    private nonisolated func warmSmarterSearchReranker(_ reranker: any TextReranking) async throws {
+        try await withTaskCancellationHandler {
+            _ = try await reranker.scores(query: "prepare local relevance", documents: ["local relevance preparation"])
+            try Task.checkCancellation()
+        } onCancel: { reranker.shutdown() }
+    }
+
+    public nonisolated func prepareSmarterSearchReranker(progress: @escaping @Sendable (Double) -> Void) async throws {
+        if let reranker = await services.textReranker {
+            progress(1)
+            do { try await warmSmarterSearchReranker(reranker) }
+            catch { await services.clearTextReranker(); throw error }
+            return
+        }
+        guard await services.bundledRerankerAvailable() else {
+            throw CocoaError(.executableNotLoadable)
+        }
+        let assets = try ServiceContainer.rerankerAssets()
+        let total = assets.reduce(Int64(0)) { $0 + $1.sizeBytes }
+        var completed: Int64 = 0
+        for asset in assets {
+            let before = completed
+            _ = try await services.modelManager.downloadModel(asset) { update in
+                progress(Double(before + Int64(update.percentage * Double(asset.sizeBytes))) / Double(max(1, total)))
+            }
+            completed += asset.sizeBytes
+            progress(Double(completed) / Double(max(1, total)))
+        }
+        await services.configureBundledTextReranker()
+        guard let reranker = await services.textReranker else { throw CocoaError(.executableNotLoadable) }
+        do { try await warmSmarterSearchReranker(reranker) }
+        catch { await services.clearTextReranker(); throw error }
+    }
+
+    /// Only canonical downloaded model files are removed. External developer runtimes and recordings are kept.
+    public nonisolated func removeSmarterSearchData() async throws {
+        setSemanticRerankEnabled(false)
+        setSemanticImagesEnabled(false)
+        setSemanticSearchEnabled(false)
+        await services.clearTextReranker()
+        try await removeSemanticIndex()
+        for model in [ModelManager.embeddingModel, ModelManager.imageEncoderModel] {
+            if await services.modelManager.getModelStatus(model).isValid { try await services.modelManager.deleteModel(model) }
+        }
+        for asset in try ServiceContainer.rerankerAssets() {
+            if await services.modelManager.getModelStatus(asset).isValid { try await services.modelManager.deleteModel(asset) }
+        }
+        recordSmarterSearchAction("data_removed")
+    }
+
+    private var coverageReadTask: Task<SemanticCoverage, Error>?
+    private var coverageSnapshot: (at: Date, value: SemanticCoverage)?
+    private var lastCoverageIndexState: SemanticIndexStatus.State?
+    private var coverageRevision: UInt64 = 0
+
+    private func cachedSmarterSearchCoverage() async throws -> SemanticCoverage {
+        // Match the shared System Monitor cadence; concurrent callers still join one database read.
+        if let coverageSnapshot, Date().timeIntervalSince(coverageSnapshot.at) < 1 { return coverageSnapshot.value }
+        if let coverageReadTask { return try await coverageReadTask.value }
+        let revision = coverageRevision
+        let task = Task(priority: .utility) { try await self.services.database.semanticCoverage() }
+        coverageReadTask = task
+        defer { if revision == coverageRevision { coverageReadTask = nil } }
+        let value = try await task.value
+        if revision == coverageRevision { coverageSnapshot = (Date(), value) }
+        return value
+    }
+
+    private func invalidateSmarterSearchCoverage() {
+        coverageRevision &+= 1
+        coverageSnapshot = nil
+        coverageReadTask?.cancel()
+        coverageReadTask = nil
+    }
+
+    private func noteCoverageIndexState(_ state: SemanticIndexStatus.State) {
+        if state != lastCoverageIndexState, state == .upToDate || state == .off { coverageSnapshot = nil }
+        lastCoverageIndexState = state
+    }
+
+    public nonisolated func smarterSearchCoverage() async throws -> SemanticCoverage {
+        try await cachedSmarterSearchCoverage()
+    }
+
+    public nonisolated func smarterSearchStorageEstimate() async throws -> SmarterSearchStorageEstimate {
+        let coverage = try await services.database.semanticCoverage()
+        var missing: Int64 = 0
+        for model in [SemanticModel.text, .imageEncoder] {
+            if !(await isSemanticModelDownloaded(model)) { missing += model.info.sizeBytes }
+        }
+        if !(await semanticRerankAvailability()), await services.bundledRerankerAvailable() {
+            for asset in try ServiceContainer.rerankerAssets() {
+                if !(await services.modelManager.getModelStatus(asset).isValid) { missing += asset.sizeBytes }
+            }
+        }
+        let directory = AppPaths.expandedStorageRoot
+        let attributes = try FileManager.default.attributesOfFileSystem(forPath: directory)
+        let free = (attributes[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
+        // Match the Dashboard's recent storage estimate, including durable DB growth.
+        // Both sources perform their I/O asynchronously outside the UI render path.
+        let now = Date()
+        let calendar = Calendar.current
+        let firstDay = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now))!
+        let monthlyRecordingBytes: Int64?
+        do {
+            async let videoBytes = services.storage.getStorageUsedForDateRange(from: firstDay, to: now)
+            async let databaseDays = getDailyDBStorageEstimatedBytes(from: firstDay, to: now)
+            let (videos, database) = try await (videoBytes, databaseDays)
+            let total = videos + database.reduce(Int64(0)) { $0 + $1.value }
+            monthlyRecordingBytes = Int64((Double(total) / 7 * 30).rounded())
+        } catch {
+            monthlyRecordingBytes = nil
+            Log.warning("Unable to estimate existing recording storage growth", category: .app)
+        }
+        return SmarterSearchStorageEstimate(coverage: coverage, missingModelBytes: missing,
+            freeBytes: free, rerankerReady: await services.bundledRerankerAvailable(),
+            bundledRuntimeBytes: await services.bundledRerankerBytes(), monthlyRecordingBytes: monthlyRecordingBytes)
+    }
+
+    public nonisolated func recordSmarterSearchAction(_ action: String) {
+        // Callers supply fixed action names only; no query, title or file-path metadata.
+        Task { try? await self.recordMetricEvent(metricType: .smarterSearchPreparation, metadata: action) }
+    }
+
+    /// Indexing progress, or `.off` before services are up.
+    public nonisolated func semanticSearchStatus() async -> SemanticIndexStatus {
+        guard let indexer = await services.semanticIndexer else {
+            return SemanticIndexStatus(state: .off, embeddedFrames: 0, indexedFrames: 0)
+        }
+        let status = await indexer.status()
+        await noteCoverageIndexState(status.state)
+        return status
+    }
+
+    /// Deletes every stored vector and frees the ones in memory. With semantic search still on, indexing starts over.
+    public nonisolated func removeSemanticIndex() async throws {
+        // Indexing is stopped first and resumed after, so a batch in flight can't write vectors back.
+        let indexer = await services.semanticIndexer
+        await indexer?.stopAndWait()
+        do {
+            try await services.database.deleteAllFrameEmbeddings(kind: nil)
+            await invalidateSmarterSearchCoverage()
+            await services.semanticSearch?.unload()
+            await indexer?.start()
+            try? await recordMetricEvent(metricType: .semanticIndexRemoved, metadata: "succeeded")
+        } catch {
+            await indexer?.start()
+            try? await recordMetricEvent(metricType: .semanticIndexRemoved, metadata: "failed")
+            throw error
+        }
+    }
+
+    /// CLI commands await cold preparation before entering the bounded hybrid retrieval path.
+    public nonisolated func prepareSemanticSearchForCLI() async {
+        await services.prepareSemanticSearchForCLI()
+    }
+
+    /// Loads the vectors and model ahead of UI search.
+    public nonisolated func prepareSemanticSearch() {
+        guard SemanticSearchSettings.isEnabled else { return }
+        Task(priority: .userInitiated) {
+            await services.semanticSearch?.prepareForSearch()
+        }
     }
 
     // MARK: - Frame Retrieval
@@ -3729,6 +4475,63 @@ public actor AppCoordinator {
         return try await adapter.getFramesWithVideoInfo(from: startDate, to: endDate, limit: limit, filters: filters)
     }
 
+    /// Get timeline payloads in a time range with embedded secondary display rows.
+    /// Uses a single denormalized query for native multi-display timelines.
+    /// Get the nearest frame for a specific display at or before a given timestamp.
+    /// Used for PIP carry-forward when a secondary display has no exact frame at the current timestamp.
+    public func getNearestFrame(displayID: UInt32, before timestamp: Date) async throws -> FrameWithVideoInfo? {
+        guard let adapter = await services.dataAdapter else {
+            return nil
+        }
+        return try await adapter.getNearestFrame(displayID: displayID, before: timestamp)
+    }
+
+    /// Get distinct display IDs that have frames in the given time range.
+    /// Used to discover which displays were active for PIP display.
+    public func getDistinctDisplayIDs(from startDate: Date, to endDate: Date) async throws -> [UInt32] {
+        guard let adapter = await services.dataAdapter else {
+            return []
+        }
+        return try await adapter.getDistinctDisplayIDs(from: startDate, to: endDate)
+    }
+
+    /// Get distinct displays in a time range, including persisted display names when available.
+    public func getDistinctDisplaysWithNames(from startDate: Date, to endDate: Date) async throws -> [(displayID: UInt32, displayName: String?)] {
+        guard let adapter = await services.dataAdapter else {
+            return []
+        }
+        return try await adapter.getDistinctDisplaysWithNames(from: startDate, to: endDate)
+    }
+
+    /// Get secondary display payloads for a set of primary frame IDs in one database round-trip.
+    /// Rows are grouped by primary frame ID and ordered by secondary display ID.
+    public func getSecondaryDisplayFrames(forPrimaryFrameIDs primaryFrameIDs: [FrameID]) async throws -> [Int64: [SecondaryDisplayFrameInfo]] {
+        guard let adapter = await services.dataAdapter else {
+            return [:]
+        }
+        return try await adapter.getSecondaryDisplayFrames(forPrimaryFrameIDs: primaryFrameIDs)
+    }
+
+    /// Get persisted display names for known display IDs.
+    public func getDisplayNames(displayIDs: [UInt32]) async throws -> [UInt32: String] {
+        try await services.database.getDisplayNames(displayIDs: displayIDs)
+    }
+
+    /// Get display IDs connected at a specific timestamp based on display_session rows.
+    public func getConnectedDisplayIDs(at timestamp: Date) async throws -> [UInt32] {
+        try await services.database.getConnectedDisplayIDs(at: timestamp)
+    }
+
+
+    public func getTimelineFramesWithSecondaries(from startDate: Date, to endDate: Date, limit: Int = 500, filters: FilterCriteria? = nil) async throws -> [TimelineFramePayload] {
+        guard let adapter = await services.dataAdapter else {
+            let frames = try await getFramesWithVideoInfo(from: startDate, to: endDate, limit: limit, filters: filters)
+            return frames.map { TimelineFramePayload(frame: $0.frame, videoInfo: $0.videoInfo, processingStatus: $0.processingStatus, secondaryFrames: []) }
+        }
+
+        return try await adapter.getTimelineFramesWithSecondaries(from: startDate, to: endDate, limit: limit, filters: filters)
+    }
+
     /// Get the most recent frames across all sources
     /// Returns frames sorted by timestamp descending (newest first)
     public func getMostRecentFrames(limit: Int = 500, filters: FilterCriteria? = nil) async throws -> [FrameReference] {
@@ -3749,6 +4552,16 @@ public actor AppCoordinator {
         }
 
         return try await adapter.getMostRecentFramesWithVideoInfo(limit: limit, filters: filters)
+    }
+
+    /// Get most recent timeline payloads with embedded secondary display rows.
+    public func getMostRecentTimelineFramesWithSecondaries(limit: Int = 500, filters: FilterCriteria? = nil) async throws -> [TimelineFramePayload] {
+        guard let adapter = await services.dataAdapter else {
+            let frames = try await getMostRecentFramesWithVideoInfo(limit: limit, filters: filters)
+            return frames.map { TimelineFramePayload(frame: $0.frame, videoInfo: $0.videoInfo, processingStatus: $0.processingStatus, secondaryFrames: []) }
+        }
+
+        return try await adapter.getMostRecentTimelineFramesWithSecondaries(limit: limit, filters: filters)
     }
 
     /// Get frames before a timestamp (for infinite scroll - loading older frames)
@@ -3773,6 +4586,16 @@ public actor AppCoordinator {
         return try await adapter.getFramesWithVideoInfoBefore(timestamp: timestamp, limit: limit, filters: filters)
     }
 
+    /// Get timeline payloads before a timestamp with embedded secondary display rows.
+    public func getTimelineFramesWithSecondariesBefore(timestamp: Date, limit: Int = 300, filters: FilterCriteria? = nil) async throws -> [TimelineFramePayload] {
+        guard let adapter = await services.dataAdapter else {
+            let frames = try await getFramesWithVideoInfoBefore(timestamp: timestamp, limit: limit, filters: filters)
+            return frames.map { TimelineFramePayload(frame: $0.frame, videoInfo: $0.videoInfo, processingStatus: $0.processingStatus, secondaryFrames: []) }
+        }
+
+        return try await adapter.getTimelineFramesWithSecondariesBefore(timestamp: timestamp, limit: limit, filters: filters)
+    }
+
     /// Get frames after a timestamp (for infinite scroll - loading newer frames)
     /// Returns frames sorted by timestamp ascending (oldest first of the newer batch)
     public func getFramesAfter(timestamp: Date, limit: Int = 300, filters: FilterCriteria? = nil) async throws -> [FrameReference] {
@@ -3793,6 +4616,16 @@ public actor AppCoordinator {
         }
 
         return try await adapter.getFramesWithVideoInfoAfter(timestamp: timestamp, limit: limit, filters: filters)
+    }
+
+    /// Get timeline payloads after a timestamp with embedded secondary display rows.
+    public func getTimelineFramesWithSecondariesAfter(timestamp: Date, limit: Int = 300, filters: FilterCriteria? = nil) async throws -> [TimelineFramePayload] {
+        guard let adapter = await services.dataAdapter else {
+            let frames = try await getFramesWithVideoInfoAfter(timestamp: timestamp, limit: limit, filters: filters)
+            return frames.map { TimelineFramePayload(frame: $0.frame, videoInfo: $0.videoInfo, processingStatus: $0.processingStatus, secondaryFrames: []) }
+        }
+
+        return try await adapter.getTimelineFramesWithSecondariesAfter(timestamp: timestamp, limit: limit, filters: filters)
     }
 
     /// Get the timestamp of the most recent frame across all sources
@@ -5110,7 +5943,8 @@ public actor AppCoordinator {
             isRunning: isRunning,
             framesProcessed: totalFramesProcessed,
             errors: totalErrors,
-            startTime: pipelineStartTime
+            startTime: pipelineStartTime,
+            isInterrupted: statusHolder.status.isInterrupted
         )
     }
 
@@ -5443,7 +6277,7 @@ public actor AppCoordinator {
     }
 
     private static func isInPageURLCollectionEnabled() -> Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         guard defaults.object(forKey: inPageURLCollectionExperimentalKey) != nil else {
             return false
         }
@@ -5451,7 +6285,7 @@ public actor AppCoordinator {
     }
 
     private static func isMousePositionCollectionEnabled() -> Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         guard defaults.object(forKey: captureMousePositionKey) != nil else {
             return true
         }
@@ -5460,6 +6294,10 @@ public actor AppCoordinator {
 
     private static func globalMousePosition(in frame: CapturedFrame) -> PendingInPageURLMetadataPoint? {
         guard frame.width > 0, frame.height > 0 else { return nil }
+        if let capturedPosition = frame.metadata.mousePosition {
+            return PendingInPageURLMetadataPoint(x: roundedMetadataCoordinate(capturedPosition.x),
+                                                 y: roundedMetadataCoordinate(capturedPosition.y))
+        }
 
         guard let event = CGEvent(source: nil) else { return nil }
         let location = event.location
@@ -6021,6 +6859,7 @@ public struct PipelineStatus: Sendable {
     public let framesProcessed: Int
     public let errors: Int
     public let startTime: Date?
+    public var isInterrupted: Bool = false
 }
 
 public struct CleanupResult: Sendable {
@@ -6191,5 +7030,16 @@ private final class MigrationProgressDelegate: MigrationDelegate, @unchecked Sen
 
     func migrationDidFail(error: Error) {
         Log.error("[Migration] Failed", category: .app, error: error)
+    }
+}
+
+// Only the unfolding stream consumer calls next; no producer/prefetch task
+// accesses this iterator. AsyncStream requires the unfolding closure to be Sendable.
+private final class CaptureFrameStreamIterator: @unchecked Sendable {
+    private var iterator: AsyncStream<CapturedFrame>.Iterator
+    init(stream: AsyncStream<CapturedFrame>) { iterator = stream.makeAsyncIterator() }
+    func next() async -> CaptureStreamEvent? {
+        guard let frame = await iterator.next() else { return nil }
+        return .frame(frame)
     }
 }

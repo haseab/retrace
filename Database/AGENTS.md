@@ -34,13 +34,16 @@ Database/
 │   ├── V17_FrameCaptureTrigger.swift
 │   ├── V18_DailyMetricsRecencyIndex.swift
 │   ├── V19_FrameEncodedAt.swift
-│   └── V20_PartialProcessingStatusIndex.swift # Exclude OCR-completed frames from status index
-├── Queries/
+│   ├── V20_PartialProcessingStatusIndex.swift # Exclude OCR-completed frames from status index
+│   ├── V21_MultiDisplaySupport.swift # Display metadata and frame focus
+│   └── V22_FrameEmbeddings.swift # Semantic vectors, cleanup triggers and legacy Dev index repair
+├── Queries/                  # Includes DisplayQueries.swift and FrameOCRRegionQueries.swift
 │   ├── FrameQueries.swift     # Frame CRUD operations
 │   ├── SegmentQueries.swift   # Segment CRUD operations
 │   ├── DailyMetricsQueries.swift # Metric events and local-day counts, with optional exact timestamp bounds
-│   └── DocumentQueries.swift  # Document/FTS operations
-└── Tests/
+│   ├── DocumentQueries.swift  # Document/FTS operations
+│   └── EmbeddingQueries.swift # Indexer cursors, guarded vector writes, reads and deletes
+└── Tests/                    # Real SQLite production V21 and legacy embedding V20 upgrade coverage
     ├── AsyncQueuePipelineTests.swift
     ├── RetentionVideoDeletionTests.swift # Real migrated SQLite retention guards and injected failure
     ├── DatabaseManagerTests.swift
@@ -50,6 +53,8 @@ Database/
     ├── ProcessingQueueBatchTests.swift # Atomic backlog enqueue, statement reuse and eligibility checks
     ├── FrameBatchDeletionTests.swift # Batched retention deletion, real SQLite/FTS, rollback and shared documents
     ├── FTSManagerTests.swift
+    ├── FrameEmbeddingTests.swift # V22 migration, indexer cursors, guarded writes and cleanup triggers (real SQLite)
+    ├── FrameEmbeddingLoadBenchmarks.swift # Opt-in: time to read N stored vectors into memory
     ├── IntegrationTests.swift
     ├── OCRPipelineTests.swift
     ├── QueryBuilderTests.swift
@@ -68,6 +73,11 @@ Database/
 - Full-text search queries
 - Match counting
 - Index maintenance
+
+### 3. `EmbeddingStoreProtocol` (from `Shared/Protocols/SemanticSearchProtocol.swift`)
+- Storage for semantic search vectors in the `frame_embedding` table (V22)
+- `DatabaseManager` conforms in `Queries/EmbeddingQueries.swift`
+- A vector is written only if its frame still has the document and text it was made from; a screenshot vector also needs the frame's pixels to be final
 
 ## Schema Design
 
@@ -487,6 +497,7 @@ Existing databases upgrade forward in migration order. Recent frame-pipeline mig
 - V17: `capture_trigger`
 - V18: `daily_metrics` recency index
 - V19: `encodedAt`
+- V22: `frame_embedding` table + cleanup triggers
 
 New installations get the current schema plus all migrations applied during initialization.
 
@@ -652,6 +663,14 @@ With junction tables and proper indexes:
 
 Trade-off: Slightly more complex writes (populate junction tables + text regions), but **massive** read speedups and professional UI.
 
+Local text reranking records `semantic_search_rerank` daily metrics with model,
+candidate count, outcome and elapsed milliseconds, and `semantic_search_rerank_toggled`
+with on/off only. Query text, OCR, frame identifiers and paths are not recorded.
+
+EmbeddingQueries.semanticCoverage aggregates current eligible documents and separates vector, skipped and waiting counts for storage estimation and System Monitor. Daily metrics include fixed Smarter Search preparation actions.
+
+Reranking metrics also distinguish presentation, refinement and scoring stages, with fixed skip/cancellation/timeout reasons. Diagnostic metadata still excludes query text, OCR and frame identifiers.
+
 ## Stored keyword protection mode
 
 The existing `node.encryptedText` column stores either the reversible protected-text payload or the exact non-recoverable marker `rtx-permanent-v1`. Permanent markers keep nodes masked and discoverable for rewrite scheduling, but must be excluded from missing-master-key recovery checks. Propagate mode into `PendingNodeRedactionJob` and `SegmentRedactionTarget`; no schema migration is needed. Active query files use the declared SQLCipher module, avoiding mixed system SQLite/SQLCipher headers.
@@ -678,3 +697,11 @@ V20 replaces `idx_frame_processing_status` with `ON frame(processingStatus) WHER
 - Bind temporary Swift/Foundation text using `SQLITE_TRANSIENT` (the destructor sentinel `unsafeBitCast(-1, to: sqlite3_destructor_type.self)`). SQLite must own a copy until the statement is finalized or rebound.
 - Core frame/video/app and DatabaseManager SELECTs use `SQLiteReadStep.next`. Only `SQLITE_DONE` means no more rows; other errors must propagate rather than returning missing/empty/partial data.
 - Retry a busy/locked read once, only before its first row, using the existing connection timeout. Never retry interruption, I/O/corruption errors, writes, or restart a result set after rows have been returned.
+
+Capture-time AX: `Queries/AccessibilitySnapshotQueries.swift` owns the idempotent auxiliary table/cleanup triggers (independent of numbered migrations to coexist with encryption V21). Atomic native-frame insertion stores bounded JSON snapshots under the enclosing database encryption policy, with no separate encryption or Keychain access. Missing/encoding-failure states contain no text; legacy encrypted or malformed payloads fall back to ordinary OCR. Completion/failure/redaction staging clears payload in the same status update; delete triggers clean references with foreign keys on or off. `Tests/AccessibilitySnapshotTests.swift` covers bounded JSON round trips, legacy unreadable payloads, and real database lifecycle/failure cases.
+
+### OCR window geometry
+
+`Queries/FrameOCRRegionQueries.swift` owns the idempotent `frame_ocr_regions` auxiliary table (16 KiB/16-window bound, version 2 envelope) and explicit delete trigger. Native frame, AX reference, and OCR geometry inserts commit atomically. Geometry survives OCR completion for deterministic replay, but is deleted with its frame even when foreign keys are disabled. Absent/malformed geometry and the old fragment-array format use legacy OCR; an empty versioned window list means no eligible application windows. Ordered overlapping bounds round-trip without losing ownership order. `Tests/FrameOCRRegionTests.swift` exercises real SQLite round trips and deletion. `window_ocr` daily metrics contain aggregate counts/timing only.
+
+V22 creates embeddings after production V20/V21. Its idempotent DDL retains existing Dev vectors, and repairs the recognizable full processing-status index left by unreleased embedding-V20 databases. Upgrade tests cover production V21, legacy embedding V20, preserved history/vectors and repeat application.

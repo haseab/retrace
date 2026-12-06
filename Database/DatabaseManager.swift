@@ -469,6 +469,8 @@ public actor DatabaseManager: DatabaseProtocol {
         Log.debug("[DatabaseManager] Running migrations...", category: .database)
         let migrationRunner = MigrationRunner(db: db!)
         try await migrationRunner.runMigrations()
+        try AccessibilitySnapshotQueries.ensureSchema(db: db!)
+        try FrameOCRRegionQueries.ensureSchema(db: db!)
         Log.debug("[DatabaseManager] Migrations complete", category: .database)
 
         try FrameQueries.ensureInPageURLSchema(db: db!)
@@ -605,6 +607,46 @@ public actor DatabaseManager: DatabaseProtocol {
         }
     }
 
+    public func insertFrame(_ frame: FrameReference, accessibilitySnapshot: AccessibilitySnapshot?) async throws -> Int64 {
+        try withTracedDatabaseOperation("insert_frame_with_ax") { db in
+            try AccessibilitySnapshotQueries.execute(db, "BEGIN IMMEDIATE;")
+            do {
+                let id = try FrameQueries.insert(db: db, frame: frame)
+                try AccessibilitySnapshotQueries.insert(db: db, frameID: id, snapshot: accessibilitySnapshot)
+                try FrameOCRRegionQueries.insert(db: db, frameID: id, regions: frame.metadata.ocrRegions)
+                try AccessibilitySnapshotQueries.execute(db, "COMMIT;")
+                return id
+            } catch {
+                try? AccessibilitySnapshotQueries.execute(db, "ROLLBACK;")
+                throw error
+            }
+        }
+    }
+
+    public func hasFramesAwaitingOCR() async throws -> Bool {
+        try withTracedDatabaseOperation("has_pending_ocr") { db in
+            let sql = "SELECT 1 FROM frame WHERE processingStatus != 2 AND processingStatus IN (0,1) LIMIT 1;"
+            var statement: OpaquePointer?
+            defer { sqlite3_finalize(statement) }
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                throw DatabaseError.queryFailed(query: sql, underlying: "Pending OCR lookup failed")
+            }
+            return try SQLiteReadStep.next(statement) == SQLITE_ROW
+        }
+    }
+
+    public func getFrameOCRRegions(frameID: Int64) async throws -> [CGRect]? {
+        try withTracedDatabaseOperation("get_frame_ocr_regions") { db in
+            try FrameOCRRegionQueries.load(db: db, frameID: frameID)
+        }
+    }
+
+    public func getAccessibilitySnapshot(frameID: Int64) async throws -> AccessibilitySnapshot? {
+        try withTracedDatabaseOperation("get_frame_ax") { db in
+            try AccessibilitySnapshotQueries.load(db: db, frameID: frameID)
+        }
+    }
+
     public func getFrame(id: FrameID) async throws -> FrameReference? {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
@@ -634,6 +676,65 @@ public actor DatabaseManager: DatabaseProtocol {
         try withTracedDatabaseOperation("get_most_recent_frames") { db in
             try FrameQueries.getMostRecent(db: db, limit: limit)
         }
+    }
+
+    // MARK: - Display Metadata
+
+    public func upsertDisplayName(displayID: UInt32, name: String, seenAt: Date) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try DisplayQueries.upsertName(db: db, displayID: displayID, name: name, seenAt: seenAt)
+    }
+
+    public func getDisplayNames(displayIDs: [UInt32]) async throws -> [UInt32: String] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try DisplayQueries.getNames(db: db, displayIDs: displayIDs)
+    }
+
+    /// Open a display session segment if one is not already open for this display.
+    /// - Returns: true when a new segment row is inserted.
+    public func openDisplaySegment(displayID: UInt32, connectedAt: Date) async throws -> Bool {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try DisplayQueries.openSegment(db: db, displayID: displayID, connectedAt: connectedAt)
+    }
+
+    /// Close any currently open display segment for a display.
+    /// - Returns: true when an open segment row is closed.
+    public func closeOpenDisplaySegment(displayID: UInt32, disconnectedAt: Date) async throws -> Bool {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try DisplayQueries.closeOpenSegment(db: db, displayID: displayID, disconnectedAt: disconnectedAt)
+    }
+
+    /// Close all currently open display segments.
+    /// - Returns: number of segments closed.
+    public func closeAllOpenDisplaySegments(disconnectedAt: Date) async throws -> Int {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try DisplayQueries.closeAllOpenSegments(db: db, disconnectedAt: disconnectedAt)
+    }
+
+    /// Get display IDs that are connected at a specific timestamp.
+    public func getConnectedDisplayIDs(at timestamp: Date) async throws -> [UInt32] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try DisplayQueries.getConnectedDisplayIDs(db: db, at: timestamp)
+    }
+
+    /// Get display IDs with currently open display segments.
+    public func getOpenDisplaySegmentIDs() async throws -> [UInt32] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try DisplayQueries.getOpenDisplaySegmentIDs(db: db)
     }
 
     // MARK: - Optimized Frame Queries with Video Info (Rewind-inspired)
@@ -889,11 +990,11 @@ public actor DatabaseManager: DatabaseProtocol {
 
     // MARK: - Video Segment Operations (Video Files)
 
-    public func insertVideoSegment(_ segment: VideoSegment) async throws -> Int64 {
+    public func insertVideoSegment(_ segment: VideoSegment, displayID: UInt32 = 0) async throws -> Int64 {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
-        return try SegmentQueries.insert(db: db, segment: segment)
+        return try SegmentQueries.insert(db: db, segment: segment, displayID: displayID)
     }
 
     public func updateVideoSegment(id: Int64, width: Int, height: Int, fileSize: Int64) async throws {
@@ -960,6 +1061,13 @@ public actor DatabaseManager: DatabaseProtocol {
         return try SegmentQueries.getUnfinalisedByResolution(db: db, width: width, height: height)
     }
 
+    public func getUnfinalisedVideoByDisplayAndResolution(displayID: UInt32, width: Int, height: Int) async throws -> UnfinalisedVideo? {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SegmentQueries.getUnfinalisedByDisplayAndResolution(db: db, displayID: displayID, width: width, height: height)
+    }
+
     public func getAllUnfinalisedVideos() async throws -> [UnfinalisedVideo] {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
@@ -1001,6 +1109,9 @@ public actor DatabaseManager: DatabaseProtocol {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
         try DocumentQueries.update(db: db, id: id, content: content)
+        // A semantic search vector made from the old text must not outlive it. Replacing a document deletes its
+        // vectors through a trigger; an update in place has to say so itself.
+        try EmbeddingQueries.requeue(db: db, docID: id)
     }
 
     public func deleteDocument(id: Int64) async throws {
@@ -3750,7 +3861,7 @@ public actor DatabaseManager: DatabaseProtocol {
 
         // Check if encryption is enabled in UserDefaults
         // Default to false (disabled) - user must explicitly enable it during onboarding
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let encryptionEnabled = defaults.object(forKey: "encryptionEnabled") as? Bool ?? false
 
         // For unencrypted databases, simply don't set any PRAGMA key.

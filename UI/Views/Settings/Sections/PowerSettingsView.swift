@@ -21,6 +21,12 @@ extension SettingsView {
                 .frame(height: 0)
                 .id(Self.powerOCRCardAnchorID)
             ocrProcessingCard
+            if smarterSearchEnabled {
+                ModernSettingsCard(title: "Smarter Search preparation", icon: "sparkle.magnifyingglass") {
+                    Text("The OCR controls above also govern embedding preparation: pausing OCR pauses embeddings, plugged-in-only queues both on battery, and Low Power Mode delays both when selected. Efficiency and Light processing levels also add pauses between embedding batches. Existing indexed search remains available while preparation is paused.")
+                        .font(.retraceCaption2).foregroundColor(.retraceSecondary)
+                }
+            }
 
             appFilterCard
 
@@ -81,11 +87,11 @@ extension SettingsView {
 
     @ViewBuilder
     var ocrProcessingCard: some View {
-        ModernSettingsCard(title: "OCR Processing", icon: "text.viewfinder") {
+        ModernSettingsCard(title: smarterSearchEnabled ? "Background Processing" : "OCR Processing", icon: "text.viewfinder") {
                 VStack(spacing: 16) {
                     ModernToggleRow(
-                        title: "Pause OCR",
-                        subtitle: "Stop OCR for now; captured frames will be processed when resumed",
+                        title: smarterSearchEnabled ? "Pause OCR and embeddings" : "Pause OCR",
+                        subtitle: smarterSearchEnabled ? "Delay text extraction and Smarter Search preparation; recording and indexed search continue" : "Stop OCR for now; captured frames will be processed when resumed",
                         isOn: Binding(
                             get: { !ocrEnabled },
                             set: { shouldPause in
@@ -128,7 +134,7 @@ extension SettingsView {
 
                         ModernToggleRow(
                             title: "Process only when plugged in",
-                            subtitle: "Queue OCR on battery, process when connected to power",
+                            subtitle: smarterSearchEnabled ? "Queue OCR and embeddings on battery; prepare when connected to power" : "Queue OCR on battery, process when connected to power",
                             isOn: $ocrOnlyWhenPluggedIn
                         )
                         .onChange(of: ocrOnlyWhenPluggedIn) { _ in
@@ -137,7 +143,7 @@ extension SettingsView {
 
                         ModernToggleRow(
                             title: "Pause in Low Power Mode",
-                            subtitle: "Queue OCR while macOS Low Power Mode is enabled",
+                            subtitle: smarterSearchEnabled ? "Delay OCR and embeddings while macOS Low Power Mode is enabled" : "Queue OCR while macOS Low Power Mode is enabled",
                             isOn: $ocrPauseInLowPowerMode
                         )
                         .onChange(of: ocrPauseInLowPowerMode) { _ in

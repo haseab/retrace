@@ -16,6 +16,8 @@ UI/
 │   ├── SafariInPageURLToggle.imageset/ # Safari screenshot: enable Allow JavaScript from Apple Events
 │   └── SafariInPageURLAllow.imageset/  # Safari screenshot: confirmation dialog with Allow button
 ├── Views/
+│   ├── FullscreenTimeline/
+│   │   └── PIPThumbnailView.swift      # Secondary-display thumbnail swap UI
 │   ├── Timeline/
 │   │   ├── TimelineView.swift           # Main timeline scrubber
 │   │   ├── TimelineBar.swift            # Horizontal scrollable bar
@@ -32,7 +34,7 @@ UI/
 │   │   ├── DashboardView.swift          # Main dashboard
 │   │   ├── DashboardWindowController.swift # Dashboard window lifecycle
 │   │   ├── ChangelogView.swift          # Appcast-powered release notes view
-│   │   ├── AppUsageListView.swift       # App, website, and window usage breakdown
+│   │   ├── AppUsageListView.swift       # App, website, and window usage breakdown with automatic hyphen-prefix groups using the website/domain row hierarchy
 │   │   ├── DashboardUsageActions.swift # Native usage context menus, exact grouping targets, and bulk hide/delete confirmations
 │   │   ├── AppUsageHardDriveView.swift  # App usage treemap
 │   │   ├── AppSessionsDetailView.swift # App/window session details
@@ -88,6 +90,8 @@ UI/
 │           ├── TagManagementSettingsView.swift
 │           ├── AdvancedSettingsActions.swift # CLI installation controls and background launcher operations
 │           ├── AdvancedSettingsView.swift
+│           ├── SemanticSearchSettingsView.swift # Semantic Search card (Advanced tab + settings search); observes the shared SemanticSearchSettingsModel
+│           ├── SmarterSearchViews.swift # Consent sheet, model details, announcement and System Monitor card
 │           ├── SettingsFeedbackActions.swift
 │           ├── SettingsUtilityActions.swift
 │           └── SettingsLaunchAndResetActions.swift
@@ -101,6 +105,7 @@ UI/
 │   ├── CapturedURLPolicy.swift # HTTP(S)-only captured-link dispatch validation
 │   ├── MasterKeyRedactionFlowCoordinator.swift # Shared missing-master-key prompt/recovery coordinator
 │   ├── BoundingBoxOverlay.swift         # Text region highlighting
+│   ├── WatchdogRecoveryState.swift      # Synchronous expected-exit guard shared with watchdog recovery
 │   ├── CrashRecoveryManager.swift       # App-side SMAppService/XPC lifecycle manager
 │   ├── SessionTimeline.swift            # App session visualization
 │   ├── DeeplinkHandler.swift            # Search, timeline, and exact dashboard date/time URL routing
@@ -144,7 +149,8 @@ UI/
 │       ├── PrivacySettingsViewModel.swift
 │       ├── PowerSettingsViewModel.swift
 │       ├── TagsSettingsViewModel.swift
-│       └── AdvancedSettingsViewModel.swift
+│       ├── AdvancedSettingsViewModel.swift
+│       └── SemanticSearchSettingsModel.swift # One per AppCoordinator, outlives the card: switches, download-then-enable, reset, status polling pace
 └── Tests/
     ├── Support/PreviewCacheMaintenanceTests.swift # Real-image/disk cleanup, invalidation, accounting, crop identity and queue-budget regressions
     ├── BuildInfoAndUpdaterTests.swift    # Build metadata formatting + updater version fallback tests
@@ -162,6 +168,7 @@ UI/
     ├── SearchViewModelAvailableAppsTests.swift # Search app-list merge/deduplication coverage
     ├── SpotlightSearchOverlayRecentEntryAppMapTests.swift # Recent entry app-name map deduplication coverage
     ├── Search/SearchPaginationCancellationTests.swift # Search stale-pagination cancellation coverage on mode/sort changes
+    ├── Search/SearchLoadMoreDeduplicationTests.swift # A later page repeating frames already shown: no repeats, no stalled scrolling
     ├── DashboardAppUsageDateRangeTests.swift # Dashboard date/time range normalization and cache coverage
     ├── DashboardRevealSchedulerTests.swift # Activation/URL ordering, cancellation, and later Dock reopen coverage
     ├── DateRangePresetShortcutTests.swift # Date/time parsing, round-trip formatting, full-day bounds, and preset shortcuts
@@ -173,6 +180,7 @@ UI/
     ├── MenuBar/                          # Menu bar interaction tests
     ├── Search/                           # Search/deeplink/overlay XCTestCase files
     ├── Settings/                         # Settings-focused XCTestCase files, including shell/view-model coverage
+    │   └── SemanticSearchSettingsModelTests.swift # Download-then-enable without a card, stop/reset, metrics-neutral reset, status polling pace
     ├── Support/                          # Shared XCTest helpers and support-only tests
     │   └── FocusableTextInputSupportTests.swift # Borderless text-input keyboard shortcut, right-click deferral, and menu-filter coverage
     ├── SystemMonitor/                    # System monitor XCTestCase files
@@ -655,6 +663,7 @@ struct BoundingBoxOverlay: View {
 |----------|--------|
 | `Cmd+Shift+T` | Open Timeline |
 | `Cmd+F` | Open Search |
+| `Cmd+Shift+O` | Scan text in the current timeline frame |
 | `Cmd+,` | Open Settings |
 | `/` | Focus search bar |
 | `←/→` | Previous/Next frame |
@@ -761,13 +770,36 @@ You depend on:
 
 Focus on getting the timeline + search working first before polishing dashboard/settings.
 
+The Semantic Search card includes optional Ettin 68M relevance reranking after
+a verified runtime is configured. Its switch is shared through
+`SemanticSearchSettingsModel`, disabled until semantic search and model availability
+are ready, and reports user changes through the coordinator daily metrics.
+
+UI/Views/Settings/Sections/SmarterSearchViews.swift contains the shared opt-in confirmation, model details, blue Dashboard announcement, and native System Monitor preparation card. The shared settings model owns consent, storage estimates and pause state. Power Settings couples embedding scheduling to the existing OCR controls when enabled.
+Closing the Smart Search confirmation (X or Escape) leaves the announcement visible. Only the announcement's own X persists dismissal; Settings can still reopen setup.
+The opt-in `SemanticSearchSettingsModelTests.testInteractiveSmarterSearchPreview` hosts the native components in an isolated XCTest window with sample history and mocked downloads. It does not initialize production services. Computer-use verification still requires actual observed interaction evidence; creating this window alone is not a visual pass.
+
+Dashboard observes the shared Smart Search preparation state while visible. Its active status hint opens System Monitor at the stable Smarter Search progress anchor. Model download rows retain verified completion across stage changes and pauses; progress navigation records the fixed `progress_opened` daily-metrics action.
+
+Smarter Search monitors refresh on OCRPowerSettingsNotification.didApply, so power-setting changes do not wait for the paused-card polling interval.
+
+Native Settings commands route to the dashboard settings page through LaunchMenuRouting. The Settings scene uses NativeSettingsRouteView to close and redirect restored or externally opened native windows; it must never contain an empty placeholder. UI/Tests/Settings/NativeSettingsRoutingTests.swift exercises the real AppKit window close and coalesced navigation behavior.
+
+System Monitor owns the one-second Smarter Search refresh while visible. Shared settings-model reads join one in-flight task, and only monitor ticks update activity counts, accumulated into 30 one-minute bars like OCR; Dashboard/Settings polling resumes when the monitor closes. Coverage cache freshness matches the monitor cadence.
+
+Smarter Search renders minute activity with the same ActivityBarChart used by OCR and encoding, including empty bars, time axis, scaling and hover details. Its dated history is provided by the shared settings model.
+
+Search refinement is cancelled by explicit navigation, selection, dismissal or a new query, never by passive result-area hover. Existing local reranking metrics distinguish presentation requests, publication and discard from backend scoring outcomes.
+
+SearchFilterBar exposes a per-window Text reranking on/off chip in Relevance order. Switching cancels pending refinement and re-runs retrieval to restore the original hybrid order when off. Global consent/settings still apply; local control changes use fixed semantic_search_rerank control metrics.
+
 ## Privacy controls
 
 - Phrase Level Redaction offers Scramble (default) and Permanently redact. Permanent mode requires no master key; switching an enabled feature back to scrambling without a key disables it and starts the existing key-setup flow.
 - The method selection emits `phrase_level_redaction_mode_updated` with `{mode, source}`; never include keyword contents.
 - Permanent-node tooltips are noninteractive and say “Permanently redacted”; reveal and clipboard paths must never recover their removed text or pixels.
 - Feedback log readers accept only the privacy-safe logger format and strip its format marker before normal grouping. All legacy file lines, including error and grouped channels, are excluded.
-- While keyword protection is enabled, timeline/search disk previews are bypassed. Completed rewrites invalidate preview images without resetting timeline filters or search queries.
+- Timeline still previews remain available while keyword protection is enabled so unencoded frames can display their captured image. These temporary stills may precede OCR redaction. Search disk previews remain bypassed while keyword protection is enabled. Completed rewrites invalidate preview images without resetting timeline filters or search queries.
 
 - Visible search cards reload thumbnails with a generation-keyed task after rewrite invalidation; keep card identity stable.
 
@@ -775,10 +807,45 @@ Focus on getting the timeline + search working first before polishing dashboard/
 
 ## Preview cache I/O and budgets
 
-Timeline index touches do not rescan sizes. JPEG NSCache entries have compressed-byte costs (64 MiB cost limit). Search LRU costs use decoded representation estimates (32 MiB, 60 entries); no CGImage decode is forced for accounting. Cache disk operations go through the shared FIFO utility worker; a brief admission lock only bounds pending memory. Coalesce thumbnail trim scans (burst debounce, 60-second minimum interval), batch deletions, and prune by request-time cutoff so new files survive delayed cleanup. Invalidation epochs and main-actor generations prevent stale completions from restoring cleared previews. Search keys use render identity and a persisted revision, with highlighted geometry kept distinct. Changing the rendering algorithm must advance the key format version. Keyword privacy bypasses and redaction purge paths remain mandatory.
+Timeline index touches do not rescan sizes. JPEG NSCache entries have compressed-byte costs (64 MiB cost limit). Search LRU costs use decoded representation estimates (32 MiB, 60 entries); no CGImage decode is forced for accounting. Cache disk operations go through the shared FIFO utility worker; a brief admission lock only bounds pending memory. Coalesce thumbnail trim scans (burst debounce, 60-second minimum interval), batch deletions, and prune by request-time cutoff so new files survive delayed cleanup. Invalidation epochs and main-actor generations prevent stale completions from restoring cleared previews. Search keys use render identity and a persisted revision, with highlighted geometry kept distinct. Changing the rendering algorithm must advance the key format version. The search keyword privacy bypass and redaction purge paths remain mandatory; timeline still caching must remain available while video encodes.
 
 ### Captured link policy
 
 - `UI/Components/CapturedURLPolicy.swift` allows HTTP(S) URLs with a host for captured browser/OCR links. Apply it before NSWorkspace/browser lookup in every captured-link open path. Existing comment-authored links are outside this policy. `HyperlinkResolutionTests` covers allowed and rejected schemes.
 
 - PreviewCacheEntryEpochs in PreviewCacheMaintenance.swift isolates frame eviction from unrelated reads/writes. Release read-miss epochs after all overlapping operations finish; keep whole-cache invalidation for clear/redaction.
+
+Bundled development runs use `AppPaths` to isolate settings, library, Keychain service, logs, preview caches and instance locks for `io.retrace.app.dev`. Never launch a dev build against hardcoded production domains. The production crash-recovery launch agent stays disarmed in the dev app; debugging one app must not manage the other app’s helper.
+
+- `Tests/QuitRecoveryTests.swift` covers intentional quit cancellation of pending watchdog recovery.
+
+### On-demand timeline OCR
+
+The timeline's Scan Text button and Cmd+Shift+O run session-only Vision OCR for native,
+imported, and live images. The button displays scanning, success, no-text, failure/retry,
+and protected-frame states. Historical scans check saved redaction metadata first;
+protected frames retain their existing overlays. Saved OCR and search indexes are unchanged.
+Navigation, a new live screenshot, and closing the timeline invalidate pending results.
+`timeline_text_scan` records entry/outcome without recognized text; manual OCR latency uses
+`timeline.manual_ocr.total_ms`.
+
+Manual scans recheck saved protection before publishing, wait for native privacy processing when enabled, and are invalidated by redaction-completion notifications. Fresh OCR outlines use the same zoom and pan transform as the frame.
+
+Persisted native deletion intent broadcasts `FrameDeletionNotification.didDelete` on
+MainActor, scoped to the coordinator. Open timelines remove affected union-tape frames,
+invalidate pinned/PIP and image/overlay work, and refill without resetting filters.
+Invalidate generations before reloading so stale asynchronous results cannot restore
+removed content. This notification precedes potentially deferred video rewrites.
+
+### Timeline quick filters
+
+The tape context menu's Filter submenu offers App (Option+F), URL (Option+U), and
+Window Title (Option+W). Menu actions use the clicked frame; shortcuts use the
+playhead frame. App, URL, and Window Title are independent toggles: enabling one
+preserves the others and advanced filters; repeating it removes only that category.
+Missing metadata disables inactive rows; active filters can be removed even with no
+current frame. Checkmarks and a persistent label show all active types.
+Filter reloads coalesce and reject superseded results. URL/title actions use quoted literal phrases
+through the advanced metadata filter path and existing timeline-filter daily metrics.
+Quick-filter shortcuts defer to focused text editors and are consumed by the timeline
+panel before native key-equivalent handling.

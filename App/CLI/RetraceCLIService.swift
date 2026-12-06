@@ -296,6 +296,9 @@ public actor RetraceCLIService {
             sortOrder: sortConfiguration.sortOrder
         )
 
+        // Unlike the UI, a terminal command has no search-open event to warm the model.
+        // Await preparation so the first command can include meaning matches.
+        await coordinator.prepareSemanticSearchForCLI()
         let searchResults = try await coordinator.search(query: searchQuery)
 
         try? await coordinator.recordMetricEvent(

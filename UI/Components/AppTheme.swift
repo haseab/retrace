@@ -328,7 +328,7 @@ public class AppIconColorCache {
 /// Persists per-tag colors selected by users in Settings.
 /// Colors are keyed by tag ID and fall back to a deterministic color when unset.
 public enum TagColorStore {
-    private static let defaults: UserDefaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+    private static let defaults: UserDefaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
     private static let storageKey = "tagColorsByID"
     private static let lock = NSLock()
     private static var cachedHexByTagID: [Int64: String] = [:]
@@ -593,7 +593,7 @@ public enum RetraceFont {
     private static let fontStyleKey = "retraceFontStyle"
 
     /// Shared UserDefaults store (same as Settings uses)
-    private static let settingsStore = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+    private static let settingsStore = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
     /// The current font style (persisted in UserDefaults)
     public static var currentStyle: RetraceFontStyle {
@@ -1354,6 +1354,7 @@ public struct RetraceMenuButton: View {
     let title: String
     var shortcut: String? = nil
     var showChevron: Bool = false
+    var isSelected: Bool = false
     var isDestructive: Bool = false
     var isDisabled: Bool = false
     var onHoverChanged: ((Bool) -> Void)? = nil
@@ -1366,6 +1367,7 @@ public struct RetraceMenuButton: View {
         title: String,
         shortcut: String? = nil,
         showChevron: Bool = false,
+        isSelected: Bool = false,
         isDestructive: Bool = false,
         isDisabled: Bool = false,
         onHoverChanged: ((Bool) -> Void)? = nil,
@@ -1375,6 +1377,7 @@ public struct RetraceMenuButton: View {
         self.title = title
         self.shortcut = shortcut
         self.showChevron = showChevron
+        self.isSelected = isSelected
         self.isDestructive = isDestructive
         self.isDisabled = isDisabled
         self.onHoverChanged = onHoverChanged
@@ -1384,7 +1387,7 @@ public struct RetraceMenuButton: View {
     public var body: some View {
         Button(action: action) {
             HStack(spacing: RetraceMenuStyle.iconTextSpacing) {
-                Image(systemName: icon)
+                Image(systemName: isSelected ? "checkmark" : icon)
                     .font(.system(size: RetraceMenuStyle.iconSize, weight: RetraceMenuStyle.fontWeight))
                     .foregroundColor(foregroundColor)
                     .frame(width: RetraceMenuStyle.iconFrameWidth)
@@ -1423,6 +1426,7 @@ public struct RetraceMenuButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityValue(isSelected ? "Applied" : "")
         .disabled(isDisabled)
         .onHover { hovering in
             withAnimation(.easeOut(duration: RetraceMenuStyle.hoverAnimationDuration)) {
@@ -1453,7 +1457,7 @@ public struct RetraceMenuButton: View {
 }
 
 /// Shared UserDefaults store for accessing settings
-private let menuContainerSettingsStore = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+private let menuContainerSettingsStore = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
 /// Standardized menu container modifier
 /// Applies consistent background, border, and shadow to any menu/popover content

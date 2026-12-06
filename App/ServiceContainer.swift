@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import os
 import Shared
 import Database
 import Storage
@@ -11,6 +13,7 @@ import SQLCipher
 /// Dependency injection container for all app services
 /// Owner: APP integration
 public actor ServiceContainer {
+    private var cachedRerankerRuntimeBytes: Int64?
     private static let rewindCutoffDateDefaultsKey = "rewindCutoffDate"
     private static let rewindSQLCipherPassword = "soiZ58XZJhdka55hLUp18yOtTUTDXz7Diu7Z4JzuwhRwGG13N6Z9RTVU1fGiKkuF"
     private static let rewindCipherCompatibility = 4
@@ -33,6 +36,26 @@ public actor ServiceContainer {
     public let retentionManager: RetentionManager
     public var dataAdapter: DataAdapter?
     public var processingQueue: FrameProcessingQueue?
+    /// Search by meaning. Created during `initialize()`; does nothing until enabled in Settings.
+    public private(set) var semanticSearch: SemanticSearchService?
+    public private(set) var semanticIndexer: SemanticIndexer?
+    /// The result check (prototype); nil unless `SemanticCheckSettings` names its files.
+    public private(set) var semanticChecker: SemanticCheckService?
+    public private(set) var textReranker: EttinReranker?
+
+    #if DEBUG
+    /// Supplies the real queue to controlled-stream pipeline tests without
+    /// starting background workers or connecting optional external data sources.
+    func prepareProcessingQueueForTesting() {
+        processingQueue = FrameProcessingQueue(
+            database: database,
+            storage: storage,
+            processing: processing,
+            search: search,
+            config: .default
+        )
+    }
+    #endif
 
     // MARK: - Configuration
 
@@ -339,7 +362,7 @@ public actor ServiceContainer {
         )
 
         // Register Rewind source if user opted in
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let useRewindData = defaults.bool(forKey: "useRewindData")
         Log.info("Checking Rewind source during initialization: useRewindData=\(useRewindData)", category: .app)
 
@@ -354,6 +377,8 @@ public actor ServiceContainer {
         self.dataAdapter = adapter
         Log.info("✓ DataAdapter initialized", category: .app)
 
+        await configureSemanticSearch(adapter: adapter, startIndexer: true)
+
         // 10. Start retention manager (runs periodic cleanup based on user settings)
         await retentionManager.start()
         Log.info("✓ Retention manager started", category: .app)
@@ -367,6 +392,88 @@ public actor ServiceContainer {
         // Safe to run anytime since all DB operations go through DatabaseManager actor
         await queue.startWorkers()
         Log.info("✓ Processing queue workers started (\(ProcessingQueueConfig.default.workerCount) workers)", category: .app)
+    }
+
+    /// Shared retrieval setup. CLI queries reuse the index without starting preparation workers.
+    private func configureSemanticSearch(adapter: DataAdapter, startIndexer: Bool) async {
+        // 9b. Semantic search: embeds OCR text in the background and adds meaning matches to search results.
+        // Off until enabled in Settings; without the helper executable or the model it reports why and waits.
+        let helperURL = EmbeddingHelperClient.locateHelper()
+        let embeddingModelPath = Self.semanticModelURL.path
+        let missingHelperURL = URL(fileURLWithPath: "/nonexistent/RetraceEmbeddingHelper")
+        let embedder = EmbeddingHelperClient(
+            helperURL: helperURL ?? missingHelperURL,
+            modelPath: embeddingModelPath
+        )
+        // Screenshots get a helper of their own: it also holds the image encoder (about a gigabyte), so it runs
+        // only while there are screenshots to embed, and never for a search.
+        let imageEmbedder = EmbeddingHelperClient(
+            helperURL: helperURL ?? missingHelperURL,
+            modelPath: embeddingModelPath,
+            mediaModelPath: Self.semanticImageModelURL.path,
+            idleTimeout: 60
+        )
+        let semanticService = SemanticSearchService(
+            store: database,
+            embedder: embedder,
+            imageEmbedder: imageEmbedder,
+            // An extractor of its own, so its decoder cache can be dropped before every batch without slowing
+            // the timeline's.
+            imageProvider: StorageFrameImageProvider(extractor: HEVCStorageExtractor(storageManager: storage))
+        )
+        let indexer = SemanticIndexer(
+            store: database,
+            service: semanticService,
+            isReady: { kind in
+                let hasModel = FileManager.default.fileExists(atPath: embeddingModelPath)
+                Self.semanticSearchCanRun.withLock { $0 = helperURL != nil && hasModel }
+                if helperURL == nil { return .helperMissing }
+                guard hasModel else { return .modelMissing }
+                if kind == .image, !FileManager.default.fileExists(atPath: Self.semanticImageModelURL.path) {
+                    return .modelMissing
+                }
+                return nil
+            },
+            resourcePauseReason: {
+                guard let attributes = try? FileManager.default.attributesOfFileSystem(forPath: AppPaths.expandedStorageRoot),
+                      let free = attributes[.systemFreeSize] as? NSNumber else { return "Recording storage is unavailable" }
+                return free.int64Value < 64 * 1024 * 1024 ? "Waiting for free recording storage" : nil
+            }
+        )
+        Self.semanticSearchCanRun.withLock {
+            $0 = helperURL != nil && FileManager.default.fileExists(atPath: embeddingModelPath)
+        }
+        self.semanticSearch = semanticService
+        self.semanticIndexer = indexer
+        await adapter.setSemanticSearch(semanticService)
+        // The result check (prototype): only when the defaults name a server binary and model files.
+        let rerankDefaults = UserDefaults(suiteName: AppPaths.settingsSuiteName)
+        if let python = rerankDefaults?.string(forKey: TextRerankSettings.pythonPathKey),
+           let model = rerankDefaults?.string(forKey: TextRerankSettings.modelPathKey),
+           FileManager.default.isExecutableFile(atPath: python),
+           FileManager.default.fileExists(atPath: model),
+           let reranker = try? EttinReranker(pythonURL: URL(fileURLWithPath: python), modelPath: model) {
+            self.textReranker = reranker
+            await adapter.setTextReranker(reranker, isEnabled: Self.rerankEnabledProvider(defaults: rerankDefaults ?? .standard))
+        }
+
+        if self.textReranker == nil { await configureBundledTextReranker() }
+
+        if let server = SemanticCheckSettings.serverPath,
+           let model = SemanticCheckSettings.modelPath,
+           let projector = SemanticCheckSettings.projectorPath {
+            let checker = SemanticCheckService.readingRetraceStorage(
+                storageRoot: AppPaths.expandedStorageRoot,
+                database: database,
+                serverURL: URL(fileURLWithPath: server),
+                modelPath: model,
+                projectorPath: projector
+            )
+            self.semanticChecker = checker
+            await adapter.setSemanticChecker(checker)
+        }
+        if startIndexer { await indexer.start() }
+        Log.info("✓ Semantic search ready (helper: \(helperURL == nil ? "missing" : "found"))", category: .app)
     }
 
     /// Initialize the minimal read/query surface needed for CLI commands.
@@ -407,7 +514,7 @@ public actor ServiceContainer {
             database: database
         )
 
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         if includeRewind ?? defaults.bool(forKey: "useRewindData") {
             await configureRewindSource(adapter: adapter)
         }
@@ -418,6 +525,15 @@ public actor ServiceContainer {
 
         isInitialized = true
         Log.info("CLI services initialized successfully", category: .app)
+    }
+
+    /// CLI search initializes model services only when needed, without preparation workers.
+    public func prepareSemanticSearchForCLI() async {
+        guard let adapter = dataAdapter else { return }
+        if semanticSearch == nil {
+            await configureSemanticSearch(adapter: adapter, startIndexer: false)
+        }
+        await semanticSearch?.prepareForSearch()
     }
 
     /// Register Rewind data source if user has opted in
@@ -433,7 +549,7 @@ public actor ServiceContainer {
             return
         }
 
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let useRewindData = defaults.bool(forKey: "useRewindData")
         Log.info("Checking if Rewind source should be registered: useRewindData=\(useRewindData)", category: .app)
 
@@ -466,7 +582,7 @@ public actor ServiceContainer {
         }
 
         // Save preference
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         defaults.set(enabled, forKey: "useRewindData")
 
         if enabled {
@@ -498,7 +614,7 @@ public actor ServiceContainer {
             return false
         }
 
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         guard defaults.bool(forKey: "useRewindData") else {
             Log.info("Rewind cutoff updated in settings while Rewind data is disabled", category: .app)
             return false
@@ -542,7 +658,7 @@ public actor ServiceContainer {
             return
         }
 
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let cutoffDate = Self.rewindCutoffDate(in: defaults)
         if Self.storedRewindCutoffDate(in: defaults) != nil {
             Log.info("[ServiceContainer] Using user-configured Rewind cutoff \(cutoffDate)", category: .app)
@@ -714,6 +830,10 @@ public actor ServiceContainer {
         //     Log.info("✓ Audio capture stopped", category: .app)
         // }
 
+        // Stop the result check's model server, if it is running
+        textReranker?.shutdown()
+        await semanticChecker?.stop()
+
         // Stop processing queue workers
         await processingQueue?.stopWorkers()
         Log.info("✓ Processing queue workers stopped", category: .app)
@@ -725,6 +845,12 @@ public actor ServiceContainer {
         // Stop retention manager
         await retentionManager.stop()
         Log.info("✓ Retention manager stopped", category: .app)
+
+        // Stop semantic indexing and the embedding helper before the database closes. Wait for the batch in
+        // flight, so nothing is written to a database that is being closed.
+        await semanticIndexer?.stopAndWait()
+        await semanticSearch?.unload()
+        Log.info("✓ Semantic search stopped", category: .app)
 
         // Shutdown DataAdapter (disconnects all sources)
         await dataAdapter?.shutdown()
@@ -740,6 +866,103 @@ public actor ServiceContainer {
         isInitialized = false
         Log.info("All services shutdown successfully", category: .app)
     }
+
+    // MARK: - Semantic Search
+
+    public static var rerankerModelURL: URL {
+        URL(fileURLWithPath: AppPaths.expandedStorageRoot).appendingPathComponent("models/ettin-68m")
+    }
+
+    public static func rerankerAssets() throws -> [ModelManager.ModelInfo] {
+        struct Identity: Decodable { let repo: String; let revision: String; let files: [String: String]; let sizes: [String: Int64] }
+        let identity = try JSONDecoder().decode(Identity.self, from: EttinReranker.modelIdentityData())
+        return try identity.files.sorted { $0.key < $1.key }.map { name, checksum in
+            guard let size = identity.sizes[name], !name.contains(".."), !name.hasPrefix("/") else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return ModelManager.ModelInfo(name: "Ettin 68M", filename: "ettin-68m/" + name,
+                url: "https://huggingface.co/\(identity.repo)/resolve/\(identity.revision)/\(name)",
+                sizeBytes: size, purpose: "Local OCR relevance reranking", sha256: checksum)
+        }
+    }
+
+    public func configureBundledTextReranker() async {
+        guard textReranker == nil, let runtime = EttinReranker.bundledRuntimeURL,
+              let assets = try? Self.rerankerAssets() else { return }
+        for asset in assets {
+            guard await modelManager.isVerifiedModelDownloaded(asset) else { return }
+        }
+        let reranker = EttinReranker(executableURL: runtime, modelPath: Self.rerankerModelURL.path)
+        textReranker = reranker
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        await dataAdapter?.setTextReranker(reranker, isEnabled: Self.rerankEnabledProvider(defaults: defaults))
+    }
+
+    /// Keep the ranking callback bound to the same app preference source as Settings.
+    nonisolated static func rerankEnabledProvider(defaults: UserDefaults) -> @Sendable () -> Bool {
+        // UserDefaults supports concurrent access; retain it behind a Sendable lock for this callback.
+        let preferences = OSAllocatedUnfairLock(uncheckedState: defaults)
+        return {
+            let flags = preferences.withLock {
+                ($0.bool(forKey: SemanticSearchSettings.enabledDefaultsKey),
+                 $0.bool(forKey: TextRerankSettings.enabledKey))
+            }
+            Log.info("[Search] App rerank switches: smartSearch=\(flags.0), reranking=\(flags.1)", category: .search)
+            return flags.0 && flags.1
+        }
+    }
+
+    public func clearTextReranker() async {
+        textReranker?.shutdown()
+        textReranker = nil
+        await dataAdapter?.setTextReranker(nil)
+    }
+
+    public func bundledRerankerBytes() -> Int64 {
+        if let cachedRerankerRuntimeBytes { return cachedRerankerRuntimeBytes }
+        guard let directory = EttinReranker.bundledRuntimeURL?.deletingLastPathComponent(),
+              let enumerator = FileManager.default.enumerator(at: directory,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { return 0 }
+        var bytes: Int64 = 0
+        for case let url as URL in enumerator {
+            if let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), values.isRegularFile == true {
+                bytes += Int64(values.fileSize ?? 0)
+            }
+        }
+        cachedRerankerRuntimeBytes = bytes
+        return bytes
+    }
+
+    public func bundledRerankerAvailable() -> Bool { EttinReranker.bundledRuntimeURL != nil || textReranker != nil }
+
+    /// Where the embedding model is kept (inside the storage root, with any other downloaded models).
+    public static var semanticModelURL: URL {
+        URL(fileURLWithPath: AppPaths.expandedStorageRoot)
+            .appendingPathComponent("models")
+            .appendingPathComponent(SemanticSearchSettings.modelFileName)
+    }
+
+    /// Where the image encoder is kept (only needed when screenshots are embedded too).
+    public static var semanticImageModelURL: URL {
+        URL(fileURLWithPath: AppPaths.expandedStorageRoot)
+            .appendingPathComponent("models")
+            .appendingPathComponent(SemanticSearchSettings.imageModelFileName)
+    }
+
+    /// Whether this build contains the embedding helper (it is built only when llama.cpp was). Looked up once:
+    /// the answer can't change while the app runs.
+    public static let hasSemanticSearchHelper: Bool = EmbeddingHelperClient.locateHelper() != nil
+
+    /// Whether a search can use semantic matches right now: turned on, the helper is in this build, and the
+    /// model has been downloaded. Safe to read on the main thread: it never touches the disk. The helper and
+    /// the model file are looked for when the services start and by the indexer every few seconds, off the
+    /// main thread, and the answer is remembered here.
+    public static var isSemanticSearchUsable: Bool {
+        SemanticSearchSettings.isEnabled && semanticSearchCanRun.withLock { $0 }
+    }
+
+    /// The helper is in this build and the model file is in place, as last checked.
+    private static let semanticSearchCanRun = OSAllocatedUnfairLock(initialState: false)
 
     // MARK: - Service Access
 
@@ -779,13 +1002,71 @@ public actor ServiceContainer {
     }
 }
 
+// MARK: - Semantic Search Support
+
+extension SemanticCheckService {
+    /// The result check as the app runs it: screenshots come from Retrace's video storage, and only while the
+    /// database says their pixels are final.
+    static func readingRetraceStorage(
+        storageRoot: String,
+        database: DatabaseManager,
+        serverURL: URL,
+        modelPath: String,
+        projectorPath: String
+    ) -> SemanticCheckService {
+        SemanticCheckService(
+            serverURL: serverURL,
+            modelPath: modelPath,
+            projectorPath: projectorPath,
+            image: { candidate in
+                guard let videoPath = candidate.videoPath else { throw StorageFrameImageProvider.MissingVideo() }
+                // An extractor of its own for every read: nothing is shared with a check for another search
+                // that overlaps this one, so the frame always comes through a decoder opened on the file as
+                // it is now, and no decoder is left open afterwards.
+                let extractor = HEVCStorageExtractor(storageRoot: storageRoot)
+                defer { extractor.purgeFrameExtractionCaches(reason: "semantic result check") }
+                return try await extractor.extractFrameCGImage(
+                    videoPath: videoPath,
+                    frameIndex: candidate.frameIndex,
+                    frameRate: candidate.videoFrameRate
+                )
+            },
+            revision: { frameID in
+                // Unknown counts as not final: the frame is then not looked at.
+                (try? await database.finalImageRevision(ofFrame: frameID)) ?? nil
+            }
+        )
+    }
+}
+
+/// Reads a frame's screenshot from Retrace's video storage, for the image encoder.
+struct StorageFrameImageProvider: FrameImageProviding {
+    struct MissingVideo: Error {}
+
+    let extractor: any ImageExtractor
+
+    func frameImage(for source: FrameEmbeddingSource) async throws -> CGImage {
+        guard let videoPath = source.videoPath else { throw MissingVideo() }
+        return try await extractor.extractFrameCGImage(
+            videoPath: videoPath,
+            frameIndex: source.frameIndex,
+            frameRate: source.videoFrameRate
+        )
+    }
+
+    func discardCachedFrames() {
+        (extractor as? FrameExtractionCacheInvalidating)?
+            .purgeFrameExtractionCaches(reason: "semantic image batch")
+    }
+}
+
 // MARK: - Default Configurations
 
 extension StorageConfig {
     public static var `default`: StorageConfig {
         // Read settings from UserDefaults (synced with Settings UI)
         // Defaults: retention = forever (0/nil), storage = unlimited (500GB max)
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let retentionDays = defaults.object(forKey: "retentionDays") as? Int ?? 0
         let maxStorageGB = defaults.object(forKey: "maxStorageGB") as? Double ?? 500.0
 
@@ -801,7 +1082,7 @@ extension StorageConfig {
 extension CaptureConfig {
     public static var `default`: CaptureConfig {
         // Read settings from UserDefaults (synced with Settings UI)
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let captureIntervalSeconds = defaults.object(forKey: "captureIntervalSeconds") as? Double ?? 2.0
         // Private/incognito redaction toggle (AXTitle marker-based)
         let excludePrivateWindows = defaults.object(forKey: "excludePrivateWindows") as? Bool ?? false
@@ -843,6 +1124,9 @@ extension CaptureConfig {
         let captureOnWindowChange = defaults.object(forKey: "captureOnWindowChange") as? Bool ?? true
         let captureOnMouseClick = defaults.object(forKey: "captureOnMouseClick") as? Bool ?? false
 
+        // Multi-display recording - opt-in via settings
+        let recordAllDisplays = defaults.object(forKey: "recordAllDisplays") as? Bool ?? false
+
         return CaptureConfig(
             captureIntervalSeconds: captureIntervalSeconds,
             adaptiveCaptureEnabled: deleteDuplicateFrames, // Controlled by "Delete duplicate frames" setting
@@ -855,6 +1139,7 @@ extension CaptureConfig {
             redactWindowTitlePatterns: redactWindowTitlePatterns,
             redactBrowserURLPatterns: redactBrowserURLPatterns,
             captureOnWindowChange: captureOnWindowChange,
+            recordAllDisplays: recordAllDisplays,
             captureOnMouseClick: captureOnMouseClick
         )
     }
@@ -871,7 +1156,7 @@ extension CaptureConfig {
 extension ProcessingConfig {
     public static var `default`: ProcessingConfig {
         ProcessingConfig(
-            accessibilityEnabled: false,  // Disabled - reads live screen, not video frames
+            accessibilityEnabled: true,  // Correct OCR using saved capture-time references only
             ocrAccuracyLevel: .accurate,
             recognitionLanguages: ["en-US"],
             minimumConfidence: 0.5

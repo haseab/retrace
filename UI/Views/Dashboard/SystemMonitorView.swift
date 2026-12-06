@@ -6,7 +6,10 @@ import Processing
 /// System monitor view showing background task status
 public struct SystemMonitorView: View {
     @StateObject private var viewModel: SystemMonitorViewModel
+    @StateObject private var smarterSearchModel: SemanticSearchSettingsModel
     private let coordinator: AppCoordinator
+    private let smarterSearchFocusRequest: UUID?
+    private static let smarterSearchProgressID = "smarter-search-progress"
     @StateObject private var scrollLatch = HoverLatchedScrollMonitor<ScrollTarget>(
         hoverPriority: [.cpu, .memory],
         defaultTarget: .outer
@@ -18,8 +21,10 @@ public struct SystemMonitorView: View {
         case memory
     }
 
-    public init(coordinator: AppCoordinator) {
+    public init(coordinator: AppCoordinator, smarterSearchFocusRequest: UUID? = nil) {
+        self.smarterSearchFocusRequest = smarterSearchFocusRequest
         self.coordinator = coordinator
+        _smarterSearchModel = StateObject(wrappedValue: SemanticSearchSettingsModel.shared(for: coordinator))
         _viewModel = StateObject(wrappedValue: SystemMonitorViewModel(coordinator: coordinator))
     }
 
@@ -46,22 +51,31 @@ public struct SystemMonitorView: View {
                         .padding(.bottom, 12)
 
                     // Main content
-                    ScrollView(showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 20) {
-                            processingPipelinesSection(isCompactLayout: isCompactLayout)
+                    ScrollViewReader { proxy in
+                        ScrollView(showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 20) {
+                                processingPipelinesSection(isCompactLayout: isCompactLayout)
 
-                            processResourceSummarySection(isCompactLayout: isCompactLayout)
+                                processResourceSummarySection(isCompactLayout: isCompactLayout)
 
-                            // Future sections placeholder
-                            // - Data Transfers
-                            // - Migrations
+                                // Future sections placeholder
+                                // - Data Transfers
+                                // - Migrations
+                            }
+                            .frame(maxWidth: monitorMaxWidth)
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 32)
+                            .padding(.bottom, 32)
                         }
-                        .frame(maxWidth: monitorMaxWidth)
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 32)
-                        .padding(.bottom, 32)
+                        .scrollDisabled(isOuterScrollDisabled)
+                        .task(id: smarterSearchFocusRequest) {
+                            guard smarterSearchFocusRequest != nil else { return }
+                            await Task.yield()
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                proxy.scrollTo(Self.smarterSearchProgressID, anchor: .top)
+                            }
+                        }
                     }
-                    .scrollDisabled(isOuterScrollDisabled)
                 }
             }
         }
@@ -766,6 +780,10 @@ public struct SystemMonitorView: View {
                 }
 
                 ocrProcessingSection
+                if smarterSearchModel.shouldShowProgressCard {
+                    SmarterSearchMonitorCard(model: smarterSearchModel)
+                        .id(Self.smarterSearchProgressID)
+                }
             }
             .padding(16)
         }
@@ -917,7 +935,14 @@ struct ActivityBarChart: View {
     private let liveTooltipEstimatedHeight: CGFloat = 76
     private let tooltipGapAboveBar: CGFloat = 8
     private let tooltipTopOverflowAllowance: CGFloat = 14
-    private let tooltipBubbleWidth: CGFloat = 60
+    private var tooltipBubbleWidth: CGFloat {
+        // Include chip padding and bubble padding so the entire count fits at its normal font size.
+        let countLength = max(
+            dataPoints.map { String($0.count).count }.max() ?? 1,
+            String(processingCount).count + 1
+        )
+        return max(76, CGFloat(countLength) * 8 + 40)
+    }
     private let tooltipHorizontalOverflowAllowance: CGFloat = 20
     private let tooltipPointerInset: CGFloat = 14
     private let backlogTransitionAnimation = Animation.spring(response: 0.28, dampingFraction: 0.84)
@@ -1269,6 +1294,9 @@ struct ActivityBarChart: View {
         VStack(spacing: 0) {
             Text("\(pendingCount)")
                 .font(.system(size: 11, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: true)
                 .foregroundColor(pendingTint)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
@@ -1360,6 +1388,9 @@ struct ActivityBarChart: View {
     private func tooltipMetricChip(text: String, tint: Color) -> some View {
         Text(text)
             .font(.system(size: 11, weight: .bold, design: .rounded))
+            .monospacedDigit()
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: true)
             .foregroundColor(tint)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
@@ -1656,6 +1687,7 @@ extension AppCoordinator: SystemMonitorDataProviding {
 
 @MainActor
 class SystemMonitorViewModel: ObservableObject {
+    static let refreshInterval: Duration = .seconds(1)
     #if DEBUG
     private enum DebugDefaultsKey {
         static let ocrPendingCount = "debugSystemMonitorPendingCount"
@@ -1696,6 +1728,8 @@ class SystemMonitorViewModel: ObservableObject {
     @Published var pulseOpacity: Double = 1.0
 
     private let dataProvider: any SystemMonitorDataProviding
+    private let smarterSearchModel: SemanticSearchSettingsModel?
+    private var isDrivingSmarterSearch = false
     private var monitoringTask: Task<Void, Never>?
     private var historicalLoadTask: Task<Void, Never>?
     private var pulseAnimationTask: Task<Void, Never>?
@@ -1707,11 +1741,12 @@ class SystemMonitorViewModel: ObservableObject {
     private let queueDepthGrowthEpsilonPerMinute: Double = 0.5
 
     convenience init(coordinator: AppCoordinator) {
-        self.init(dataProvider: coordinator)
+        self.init(dataProvider: coordinator, smarterSearchModel: .shared(for: coordinator))
     }
 
-    init(dataProvider: any SystemMonitorDataProviding) {
+    init(dataProvider: any SystemMonitorDataProviding, smarterSearchModel: SemanticSearchSettingsModel? = nil) {
         self.dataProvider = dataProvider
+        self.smarterSearchModel = smarterSearchModel
     }
 
     var ocrHistoryWindowMinutes: Int { ocrHistoryState.windowMinutes }
@@ -1884,6 +1919,10 @@ class SystemMonitorViewModel: ObservableObject {
     }
 
     func startMonitoring() {
+        if !isDrivingSmarterSearch, let smarterSearchModel {
+            smarterSearchModel.systemMonitorDidAppear()
+            isDrivingSmarterSearch = true
+        }
         startPulseAnimation()
 
         monitoringTask?.cancel()
@@ -1891,8 +1930,11 @@ class SystemMonitorViewModel: ObservableObject {
 
         monitoringTask = Task {
             while !Task.isCancelled {
-                await updateStats()
-                try? await Task.sleep(for: .seconds(1), clock: .continuous)
+                async let stats: Void = updateStats()
+                async let search: Void = updateSmarterSearch()
+                _ = await (stats, search)
+                do { try await Task.sleep(for: Self.refreshInterval, clock: .continuous) }
+                catch { return }
             }
         }
 
@@ -1902,12 +1944,20 @@ class SystemMonitorViewModel: ObservableObject {
     }
 
     func stopMonitoring() {
+        if isDrivingSmarterSearch {
+            smarterSearchModel?.systemMonitorDidDisappear()
+            isDrivingSmarterSearch = false
+        }
         monitoringTask?.cancel()
         historicalLoadTask?.cancel()
         pulseAnimationTask?.cancel()
         monitoringTask = nil
         historicalLoadTask = nil
         pulseAnimationTask = nil
+    }
+
+    private func updateSmarterSearch() async {
+        await smarterSearchModel?.refreshForSystemMonitor()
     }
 
     private func startPulseAnimation() {
@@ -1940,7 +1990,7 @@ class SystemMonitorViewModel: ObservableObject {
     }
 
     private func updateStats() async {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
         // Get queue statistics
         if let stats = await dataProvider.getQueueStatistics() {

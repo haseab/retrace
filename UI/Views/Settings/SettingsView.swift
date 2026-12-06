@@ -103,6 +103,7 @@ public struct SettingsView: View {
     @State var isProgrammaticWindowChangeCaptureToggleChange = false
     @State var lastObservedStorageEstimateRange: StorageEstimateRange?
     @State var storageEstimateDeltaDirection: StorageEstimateDeltaDirection?
+    @AppStorage("recordAllDisplays", store: settingsStore) var recordAllDisplays: Bool = false
 
     // MARK: Storage Settings
     @AppStorage("retentionDays", store: settingsStore) var retentionDays: Int = SettingsDefaults.retentionDays
@@ -207,6 +208,7 @@ public struct SettingsView: View {
     @State var isPerformingRetraceCLILauncherOperation = false
 
     // MARK: OCR Power Settings
+    @AppStorage(SemanticSearchSettings.enabledDefaultsKey, store: settingsStore) var smarterSearchEnabled = false
     @AppStorage("ocrEnabled", store: settingsStore) var ocrEnabled = SettingsDefaults.ocrEnabled
     @AppStorage("ocrOnlyWhenPluggedIn", store: settingsStore) var ocrOnlyWhenPluggedIn = SettingsDefaults.ocrOnlyWhenPluggedIn
     @AppStorage("ocrPauseInLowPowerMode", store: settingsStore) var ocrPauseInLowPowerMode = SettingsDefaults.ocrPauseInLowPowerMode
@@ -309,6 +311,7 @@ public struct SettingsView: View {
     // Danger zone confirmation states
     @State var showingResetConfirmation = false
     @State var showingDeleteConfirmation = false
+    @State var showingRecordAllDisplaysPowerWarning = false
 
     // Database schema display
     @State var showingDatabaseSchema = false

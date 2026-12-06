@@ -1,9 +1,93 @@
 import XCTest
 import AppKit
+import SwiftUI
 @testable import Retrace
 
 @MainActor
 final class FocusableTextInputSupportTests: XCTestCase {
+    func testAdvancedFilterInputsKeepFocusWhileTyping() async throws {
+        let window = KeyableWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 380, height: 500),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: AdvancedSearchFilterPopover(
+            windowNameIncludeTerms: .constant([]),
+            windowNameExcludeTerms: .constant([]),
+            windowNameFilterMode: .constant(.include),
+            browserUrlIncludeTerms: .constant([]),
+            browserUrlExcludeTerms: .constant([]),
+            browserUrlFilterMode: .constant(.include),
+            excludedSearchTerms: .constant([])
+        ))
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(50))
+        host.layoutSubtreeIfNeeded()
+
+        func textFields(in view: NSView) -> [FocusableTextField] {
+            if let field = view as? FocusableTextField { return [field] }
+            return view.subviews.flatMap { textFields(in: $0) }
+        }
+
+        let fields = textFields(in: host)
+        XCTAssertEqual(fields.count, 3)
+        for field in fields {
+            field.onClickCallback?()
+            field.selectText(nil)
+            try await Task.sleep(for: .milliseconds(50))
+            let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+            var expected = ""
+            for character in "meeting" {
+                editor.insertText(String(character), replacementRange: editor.selectedRange())
+                expected.append(character)
+                try await Task.sleep(for: .milliseconds(50))
+                XCTAssertTrue(window.firstResponder === editor, "Lost focus in \(field.placeholderString ?? "") after \(expected)")
+                XCTAssertTrue(field.currentEditor() === editor)
+                XCTAssertEqual(field.stringValue, expected)
+                XCTAssertEqual(editor.selectedRange(), NSRange(location: expected.count, length: 0))
+            }
+        }
+    }
+
+    func testUnfocusedFieldDoesNotInterceptBrowserURLClipboardShortcuts() throws {
+        let window = KeyableWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 120),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let contentView = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 120))
+        window.contentView = contentView
+        let titleField = FocusableTextField(frame: NSRect(x: 20, y: 70, width: 240, height: 24))
+        let urlField = FocusableTextField(frame: NSRect(x: 20, y: 30, width: 240, height: 24))
+        contentView.addSubview(titleField)
+        contentView.addSubview(urlField)
+        window.makeKeyAndOrderFront(nil)
+        urlField.stringValue = "https://example.com"
+        urlField.selectText(nil)
+        let editor = try XCTUnwrap(urlField.currentEditor())
+
+        // AppKit visits sibling views when resolving key equivalents.
+        // An earlier field must not claim the focused field's editing commands.
+        for (key, code): (String, UInt16) in [("a", 0), ("c", 8), ("x", 7), ("v", 9)] {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.command],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                characters: key, charactersIgnoringModifiers: key,
+                isARepeat: false, keyCode: code
+            ))
+            XCTAssertFalse(titleField.performKeyEquivalent(with: event), "Unfocused field intercepted Cmd+\(key)")
+            XCTAssertTrue(window.firstResponder === editor)
+            XCTAssertTrue(urlField.currentEditor() === editor)
+        }
+    }
+
     private final class ClipboardSpyTextView: NSTextView {
         var didCopy = false
         var didPaste = false

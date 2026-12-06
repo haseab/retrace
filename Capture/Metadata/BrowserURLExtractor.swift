@@ -1,6 +1,7 @@
 import Foundation
 import ApplicationServices
 import Darwin
+import Carbon
 import Shared
 
 // MARK: - AppleScript Coordination
@@ -83,6 +84,11 @@ actor BrowserURLAppleScriptCoordinator {
         let expiresAt: Date
     }
 
+    private struct UnresolvedLookupKey: Hashable, Sendable {
+        let window: BrowserURLAppleScriptKey
+        let scriptLabel: String
+    }
+
     private struct BackoffState: Sendable {
         var timeoutFailures: Int = 0
         var deniedFailures: Int = 0
@@ -107,9 +113,11 @@ actor BrowserURLAppleScriptCoordinator {
     }
 
     private let runner: Runner
+    private let clock: @Sendable () -> Date
     private let bootstrapTimeoutSeconds: TimeInterval
     private let normalTimeoutSeconds: TimeInterval
     private let cacheTTLSeconds: TimeInterval
+    private let unresolvedLookupCooldownSeconds: TimeInterval
     private let timeoutBaseBackoffSeconds: TimeInterval
     private let deniedBaseBackoffSeconds: TimeInterval
     private let syntaxBaseBackoffSeconds: TimeInterval
@@ -122,12 +130,14 @@ actor BrowserURLAppleScriptCoordinator {
     private var inFlight: [BrowserURLAppleScriptKey: Task<BrowserURLAppleScriptResult, Never>] = [:]
     private var cache: [BrowserURLAppleScriptKey: CacheEntry] = [:]
     private var backoffByKey: [BrowserURLAppleScriptKey: BackoffState] = [:]
+    private var unresolvedLookups: [UnresolvedLookupKey: Date] = [:]
     private var benchmark = BenchmarkCounters()
 
     init(
         bootstrapTimeoutSeconds: TimeInterval = 45.0,
         normalTimeoutSeconds: TimeInterval = 2.0,
         cacheTTLSeconds: TimeInterval = 3.0,
+        unresolvedLookupCooldownSeconds: TimeInterval = 30.0,
         timeoutBaseBackoffSeconds: TimeInterval = 2.0,
         deniedBaseBackoffSeconds: TimeInterval = 15.0,
         syntaxBaseBackoffSeconds: TimeInterval = 15.0,
@@ -135,11 +145,13 @@ actor BrowserURLAppleScriptCoordinator {
         maxDeniedBackoffSeconds: TimeInterval = 120.0,
         maxSyntaxBackoffSeconds: TimeInterval = 300.0,
         benchmarkLogIntervalSeconds: TimeInterval = 30.0,
+        clock: @escaping @Sendable () -> Date = { Date() },
         runner: @escaping Runner
     ) {
         self.bootstrapTimeoutSeconds = bootstrapTimeoutSeconds
         self.normalTimeoutSeconds = normalTimeoutSeconds
         self.cacheTTLSeconds = cacheTTLSeconds
+        self.unresolvedLookupCooldownSeconds = unresolvedLookupCooldownSeconds
         self.timeoutBaseBackoffSeconds = timeoutBaseBackoffSeconds
         self.deniedBaseBackoffSeconds = deniedBaseBackoffSeconds
         self.syntaxBaseBackoffSeconds = syntaxBaseBackoffSeconds
@@ -148,6 +160,7 @@ actor BrowserURLAppleScriptCoordinator {
         self.maxSyntaxBackoffSeconds = maxSyntaxBackoffSeconds
         self.benchmarkLogIntervalSeconds = benchmarkLogIntervalSeconds
         self.runner = runner
+        self.clock = clock
     }
 
     func execute(
@@ -167,7 +180,8 @@ actor BrowserURLAppleScriptCoordinator {
             pid: pid,
             windowIdentity: normalizedWindowIdentity
         )
-        let now = Date()
+        let unresolvedKey = UnresolvedLookupKey(window: key, scriptLabel: scriptLabel)
+        let now = clock()
         maybeEmitBenchmarkLogIfNeeded(now: now)
         benchmark.attempts += 1
         pruneExpiredEntries(now: now)
@@ -188,6 +202,11 @@ actor BrowserURLAppleScriptCoordinator {
         }
 
         if let nextAllowedAt = backoffByKey[key]?.nextAllowedAt, nextAllowedAt > now {
+            benchmark.cooldownSkips += 1
+            return BrowserURLAppleScriptResult(skippedByCooldown: true)
+        }
+
+        if let expiresAt = unresolvedLookups[unresolvedKey], expiresAt > now {
             benchmark.cooldownSkips += 1
             return BrowserURLAppleScriptResult(skippedByCooldown: true)
         }
@@ -228,6 +247,7 @@ actor BrowserURLAppleScriptCoordinator {
                 expiresAt: now.addingTimeInterval(effectiveCacheTTL)
             )
             backoffByKey.removeValue(forKey: key)
+            unresolvedLookups.removeValue(forKey: unresolvedKey)
             return BrowserURLAppleScriptResult(
                 output: rawOutput,
                 didTimeOut: result.didTimeOut,
@@ -287,6 +307,11 @@ actor BrowserURLAppleScriptCoordinator {
                 backoff.nextAllowedAt = now.addingTimeInterval(delay)
             }
             backoffByKey[key] = backoff
+        } else if !result.skippedByCooldown {
+            // Empty and rejected output (including strict title mismatches) is a
+            // failed lookup too. Keep each method independent so another fallback
+            // can still succeed, and start the cooldown after the script returns.
+            unresolvedLookups[unresolvedKey] = clock().addingTimeInterval(unresolvedLookupCooldownSeconds)
         }
 
         return result
@@ -344,6 +369,7 @@ actor BrowserURLAppleScriptCoordinator {
     }
 
     private func pruneExpiredEntries(now: Date) {
+        unresolvedLookups = unresolvedLookups.filter { $0.value > now }
         cache = cache.filter { _, entry in
             entry.expiresAt > now
         }
@@ -558,15 +584,21 @@ struct BrowserURLExtractor: Sendable {
     /// 2. Generic AXWebArea → AXURL traversal
     /// 3. Address bar text field search
     /// Window-scoped capture must never borrow the focused window's URL.
-    static func getURLForWindow(bundleID: String, pid: pid_t, windowCacheKey: String?) async -> String? {
+    static func getURLForWindow(bundleID: String, pid: pid_t, windowCacheKey: String?,
+                                performance: CapturePerformanceFrame? = nil) async -> String? {
         guard isBrowser(bundleID), !firefoxBundleIDs.contains(bundleID),
               normalizedWindowTitleForWindowMatch(windowCacheKey) != nil else { return nil }
-        if let window = matchingAXWindow(pid: pid, requestedTitle: windowCacheKey) {
-            let candidate = getAXURLString(window, kAXDocumentAttribute)
-                ?? findURLInWebArea(window)
-                ?? findURLInElement(window, depth: 0, maxDepth: 8)
-            if let url = sanitizedBrowserURLCandidate(candidate, for: bundleID) { return url }
+        let accessibilityStart = CapturePerformanceFrame.now()
+        let window = matchingAXWindow(pid: pid, requestedTitle: windowCacheKey)
+        let candidate = window.flatMap {
+            getAXURLString($0, kAXDocumentAttribute)
+                ?? findURLInWebArea($0)
+                ?? findURLInElement($0, depth: 0, maxDepth: 8)
         }
+        performance?.record(.urlAccessibility, since: accessibilityStart)
+        if let url = sanitizedBrowserURLCandidate(candidate, for: bundleID) { return url }
+        let fallbackStart = CapturePerformanceFrame.now()
+        defer { performance?.record(.urlFallback, since: fallbackStart) }
         if isChromiumAppShim(bundleID) {
             return await getWebAppURLViaAppleScript(bundleID: bundleID, pid: pid, windowCacheKey: windowCacheKey)
         }
@@ -1605,6 +1637,18 @@ struct BrowserURLExtractor: Sendable {
                (trimmed.contains(".") && !trimmed.contains(" ") && trimmed.count > 4)
     }
 
+    /// Automatic capture must not launch a permission dialog or wait behind one.
+    /// Explicit grants remain in onboarding/settings; AX URL extraction still works.
+    static func hasAutomationAuthorization(bundleID: String) -> Bool {
+        var target = AEAddressDesc()
+        let created = bundleID.withCString { bytes in
+            AECreateDesc(typeApplicationBundleID, bytes, strlen(bytes), &target)
+        }
+        guard created == noErr else { return false }
+        defer { AEDisposeDesc(&target) }
+        return AEDeterminePermissionToAutomateTarget(&target, typeWildCard, typeWildCard, false) == noErr
+    }
+
     /// Run AppleScript in an isolated subprocess and return trimmed stdout.
     /// This path is fully async and avoids blocking with semaphore waits.
     private static func runAppleScriptViaProcess(
@@ -1615,6 +1659,9 @@ struct BrowserURLExtractor: Sendable {
         isBootstrapTimeout: Bool,
         scriptLabel: String
     ) async -> BrowserURLAppleScriptResult {
+        guard hasAutomationAuthorization(bundleID: browserBundleID) else {
+            return BrowserURLAppleScriptResult(permissionDenied: true, completedWithoutTimeout: true)
+        }
         let startTime = CFAbsoluteTimeGetCurrent()
         let elapsedMs: () -> Double = {
             (CFAbsoluteTimeGetCurrent() - startTime) * 1000

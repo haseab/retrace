@@ -32,6 +32,14 @@ public enum DailyMetricsQueries {
 
     /// Standard metric type identifiers
     public enum MetricType: String, Sendable {
+        // Count-only OCR processing aggregates; geometry and recognized text are never included.
+        // metadata: {frames, failures, layoutRegions, fallbackFrames, processingMilliseconds}
+        // metadata: JSON {action: toggle|switch|pin|unpin, enabled: Bool?, outcome: String?}
+        case multiDisplayAction = "multi_display_action"
+        case windowOCR = "window_ocr"
+
+        // metadata: JSON {phase: processed, frames: Int, unavailable: Int}; batched once per minute and stop; no captured text or URLs.
+        case accessibilityCorrection = "accessibility_correction"
         case timelineOpens = "timeline_opens"
         case searches = "searches"
         case textCopies = "text_copies"
@@ -47,7 +55,17 @@ public enum DailyMetricsQueries {
         case scrubDistance = "scrub_distance"  // metadata: distance in pixels per session
         case searchDialogOpens = "search_dialog_opens"
         case timelineAutoDismissed = "timeline_auto_dismissed"  // metadata: JSON {trigger: "app_activation", activatedBundleID?}
+        // metadata: JSON {source: button|keyboard, outcome: started|succeeded|no_text|failed|protected, live: Bool}. No recognized text.
+        case timelineTextScan = "timeline_text_scan"
         case ocrReprocessRequests = "ocr_reprocess_requests"
+        case smarterSearchPreparation = "smarter_search_preparation" // fixed consent, pause and preparation outcomes; no private content
+        case semanticSearchResults = "semantic_search_results"  // metadata: JSON {mode, keywordResults, semanticOnlyResults}
+        case semanticSearchRerankToggled = "semantic_search_rerank_toggled" // metadata: on|off
+        case semanticSearchRerank = "semantic_search_rerank" // metadata: JSON {stage, outcome, reason?, model?, candidates?, ms?}; fixed diagnostics only, no query or OCR
+        case semanticSearchCheck = "semantic_search_check"  // metadata: JSON {asked, answered, rejected, ms}
+        case semanticSearchToggled = "semantic_search_toggled"  // metadata: "on", "off", "images_on" or "images_off"
+        case semanticIndexRemoved = "semantic_index_removed"  // metadata: "succeeded" or "failed"
+        case semanticModelDownload = "semantic_model_download"  // metadata: "<text|imageEncoder>_<succeeded|failed|cancelled>"
         case arrowKeyNavigation = "arrow_key_navigation"  // metadata: "left" or "right"
         case shiftDragZoomRegion = "shift_drag_zoom_region"  // metadata: JSON {region, screenSize}
         case shiftDragTextCopy = "shift_drag_text_copy"  // metadata: copied text
@@ -62,6 +80,8 @@ public enum DailyMetricsQueries {
         // metadata: JSON {source, action: hide|delete, phase: prepared|submitted|succeeded|failed,
         // segmentCount, frameCount, rangeStartMs, rangeEndMs}. No titles or URLs.
         case dashboardUsageAction = "dashboard_usage_action"
+        // metadata: JSON {action: mode_changed|expanded|collapsed|more_windows|more_groups, enabled: Bool}. No titles or URLs.
+        case dashboardWindowGrouping = "dashboard_window_grouping"
         case segmentUnhide = "segment_unhide"
         case tagSubmenuOpen = "tag_submenu_open"
         case tagToggleOnBlock = "tag_toggle_on_block"
@@ -123,6 +143,7 @@ public enum DailyMetricsQueries {
         // rawBytes counts the original pixel bytes, excluding metadata sidecars and ID maps.
         // metadata: JSON {codec, outcome, frameCount, compressedFrameCount, rawBytes, storedBytes, compressionMilliseconds}
         case walCompression = "wal_compression"
+        case recordingRecoveryAction = "recording_recovery_action" // metadata: JSON {action: interrupted|resumed, reason}
         case unexpectedRecordingStopAction = "unexpected_recording_stop_action"  // metadata: JSON {action, reason, ...}
         case storageHealthBannerAction = "storage_health_banner_action"  // metadata: JSON {action, severity, availableGB, shouldStop}
         case crashRecoveryApprovalBannerAction = "crash_recovery_approval_banner_action"  // metadata: JSON {action, status}

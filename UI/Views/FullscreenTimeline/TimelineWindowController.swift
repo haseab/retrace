@@ -47,7 +47,19 @@ public class TimelineWindowController: NSObject {
     private var workspaceActivationObserver: Any?
     private let hideCompletionCoordinator = HideCompletionCoordinator()
     private var isHiding = false
-    private var presentationState: PresentationState = .hidden
+    private var presentationState: PresentationState = .hidden {
+        didSet {
+            guard presentationState.isVisibleToClients != oldValue.isVisibleToClients else { return }
+            // The search overlay's result check runs only while the overlay is on screen, and the overlay is
+            // on screen only while the timeline is.
+            guard let viewModel = timelineViewModel else { return }
+            if presentationState.isVisibleToClients {
+                if viewModel.isSearchOverlayVisible { viewModel.searchViewModel.resumeResultCheckIfNeeded() }
+            } else {
+                viewModel.searchViewModel.pauseResultCheck()
+            }
+        }
+    }
     /// Ignore scroll-wheel input for a short grace period after opening in live mode.
     /// This prevents residual trackpad momentum from immediately exiting live mode.
     private var suppressLiveScrollUntil: CFAbsoluteTime = 0
@@ -179,7 +191,7 @@ public class TimelineWindowController: NSObject {
     private static let velocitySampleWindow: CFAbsoluteTime = 0.08
     /// Live-mode scroll suppression window (seconds) applied on open.
     private static let liveScrollSuppressDuration: CFAbsoluteTime = 0.30
-    private static let timelineSettingsStore = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+    private static let timelineSettingsStore = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
     /// Accumulated wrong-axis and right-axis scroll magnitudes for orientation mismatch detection
     private var wrongAxisScrollAccum: CGFloat = 0
@@ -262,9 +274,15 @@ public class TimelineWindowController: NSObject {
     nonisolated static func shouldHandleTimelineKeyboardShortcuts(
         isTimelineVisible: Bool,
         frontmostProcessID: pid_t?,
-        currentProcessID: pid_t
+        currentProcessID: pid_t,
+        eventTargetsKeyTimelineWindow: Bool = false
     ) -> Bool {
-        guard isTimelineVisible, let frontmostProcessID else { return false }
+        guard isTimelineVisible else { return false }
+        // Nonactivating panels can own keyboard focus without owning the menu bar.
+        // Trust a local event addressed to the key timeline window; global events
+        // still require Retrace to be frontmost.
+        if eventTargetsKeyTimelineWindow { return true }
+        guard let frontmostProcessID else { return false }
         return frontmostProcessID == currentProcessID
     }
 
@@ -345,6 +363,14 @@ public class TimelineWindowController: NSObject {
         }
 
         return !isTimelineVisibleToClients || !hasVisibleTimelineWindow
+    }
+
+    nonisolated static func shouldFinishHideTransitionCleanup(
+        requestGeneration: UInt64,
+        currentGeneration: UInt64,
+        presentationState: PresentationState
+    ) -> Bool {
+        requestGeneration == currentGeneration && presentationState == .hidden
     }
 
     nonisolated static func reconciledPresentationState(
@@ -502,13 +528,20 @@ public class TimelineWindowController: NSObject {
         }
     }
 
-    private func shouldHandleTimelineKeyboardShortcuts() -> Bool {
+    private func shouldHandleTimelineKeyboardShortcuts(for event: NSEvent? = nil) -> Bool {
         let currentProcessID = ProcessInfo.processInfo.processIdentifier
         let frontmostProcessID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let eventTargetsKeyTimelineWindow: Bool
+        if let eventWindow = event?.window, let window {
+            eventTargetsKeyTimelineWindow = eventWindow === window && window.isKeyWindow
+        } else {
+            eventTargetsKeyTimelineWindow = false
+        }
         return Self.shouldHandleTimelineKeyboardShortcuts(
             isTimelineVisible: isVisible,
             frontmostProcessID: frontmostProcessID,
-            currentProcessID: currentProcessID
+            currentProcessID: currentProcessID,
+            eventTargetsKeyTimelineWindow: eventTargetsKeyTimelineWindow
         )
     }
 
@@ -723,6 +756,7 @@ public class TimelineWindowController: NSObject {
         if reconciledState == .visible {
             Self.setEmergencyTimelineVisible(true)
             startObservingApplicationActivation()
+            scheduleCoordinatorTimelineVisible(true)
         } else if reconciledState == .hidden {
             Self.setEmergencyTimelineVisible(false)
             stopObservingApplicationActivation()
@@ -824,14 +858,14 @@ public class TimelineWindowController: NSObject {
         )
 
         prepareForHiddenStateTransition(reason: "external-dismissal.\(reason)")
-        applyHiddenState(
+        let generation = applyHiddenState(
             restorePreviousFocus: restorePreviousFocus,
             hideRequestedAt: nil,
             reason: "external-dismissal.\(reason)"
         )
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.finishHideTransitionCleanup()
+            await self.finishHideTransitionCleanup(generation: generation)
         }
     }
 
@@ -936,7 +970,7 @@ public class TimelineWindowController: NSObject {
         restorePreviousFocus: Bool,
         hideRequestedAt: CFAbsoluteTime?,
         reason _: String
-    ) {
+    ) -> UInt64 {
         let wasHidingToShowDashboard = isHidingToShowDashboard
         isHiding = false
 
@@ -955,6 +989,8 @@ public class TimelineWindowController: NSObject {
             window.orderOut(nil)
         }
         presentationState = .hidden
+        // Reserve the hide's ordering before deferred cleanup can race a reopen.
+        let generation = advanceCoordinatorTimelineVisibilityGeneration()
         Self.setEmergencyTimelineVisible(false)
         lastHiddenAt = Date()
         suppressLiveScrollUntil = 0
@@ -976,16 +1012,34 @@ public class TimelineWindowController: NSObject {
             wasHidingToShowDashboard: wasHidingToShowDashboard,
             hideRequestedAt: hideRequestedAt
         )
+        return generation
     }
 
-    private func finishHideTransitionCleanup() async {
+    private func finishHideTransitionCleanup(generation: UInt64) async {
+        guard Self.shouldFinishHideTransitionCleanup(
+            requestGeneration: generation,
+            currentGeneration: coordinatorTimelineVisibilityGeneration,
+            presentationState: presentationState
+        ) else { return }
         // Mark timeline hidden before post-hide refresh so frame reads can use relaxed timing.
-        let generation = advanceCoordinatorTimelineVisibilityGeneration()
         await setCoordinatorTimelineVisibleIfCurrent(false, generation: generation)
+
+        // The actor hop can yield to show(); never tear down that newer session.
+        guard Self.shouldFinishHideTransitionCleanup(
+            requestGeneration: generation,
+            currentGeneration: coordinatorTimelineVisibilityGeneration,
+            presentationState: presentationState
+        ) else { return }
 
         hideCompletionCoordinator.resumeAll(hidden: true)
 
         await compactHiddenPresentationState()
+
+        guard Self.shouldFinishHideTransitionCleanup(
+            requestGeneration: generation,
+            currentGeneration: coordinatorTimelineVisibilityGeneration,
+            presentationState: presentationState
+        ) else { return }
 
         onClose?()
         TimelineScaleFactor.resetCache()
@@ -1337,6 +1391,7 @@ public class TimelineWindowController: NSObject {
             Self.setEmergencyTimelineVisible(true)
             hideCompletionCoordinator.resumeAll(hidden: false)
             startObservingApplicationActivation()
+            scheduleCoordinatorTimelineVisible(true)
             return
         }
 
@@ -1681,17 +1736,21 @@ public class TimelineWindowController: NSObject {
 
             NSApp.activate(ignoringOtherApps: true)
             self.window?.makeKey()
+            // A live open may initially have been rejected while the app was hidden.
+            self.scheduleCoordinatorTimelineVisible(true)
         }
     }
 
     /// Hide the timeline overlay
     public func hide(restorePreviousFocus: Bool = true) {
+        Log.info(PrivacyLogMessage("[TimelineKeyRoute] hide requested visible=\(isVisible) keyWindow=\(window?.isKeyWindow == true)"), category: .ui)
         reconcileVisibilityState(reason: "hide")
         guard isVisible, let window = window, !isHiding else { return }
         let hideRequestStartedAt = CFAbsoluteTimeGetCurrent()
         isHiding = true
         presentationState = .hiding
         prepareForHiddenStateTransition(reason: "hide")
+        let visibilityGenerationAtHide = coordinatorTimelineVisibilityGeneration
 
         // Don't save position on hide - window stays in memory
         // Position is only saved on app termination (see savePositionForTermination)
@@ -1709,13 +1768,14 @@ public class TimelineWindowController: NSObject {
             window.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.applyHiddenState(
+                guard let self, self.isHiding,
+                      self.coordinatorTimelineVisibilityGeneration == visibilityGenerationAtHide else { return }
+                let generation = self.applyHiddenState(
                     restorePreviousFocus: restorePreviousFocus,
                     hideRequestedAt: hideRequestStartedAt,
                     reason: "hide"
                 )
-                await self.finishHideTransitionCleanup()
+                await self.finishHideTransitionCleanup(generation: generation)
             }
         })
 
@@ -2085,6 +2145,7 @@ public class TimelineWindowController: NSObject {
             let viewModel = await self.awaitTimelineViewModelReady()
 
             Log.info("[DeeplinkSearch] Invocation #\(invocationID) applying deeplink payload", category: .ui)
+            self.coordinator?.prepareSemanticSearch()
             await viewModel.applySearchDeeplink(state: state, source: source)
         }
     }
@@ -2141,6 +2202,8 @@ public class TimelineWindowController: NSObject {
 
         if !wasVisible, let coordinator {
             DashboardViewModel.recordSearchDialogOpen(coordinator: coordinator)
+            // Load the semantic index and model now, so the first search doesn't wait for them
+            coordinator.prepareSemanticSearch()
         }
 
         return !wasVisible
@@ -2156,39 +2219,15 @@ public class TimelineWindowController: NSObject {
         }
     }
 
-    private func isSingleAppOnlyIncludeFilter(_ criteria: FilterCriteria, matching bundleID: String? = nil) -> Bool {
-        guard criteria.appFilterMode == .include,
-              let selectedApps = criteria.selectedApps,
-              selectedApps.count == 1 else {
-            return false
+    static func quickFilterShortcut(keyCode: UInt16, modifiers: NSEvent.ModifierFlags, isTextInputActive: Bool = false) -> TimelineQuickFilter? {
+        guard !isTextInputActive else { return nil }
+        guard modifiers.intersection([.command, .shift, .option, .control]) == [.option] else { return nil }
+        switch keyCode {
+        case 3: return .app
+        case 32: return .url
+        case 13: return .windowTitle
+        default: return nil
         }
-        if let bundleID {
-            guard selectedApps.contains(bundleID) else { return false }
-        }
-
-        let hasNoSources = criteria.selectedSources == nil || criteria.selectedSources?.isEmpty == true
-        let hasNoTags = criteria.selectedTags == nil || criteria.selectedTags?.isEmpty == true
-        let hasNoWindowFilter = criteria.windowNameFilter?.isEmpty ?? true
-        let hasNoBrowserFilter = criteria.browserUrlFilter?.isEmpty ?? true
-
-        return hasNoSources &&
-            criteria.hiddenFilter == .hide &&
-            criteria.commentFilter == .allFrames &&
-            hasNoTags &&
-            criteria.tagFilterMode == .include &&
-            hasNoWindowFilter &&
-            hasNoBrowserFilter &&
-            criteria.effectiveDateRanges.isEmpty
-    }
-
-    /// Resolve quick app filter trigger key from an NSEvent.
-    /// Supports Option+F.
-    private func quickAppFilterTrigger(for event: NSEvent, modifiers: NSEvent.ModifierFlags) -> String? {
-        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
-        if modifiers == [.option] && (key == "f" || event.keyCode == 3) {
-            return "Option+F"
-        }
-        return nil
     }
 
     /// Resolve add-tag shortcut key from an NSEvent.
@@ -2250,49 +2289,11 @@ public class TimelineWindowController: NSObject {
         return modifiers == [.option, .shift] ? "Option+Shift+L" : nil
     }
 
-    /// Toggle quick app filter for the app at the current playhead.
-    /// First press applies a single-app include filter, second press clears it.
-    private func togglePlayheadAppFilter(trigger: String) {
-        guard let viewModel = timelineViewModel else {
-            return
-        }
-
-        let shortcutMetric = trigger == "Option+F" ? "opt+f" : "cmd+f"
-        recordShortcut(shortcutMetric)
-
-        guard let currentFrame = viewModel.currentTimelineFrame else {
-            return
-        }
-
-        guard let bundleID = currentFrame.frame.metadata.appBundleID, !bundleID.isEmpty else {
-            return
-        }
-
-        if isSingleAppOnlyIncludeFilter(viewModel.filterCriteria, matching: bundleID) {
-            viewModel.beginCmdFQuickFilterLatencyTrace(
-                bundleID: bundleID,
-                action: "clear_app_filter",
-                trigger: trigger,
-                source: currentFrame.frame.source
-            )
-            viewModel.clearAllFilters()
-            return
-        }
-
-        viewModel.beginCmdFQuickFilterLatencyTrace(
-            bundleID: bundleID,
-            action: "apply_app_filter",
-            trigger: trigger,
-            source: currentFrame.frame.source
-        )
-
-        var criteria = FilterCriteria()
-        criteria.selectedApps = Set([bundleID])
-        criteria.appFilterMode = .include
-
-        // Use the same pending+apply path as the filter panel's Apply button.
-        viewModel.pendingFilterCriteria = criteria
-        viewModel.applyFilters()
+    private func applyPlayheadFilter(_ filter: TimelineQuickFilter) {
+        recordShortcut("opt+" + (filter == .app ? "f" : filter == .url ? "u" : "w"))
+        guard let viewModel = timelineViewModel else { return }
+        viewModel.dismissTimelineContextMenu()
+        viewModel.applyQuickFilter(filter, for: viewModel.currentTimelineFrame, trigger: filter.shortcut)
     }
 
     /// Hide or unhide the visible segment block at the current playhead index.
@@ -2599,6 +2600,12 @@ public class TimelineWindowController: NSObject {
             defer: false
         )
         window.delegate = self
+        window.onQuickFilterKeyEquivalent = { [weak self, weak window] event in
+            guard let self else { return false }
+            let editing = window?.firstResponder is NSTextView || window?.firstResponder is NSTextField
+            guard Self.quickFilterShortcut(keyCode: event.keyCode, modifiers: event.modifierFlags, isTextInputActive: editing) != nil else { return false }
+            return self.handleKeyEvent(event)
+        }
 
         // Configure window properties
         window.level = .screenSaver
@@ -2815,7 +2822,7 @@ extension TimelineWindowController {
                     (viewModel.isSearchOverlayVisible &&
                      (viewModel.searchViewModel.isDropdownOpen || viewModel.searchViewModel.isSearchOverlayExpanded)) ||
                     viewModel.isFilterDropdownOpen ||
-                    viewModel.showTagSubmenu) {
+                    (viewModel.showTagSubmenu || viewModel.isDisplayStackHovering)) {
                     return // Let SwiftUI handle it
                 }
                 self.handleScrollEvent(event, source: "GLOBAL")
@@ -2847,6 +2854,10 @@ extension TimelineWindowController {
                     }
 
                     return event
+                }
+
+                if Self.isFrameTextScanShortcut(keyCode: event.keyCode, modifiers: modifiers) {
+                    if self?.handleKeyEvent(event) == true { return nil }
                 }
 
                 // Cmd+F toggles in-frame search even when the in-frame text field is focused.
@@ -2908,8 +2919,8 @@ extension TimelineWindowController {
                     return nil // Always consume the event to prevent propagation
                 }
 
-                // Option+F to quick-filter by the app at playhead
-                if self?.quickAppFilterTrigger(for: event, modifiers: modifiers) != nil {
+                // Option+F/U/W quick-filter the playhead app, URL, or window title
+                if Self.quickFilterShortcut(keyCode: event.keyCode, modifiers: modifiers, isTextInputActive: isTextFieldActive) != nil {
                     _ = self?.handleKeyEvent(event)
                     return nil // Always consume the event to prevent propagation
                 }
@@ -3030,7 +3041,7 @@ extension TimelineWindowController {
                         return event
                     }
                     // Timeline context-menu tag submenu is also scrollable.
-                    if viewModel.showTagSubmenu {
+                    if viewModel.showTagSubmenu || viewModel.isDisplayStackHovering {
                         return event
                     }
                     // The recent-entry popover should own wheel events while open.
@@ -3072,13 +3083,20 @@ extension TimelineWindowController {
         }
     }
 
+    static func isFrameTextScanShortcut(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        keyCode == 31 && modifiers.intersection([.command, .shift, .option, .control]) == [.command, .shift]
+    }
+
     @discardableResult
     private func handleKeyEvent(_ event: NSEvent) -> Bool {
-        guard shouldHandleTimelineKeyboardShortcuts() else {
+        guard shouldHandleTimelineKeyboardShortcuts(for: event) else {
             return false
         }
 
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if event.keyCode == 13 && (modifiers == [.option] || modifiers == [.command]) {
+            Log.info(PrivacyLogMessage("[TimelineKeyRoute] W received option=\(modifiers.contains(.option)) command=\(modifiers.contains(.command)) visible=\(isVisible) keyWindow=\(window?.isKeyWindow == true)"), category: .ui)
+        }
         let addTagTrigger = addTagShortcutTrigger(for: event, modifiers: modifiers)
         let addCommentTrigger = addCommentShortcutTrigger(for: event, modifiers: modifiers)
         let isAddTagShortcut = addTagTrigger != nil
@@ -3097,6 +3115,11 @@ extension TimelineWindowController {
             } else {
                 return false
             }
+        }
+
+        if Self.isFrameTextScanShortcut(keyCode: event.keyCode, modifiers: modifiers) {
+            timelineViewModel?.scanCurrentFrameText(source: "keyboard")
+            return true
         }
 
         // Escape key - cascading behavior based on current state
@@ -3267,6 +3290,12 @@ extension TimelineWindowController {
             return true
         }
 
+        let quickFilterTextInputActive = window?.firstResponder is NSTextView || window?.firstResponder is NSTextField
+        if let filter = Self.quickFilterShortcut(keyCode: event.keyCode, modifiers: modifiers, isTextInputActive: quickFilterTextInputActive) {
+            applyPlayheadFilter(filter)
+            return true
+        }
+
         // Check if it's the toggle shortcut (uses saved shortcut config)
         let shortcutConfig = loadTimelineShortcut()
         let expectedKeyCode = keyCodeForString(shortcutConfig.key)
@@ -3347,12 +3376,6 @@ extension TimelineWindowController {
         if addCommentTrigger != nil {
             recordShortcut("opt+c")
             openAddCommentComposerAtPlayhead(source: "keyboard_opt_c")
-            return true
-        }
-
-        // Option+F to toggle app filter for the current playhead frame
-        if let trigger = quickAppFilterTrigger(for: event, modifiers: modifiers) {
-            togglePlayheadAppFilter(trigger: trigger)
             return true
         }
 
@@ -4222,11 +4245,13 @@ extension Notification.Name {
 /// This is required for text fields to receive keyboard input properly
 class KeyableWindow: NSWindow {
     var onEscape: (() -> Void)?
+    var onQuickFilterKeyEquivalent: ((NSEvent) -> Bool)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, onQuickFilterKeyEquivalent?(event) == true { return true }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if event.type == .keyDown, modifiers.isEmpty, event.keyCode == 53 {
             onEscape?()
@@ -4250,11 +4275,13 @@ class KeyableWindow: NSWindow {
 /// menu-bar ownership during launch.
 class KeyablePanel: NSPanel {
     var onEscape: (() -> Void)?
+    var onQuickFilterKeyEquivalent: ((NSEvent) -> Bool)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, onQuickFilterKeyEquivalent?(event) == true { return true }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if event.type == .keyDown, modifiers.isEmpty, event.keyCode == 53 {
             onEscape?()

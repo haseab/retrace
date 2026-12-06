@@ -223,6 +223,25 @@ extension SettingsView {
         }
     }
 
+    func updateRecordAllDisplaysSetting(enabled: Bool) {
+        Task {
+            await applyCaptureConfigMutation(
+                successLog: "[SettingsView] Record all displays updated",
+                failureLog: "[SettingsView] Failed to update record all displays",
+                transform: { $0.updating(recordAllDisplays: enabled) },
+                onSuccess: { _ in
+                    showCaptureUpdateFeedback()
+                    Task {
+                        try? await coordinatorWrapper.coordinator.recordMetricEvent(
+                            metricType: .multiDisplayAction,
+                            metadata: "{\"action\":\"toggle\",\"enabled\":\(enabled),\"outcome\":\"applied\"}"
+                        )
+                    }
+                }
+            )
+        }
+    }
+
     func updateCaptureOnWindowChangeSetting() {
         if isProgrammaticWindowChangeCaptureToggleChange {
             isProgrammaticWindowChangeCaptureToggleChange = false
@@ -515,11 +534,18 @@ extension SettingsView {
 
     /// Reset all Advanced settings to defaults
     func resetAdvancedSettings() {
+        recordAllDisplays = false
+        updateRecordAllDisplaysSetting(enabled: false)
         showFrameIDs = SettingsDefaults.showFrameIDs
         enableFrameIDSearch = SettingsDefaults.enableFrameIDSearch
         enableRetraceCLI = SettingsDefaults.enableRetraceCLI
         showVideoControls = SettingsDefaults.showVideoControls
         showMenuBarCaptureFeedback = SettingsDefaults.showMenuBarCaptureFeedback
         refreshRetraceCLIStatus()
+
+        // Semantic search is off by default. The index and the downloaded models are kept; "Remove Index"
+        // deletes the vectors. A download still running is stopped and turns nothing on. Only a switch that
+        // was on is turned off (and recorded as turned off).
+        SemanticSearchSettingsModel.shared(for: coordinatorWrapper.coordinator).resetToDefaults()
     }
 }

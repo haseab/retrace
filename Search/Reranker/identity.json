@@ -1,0 +1,38 @@
+{
+  "repo": "cross-encoder/ettin-reranker-68m-v1",
+  "revision": "d166fa88ddde3c42bc3ee92f7df476d941c8204a",
+  "files": {
+    "1_Pooling/config.json": "6147ee30f9df2901f83bc99fbbae3951a64ba3333db85252164c0e849888a67b",
+    "2_Dense/config.json": "b2a82c8f8d4ea4c5b87af1e633f65a5348f44d1c0c7f2de2913d17f9973080b3",
+    "2_Dense/model.safetensors": "ee9b8a9186fffb05cea0cd73e2ccfc8a4bf641c075d8f304e5c4e4f5fe0716d0",
+    "3_LayerNorm/config.json": "f3d06c06d736484f4a308c6e27a057c500c109cb372e9a0702bce14afa3952f1",
+    "3_LayerNorm/model.safetensors": "3906f4be69408f4f370c7bfdc2de6ef825d4d1f4da4f01221d831336c0e3a91a",
+    "4_Dense/config.json": "0025e3b35cee1a6508f38e90524450075319b0b8cc0c34d4dfcbf56af5ca9ba0",
+    "4_Dense/model.safetensors": "1a391820f020c8fc3efb1da894e1719cfdfb8a6c73d214f34f5b1802bac8b9dd",
+    "README.md": "bdcf7a39e16bd06e5e934dc1545dbef7fd6806b8f1fbed2e5e813ade25885777",
+    "config.json": "de2d1d2f63fea40e28850f4b678c8e026ef399a72fbba2b157b391378e48f81a",
+    "config_sentence_transformers.json": "58704a86e4fe20f511de172ce623498c68991abfa7b330740d642d8e049affb7",
+    "model.safetensors": "d6aa3080446f53cbc7fc2af35621fcd149eeb8f93def521cadd5b57654f2c422",
+    "modules.json": "d8394ab6c24cb0fb80229dafb886fac022ff489e757e3e6ed7d69603d5ae5942",
+    "sentence_bert_config.json": "3084164002c0bca01b0259c5327123803fce32e660a57feb93184ffead186fc8",
+    "tokenizer.json": "28c5e078e4c52aa37cf0e6de1a212878f3dbd58dd1c70466298efe0b6b86db35",
+    "tokenizer_config.json": "2b85302525d8c528a9e1fbaea2733472bd00d4755eae881441c8c52b90e2d600"
+  },
+  "sizes": {
+    "1_Pooling/config.json": 89,
+    "2_Dense/config.json": 228,
+    "2_Dense/model.safetensors": 1048664,
+    "3_LayerNorm/config.json": 24,
+    "3_LayerNorm/model.safetensors": 4248,
+    "4_Dense/config.json": 213,
+    "4_Dense/model.safetensors": 2196,
+    "README.md": 66854,
+    "config.json": 1946,
+    "config_sentence_transformers.json": 257,
+    "model.safetensors": 272589832,
+    "modules.json": 678,
+    "sentence_bert_config.json": 241,
+    "tokenizer.json": 3583327,
+    "tokenizer_config.json": 488
+  }
+}

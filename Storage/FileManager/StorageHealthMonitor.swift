@@ -434,6 +434,10 @@ public struct StorageHealthStats: Sendable {
 public struct DiskSpaceMonitor {
     public static func availableBytes(at url: URL) throws -> Int64 {
         do {
+            // The health monitor reuses its URL across checks. Discard cached
+            // capacity so freed space is reflected in the next health update.
+            var url = url
+            url.removeAllCachedResourceValues()
             let values = try url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
             if let cap = values.volumeAvailableCapacityForImportantUsage {
                 return Int64(cap)
