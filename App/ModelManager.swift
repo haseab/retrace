@@ -71,6 +71,7 @@ public actor ModelManager {
     ) async throws -> URL
 
     private let modelsDirectory: URL
+    private var verifiedFiles: [String: String] = [:]
     private let fetch: Fetch
     /// The download running for each model file, shared by everyone who asked for that model.
     private var inFlight: [String: InFlightDownload] = [:]
@@ -121,6 +122,21 @@ public actor ModelManager {
 
     public func getModelStatus(_ model: ModelInfo) async -> ModelStatus {
         Self.status(of: model, in: modelsDirectory)
+    }
+
+    /// Existing files are checked once per size/mtime, off the actor, before activation.
+    public func isVerifiedModelDownloaded(_ model: ModelInfo) async -> Bool {
+        let status = Self.status(of: model, in: modelsDirectory)
+        guard status.isValid, let url = status.localPath,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let date = attributes[.modificationDate] as? Date, let size = attributes[.size] as? NSNumber else { return false }
+        let stamp = "\(size.int64Value):\(date.timeIntervalSince1970):\(model.sha256 ?? "")"
+        if verifiedFiles[model.filename] == stamp { return true }
+        let valid = await Task.detached(priority: .utility) { (try? Self.verify(url, is: model)) != nil }.value
+        guard valid, let after = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (after[.modificationDate] as? Date) == date, (after[.size] as? NSNumber) == size else { return false }
+        verifiedFiles[model.filename] = stamp
+        return true
     }
 
     private static func status(of model: ModelInfo, in directory: URL) -> ModelStatus {
@@ -216,7 +232,8 @@ public actor ModelManager {
 
         if inFlight[key] == nil {
             let status = Self.status(of: model, in: modelsDirectory)
-            if status.isValid, let localPath = status.localPath {
+            if status.isValid, let localPath = status.localPath, await isVerifiedModelDownloaded(model) {
+                try Task.checkCancellation()
                 Log.info("Model \(model.name) already downloaded", category: .app)
                 return localPath
             }
@@ -365,6 +382,7 @@ public actor ModelManager {
         let fileManager = FileManager.default
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         let destinationURL = directory.appendingPathComponent(model.filename)
+        try fileManager.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
         guard let url = URL(string: model.url) else {
             throw DownloadError.downloadFailed("Invalid URL: \(model.url)")

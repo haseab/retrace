@@ -15,7 +15,8 @@
 #
 # The approach (pinned tag, embedded Metal shaders) follows DigUp's scripts/build-llama.sh
 # (https://github.com/ARahim3/DigUp, MIT). DigUp also patches llama.cpp so that an embedding context does not
-# reserve a vocabulary's worth of logits per token; llama.cpp does that itself from v1.0.0 on, so there is no patch.
+# reserve a vocabulary's worth of logits per token; llama.cpp does that itself from v1.0.0 on.
+# A local patch selects MSL 3.1 for BF16-capable devices without Metal 4 tensor support.
 #
 # Usage: scripts/build_llama_embedding.sh        (needs git, cmake and Xcode; takes a few minutes the first time)
 set -euo pipefail
@@ -41,7 +42,7 @@ clear_swiftpm_manifest_cache() {
   rm -f "$db" "$db-shm" "$db-wal"
 }
 
-STAMP="$TAG macos$DEPLOYMENT_TARGET mtmd server"
+STAMP="$TAG macos$DEPLOYMENT_TARGET mtmd server metal-bf16-language-v1"
 if [[ -f "$OUT/lib/libllamacpp.a" && -x "$OUT/bin/llama-server" && "$(cat "$OUT/BUILD_STAMP" 2>/dev/null)" == "$STAMP" ]]; then
   echo "llama.cpp $TAG is already built in Vendors/llamacpp"
   clear_swiftpm_manifest_cache
@@ -68,6 +69,15 @@ if [[ "$(git -C "$SOURCE" rev-parse HEAD)" != "$COMMIT" ]]; then
   exit 1
 fi
 
+# Keep runtime BF16 capability and the embedded shader language in sync.
+PATCH="$PWD/scripts/patches/llama-metal-bf16-language.patch"
+if git -C "$SOURCE" apply --check "$PATCH" 2>/dev/null; then
+  git -C "$SOURCE" apply "$PATCH"
+elif ! git -C "$SOURCE" apply --reverse --check "$PATCH" 2>/dev/null; then
+  echo "llama.cpp Metal BF16 patch does not match the pinned source" >&2
+  exit 1
+fi
+
 GENERATOR=$(command -v ninja > /dev/null && echo Ninja || echo "Unix Makefiles")
 # The libraries (llama plus mtmd, the image encoder) and llama-server, without its web UI, its other tools or
 # anything downloaded at build time. The server only ever listens on this Mac, so it is built without TLS.
@@ -76,9 +86,9 @@ cmake -S "$SOURCE" -B "$BUILD" -G "$GENERATOR" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" -DCMAKE_OSX_ARCHITECTURES=arm64 \
   -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF -DGGML_BLAS=OFF \
   -DLLAMA_BUILD_MTMD=ON -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON \
-  -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_UI=OFF \
+  -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
   -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF > /dev/null
-cmake --build "$BUILD" --config Release -j "$(sysctl -n hw.ncpu)" --target llama mtmd llama-server > /dev/null
+cmake --build "$BUILD" --config Release -j "${LLAMA_BUILD_JOBS:-$(sysctl -n hw.ncpu)}" --target llama mtmd llama-server > /dev/null
 
 mkdir -p "$OUT/lib" "$OUT/include" "$OUT/bin"
 cp "$BUILD/bin/llama-server" "$OUT/bin/llama-server"

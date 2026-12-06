@@ -277,6 +277,7 @@ public struct SpotlightSearchOverlay: View {
             handleSearchEscape()
         }
         .onChange(of: viewModel.searchQuery) { newValue in
+            viewModel.markSearchInteraction()
             if newValue != viewModel.committedSearchQuery {
                 clearResultKeyboardNavigation()
             }
@@ -450,9 +451,9 @@ public struct SpotlightSearchOverlay: View {
 
             // Loading spinner (shown while searching, and dimmer while the result check is still going through
             // results that are already on screen)
-            if viewModel.isSearching || viewModel.isCheckingResults {
+            if viewModel.isSearching || viewModel.isCheckingResults || viewModel.isRefiningResults {
                 SpinnerView(size: 20, lineWidth: 2, color: viewModel.isSearching ? .white : .white.opacity(0.45))
-                    .help(viewModel.isSearching ? "Searching" : "Checking results")
+                    .help(viewModel.isSearching ? "Searching" : (viewModel.isRefiningResults ? "Improving relevance with the local OCR reranker" : "Checking results"))
                     // Keep search row height stable while loading so filter bar offset does not shift.
                     .frame(
                         width: SpotlightSearchLayoutMetrics.searchControlButtonSize,
@@ -1931,6 +1932,7 @@ public struct SpotlightSearchOverlay: View {
     }
 
     private func moveSelection(in results: [SearchResult], offset: Int) {
+        viewModel.markSearchInteraction()
         guard !results.isEmpty else { return }
         let currentIndex = keyboardSelectedResultIndex ?? 0
         let nextIndex = max(0, min(results.count - 1, currentIndex + offset))

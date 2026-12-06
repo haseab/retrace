@@ -220,6 +220,9 @@ public protocol EmbeddingStoreProtocol: Actor {
     /// Number of frames with OCR text in the FTS index (what there is to embed).
     func indexedDocumentCount() async throws -> Int
 
+    func semanticCoverage() async throws -> SemanticCoverage
+    func missingEmbeddingSources(kind: EmbeddingKind, model: String, limit: Int) async throws -> [FrameEmbeddingSource]
+
     /// Removes `kind` vectors made by any other model. Returns how many were removed.
     func deleteFrameEmbeddings(kind: EmbeddingKind, exceptModel model: String) async throws -> Int
 
@@ -289,6 +292,7 @@ public struct SemanticIndexStatus: Sendable, Equatable {
     /// Whether screenshots are being embedded too.
     public let imagesEnabled: Bool
     public let detail: String?
+    public let currentRecordingDate: Date?
 
     public init(
         state: State,
@@ -296,7 +300,8 @@ public struct SemanticIndexStatus: Sendable, Equatable {
         embeddedImages: Int = 0,
         indexedFrames: Int,
         imagesEnabled: Bool = false,
-        detail: String? = nil
+        detail: String? = nil,
+        currentRecordingDate: Date? = nil
     ) {
         self.state = state
         self.embeddedFrames = embeddedFrames
@@ -304,6 +309,7 @@ public struct SemanticIndexStatus: Sendable, Equatable {
         self.indexedFrames = indexedFrames
         self.imagesEnabled = imagesEnabled
         self.detail = detail
+        self.currentRecordingDate = currentRecordingDate
     }
 }
 
@@ -484,4 +490,92 @@ public enum SemanticCheckEvent: Sendable, Equatable {
     case started(asked: Int)
     /// One result was looked at. `isKept` is false when the model was not sure enough: the result should go.
     case decided(frameID: Int64, confidence: Double, isKept: Bool)
+}
+
+/// Shared consent and scheduling keys. Existing OCR power choices also govern embedding work.
+public enum SmarterSearchSettings {
+    public static let announcementKey = "smarterSearchAnnouncementDismissedV1"
+    public static let acceptedKey = "smarterSearchAcceptedV1"
+    public static let historyCutoffKey = "smarterSearchHistoryCutoff"
+    public static let preparingKey = "smarterSearchPreparationPending"
+    public static let pausedKey = "smarterSearchPreparationPaused"
+
+    public static func pauseReason(
+        defaults: UserDefaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard,
+        onPower: Bool, lowPower: Bool
+    ) -> String? {
+        if defaults.bool(forKey: pausedKey) { return "Preparation paused" }
+        if defaults.object(forKey: "ocrEnabled") as? Bool == false { return "Paused with OCR in Power Settings" }
+        if defaults.bool(forKey: "ocrOnlyWhenPluggedIn") && !onPower { return "Waiting for power" }
+        if defaults.bool(forKey: "ocrPauseInLowPowerMode") && lowPower { return "Paused in Low Power Mode" }
+        return nil
+    }
+}
+
+/// Counts only the current eligible document and matching model. Markers are separate from searchable vectors.
+public struct SemanticCoverage: Sendable, Equatable {
+    public var total: Int
+    public var text: Int
+    public var images: Int
+    public var skippedText: Int
+    public var skippedImages: Int
+    public var pendingImages: Int
+    public var awaitingOCR: Int
+    public var historicalTotal: Int?
+    public var historicalText: Int?
+    public var historicalImages: Int?
+    public var recentFrames: Int
+    public var observedDays: Double?
+    public init(total: Int, text: Int = 0, images: Int = 0, skippedText: Int = 0, skippedImages: Int = 0, pendingImages: Int = 0, awaitingOCR: Int = 0, historicalTotal: Int? = nil, historicalText: Int? = nil, historicalImages: Int? = nil, recentFrames: Int = 0, observedDays: Double? = nil) {
+        self.total = total; self.text = text; self.images = images
+        self.skippedText = skippedText; self.skippedImages = skippedImages; self.pendingImages = pendingImages
+        self.awaitingOCR = awaitingOCR
+        self.historicalTotal = historicalTotal; self.historicalText = historicalText; self.historicalImages = historicalImages
+        self.recentFrames = recentFrames; self.observedDays = observedDays
+    }
+    public var potentialTotal: Int { total + awaitingOCR }
+    public var remainingVectors: Int { max(0, total - text - skippedText) + max(0, total - images - skippedImages) + awaitingOCR * 2 }
+}
+
+public struct SmarterSearchStorageEstimate: Sendable, Equatable {
+    public let coverage: SemanticCoverage
+    public let missingModelBytes: Int64
+    public let freeBytes: Int64
+    public let rerankerReady: Bool
+    public let bundledRuntimeBytes: Int64
+    /// Existing recording and durable database growth, projected from the Dashboard's last seven days.
+    public let monthlyRecordingBytes: Int64?
+    /// The upper bound for vector payload; unavailable OCR/pixels may reduce it.
+    public var vectorBytes: Int64 { Int64(coverage.remainingVectors) * Int64(SemanticSearchSettings.dimension * 2) }
+    /// Conservative SQLite allowance, separately labeled as an estimate in the UI.
+    public var databaseAllowanceBytes: Int64 { Int64(coverage.remainingVectors) * 256 + (coverage.remainingVectors > 0 ? 4 * 1024 * 1024 : 0) }
+    public var additionalBytes: Int64 { missingModelBytes + vectorBytes + databaseAllowanceBytes }
+    /// Projects a 30-day month from up to 30 days of retained eligible history.
+    /// Includes two Float16 vectors and their SQLite allowance, regardless of indexing progress.
+    public var monthlySearchBytes: Int64? {
+        guard let days = coverage.observedDays, days >= 1, days.isFinite else { return nil }
+        let bytesPerFrame = Double(2 * (SemanticSearchSettings.dimension * 2 + 256))
+        return Int64((Double(coverage.recentFrames) * bytesPerFrame * 30 / days).rounded(.up))
+    }
+    public var monthlyStorageIncreasePercent: Double? {
+        guard let baseline = monthlyRecordingBytes, baseline > 0,
+              let additional = monthlySearchBytes else { return nil }
+        return Double(additional) / Double(baseline) * 100
+    }
+    /// Downloads can coexist with staging files, plus a small write-ahead-log reserve.
+    public var requiredFreeBytes: Int64 { additionalBytes + missingModelBytes + 64 * 1024 * 1024 }
+    public var hasCapacity: Bool { freeBytes >= requiredFreeBytes }
+    public init(coverage: SemanticCoverage, missingModelBytes: Int64, freeBytes: Int64, rerankerReady: Bool, bundledRuntimeBytes: Int64 = 0, monthlyRecordingBytes: Int64? = nil) {
+        self.coverage = coverage; self.missingModelBytes = missingModelBytes
+        self.freeBytes = freeBytes; self.rerankerReady = rerankerReady
+        self.bundledRuntimeBytes = bundledRuntimeBytes
+        self.monthlyRecordingBytes = monthlyRecordingBytes
+    }
+}
+
+public extension EmbeddingStoreProtocol {
+    func missingEmbeddingSources(kind: EmbeddingKind, model: String, limit: Int) async throws -> [FrameEmbeddingSource] { [] }
+    func semanticCoverage() async throws -> SemanticCoverage {
+        SemanticCoverage(total: try await indexedDocumentCount())
+    }
 }

@@ -123,3 +123,7 @@ local/
 
 # llama.cpp built for the semantic search helper (scripts/build_llama_embedding.sh)
 Vendors/llamacpp/
+
+# Generated, relocatable local reranker runtime (release build input).
+Search/Reranker/Runtime/
+Vendors/ettin-build/

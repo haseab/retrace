@@ -25,6 +25,10 @@ public actor SemanticIndexer {
     public struct Configuration: Sendable {
         /// Frames read from the database per text pass.
         public var batchSize = 64
+        /// Yield after an interactive search; deterministic concurrency tests may set this to zero.
+        public var searchYieldInterval: TimeInterval = 3
+        /// Quietly recover gaps such as a previously hidden recording being restored.
+        public var reconciliationInterval: TimeInterval = 300
         /// Frames read from the database per screenshot pass.
         public var imageBatchSize = 8
         /// Wait between passes when there is nothing to do, or while paused.
@@ -65,10 +69,15 @@ public actor SemanticIndexer {
     private let isImagesEnabled: @Sendable () -> Bool
     private let isReady: @Sendable (EmbeddingKind) -> SemanticIndexStatus.State?
     private let isOnPower: @Sendable () -> Bool
+    private let resourcePauseReason: @Sendable () -> String?
 
     private var task: Task<Void, Never>?
+    private var idleWait: Task<Void, Never>?
+    private var settingsChanged = false
     private var state: SemanticIndexStatus.State = .off
     private var detail: String?
+    private var currentRecordingDate: Date?
+    private var lastReconciliation: [EmbeddingKind: Date] = [:]
     private var prunedOtherModels: Set<EmbeddingKind> = []
     /// A frame waiting to be tried again for one kind.
     private struct Waiting: Hashable {
@@ -94,7 +103,8 @@ public actor SemanticIndexer {
         isEnabled: @escaping @Sendable () -> Bool = { SemanticSearchSettings.isEnabled },
         isImagesEnabled: @escaping @Sendable () -> Bool = { SemanticSearchSettings.isImagesEnabled },
         isReady: @escaping @Sendable (EmbeddingKind) -> SemanticIndexStatus.State?,
-        isOnPower: @escaping @Sendable () -> Bool = { !PowerStateMonitor.shared.isOnBattery }
+        isOnPower: @escaping @Sendable () -> Bool = { !PowerStateMonitor.shared.isOnBattery },
+        resourcePauseReason: @escaping @Sendable () -> String? = { nil }
     ) {
         self.store = store
         self.service = service
@@ -104,6 +114,7 @@ public actor SemanticIndexer {
         self.isImagesEnabled = isImagesEnabled
         self.isReady = isReady
         self.isOnPower = isOnPower
+        self.resourcePauseReason = resourcePauseReason
     }
 
     // MARK: - Lifecycle
@@ -114,12 +125,35 @@ public actor SemanticIndexer {
             while !Task.isCancelled {
                 guard let self else { return }
                 let wait = await self.runPass()
-                try? await Task.sleep(for: wait)
+                await self.waitBeforeNextPass(wait)
             }
         }
     }
 
+    /// Wake the existing loop without cancelling an embedding batch or starting a second worker.
+    public func settingsDidChange() {
+        settingsChanged = true
+        idleWait?.cancel()
+        start()
+    }
+
+    private func waitBeforeNextPass(_ duration: Duration) async {
+        guard !Task.isCancelled else { return }
+        if settingsChanged {
+            settingsChanged = false
+            return
+        }
+        let waiting = Task<Void, Never> {
+            do { try await Task.sleep(for: duration) } catch {}
+        }
+        idleWait = waiting
+        await waiting.value
+        idleWait = nil
+        settingsChanged = false
+    }
+
     public func stop() {
+        idleWait?.cancel()
         task?.cancel()
         task = nil
     }
@@ -127,6 +161,7 @@ public actor SemanticIndexer {
     /// Stops the loop and waits for the batch in flight to finish or be abandoned, so nothing is written after
     /// this returns. Call `start()` to resume.
     public func stopAndWait() async {
+        idleWait?.cancel()
         let running = task
         task = nil
         running?.cancel()
@@ -143,7 +178,8 @@ public actor SemanticIndexer {
             embeddedImages: images,
             indexedFrames: indexed,
             imagesEnabled: imagesWanted,
-            detail: detail
+            detail: detail,
+            currentRecordingDate: currentRecordingDate
         )
     }
 
@@ -177,19 +213,39 @@ public actor SemanticIndexer {
             set(blocked)
             return configuration.idleInterval
         }
-        if ProcessInfo.processInfo.isLowPowerModeEnabled
+        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        if let reason = SmarterSearchSettings.pauseReason(defaults: defaults, onPower: isOnPower(),
+                lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) {
+            await service.releaseModelsUnlessSearching()
+            set(.paused, detail: reason)
+            return configuration.idleInterval
+        }
+        if SemanticMemoryPressure.shared.isPressured
             || ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
             await service.releaseModelsUnlessSearching()
             set(.paused, detail: "Paused to save power")
             return configuration.idleInterval
         }
 
+        if let reason = resourcePauseReason() {
+            await service.releaseModelsUnlessSearching()
+            set(.paused, detail: reason)
+            return configuration.idleInterval
+        }
+        if await service.shouldYieldToSearch(interval: configuration.searchYieldInterval) {
+            set(.paused, detail: "Giving search priority")
+            return configuration.idleInterval
+        }
+        // Clear a previous pause before model startup or a batch can take time.
+        set(.indexing)
         do {
             let outcome = try await nextStep()
             switch outcome.step {
             case .embedded(let backfill):
                 set(.indexing)
-                return backfill ? configuration.backfillInterval : .zero
+                let level = defaults.object(forKey: "ocrProcessingLevel") as? Int ?? 3
+                let efficient = level <= 2 && !(defaults.bool(forKey: "autoMaxOCR") && isOnPower())
+                return efficient ? .seconds(2) : (backfill ? configuration.backfillInterval : .zero)
             case .stalled:
                 // Don't spin on a batch that keeps changing under us: come back to it shortly.
                 set(.indexing)
@@ -246,6 +302,20 @@ public actor SemanticIndexer {
         } else if try await hasWork(kind: .text) {
             waitingDetail = "Older history is indexed while on power"
         }
+        if onPower {
+            for kind in (images ? [EmbeddingKind.text, .image] : [.text]) {
+                if let previous = lastReconciliation[kind], Date().timeIntervalSince(previous) < configuration.reconciliationInterval { continue }
+                let sources = try await store.missingEmbeddingSources(kind: kind, model: model(kind),
+                    limit: kind == .image ? configuration.imageBatchSize : configuration.batchSize)
+                if await service.shouldYieldToSearch(interval: configuration.searchYieldInterval) { return (.nothing, "Giving search priority") }
+                if !sources.isEmpty {
+                    currentRecordingDate = sources.first?.createdAt
+                    let written = try await embedAndStore(sources, kind: kind, model: model(kind))
+                    if !written.isEmpty { return (.embedded(backfill: true), nil) }
+                }
+                lastReconciliation[kind] = Date()
+            }
+        }
         return (.nothing, waitingDetail)
     }
 
@@ -284,6 +354,7 @@ public actor SemanticIndexer {
             return .nothing
         }
 
+        currentRecordingDate = oldest.createdAt
         let stored = try await embedAndStore(sources, kind: kind, model: model)
         return stored.isEmpty ? .stalled : .embedded(backfill: backfill)
     }
@@ -441,5 +512,21 @@ public actor SemanticIndexer {
     private func set(_ state: SemanticIndexStatus.State, detail: String? = nil) {
         self.state = state
         self.detail = detail
+    }
+}
+
+/// Event-driven memory pressure avoids expensive polling and releases helpers at batch boundaries.
+private final class SemanticMemoryPressure: @unchecked Sendable {
+    static let shared = SemanticMemoryPressure()
+    private let lock = NSLock()
+    private var pressured = false
+    private let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .global(qos: .utility))
+    var isPressured: Bool { lock.withLock { pressured } }
+    private init() {
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.lock.withLock { self.pressured = !self.source.data.contains(.normal) }
+        }
+        source.resume()
     }
 }

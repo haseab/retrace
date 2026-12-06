@@ -24,6 +24,23 @@ final class ModelManagerDownloadTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
+    func testSameSizeCorruptedExistingModelIsReplacedAfterChecksumValidation() async throws {
+        let payload = Self.payload(seed: 2)
+        let model = Self.model(for: payload)
+        try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        let destination = modelsDirectory.appendingPathComponent(model.filename)
+        try Data(repeating: 0, count: payload.count).write(to: destination)
+        let network = StubNetwork(payload: payload, directory: downloadsDirectory, isHeld: false)
+        let manager = ModelManager(modelsDirectory: modelsDirectory, fetch: network.fetch)
+        let initiallyVerified = await manager.isVerifiedModelDownloaded(model)
+        XCTAssertFalse(initiallyVerified)
+        let url = try await manager.downloadModel(model)
+        XCTAssertEqual(network.fetchCount, 1)
+        XCTAssertEqual(try Data(contentsOf: url), payload)
+        let finallyVerified = await manager.isVerifiedModelDownloaded(model)
+        XCTAssertTrue(finallyVerified)
+    }
+
     // MARK: - One download per model
 
     func testTwoCallersAtOnceShareOneDownloadAndBothGetTheFile() async throws {

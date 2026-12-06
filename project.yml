@@ -251,11 +251,14 @@ targets:
     sources:
       - path: Search
         excludes:
+          - Reranker
           - Tests
           - VectorSearchTODO
           - README.md
           - AGENTS.md
           - PROGRESS.md
+      - path: Search/Reranker
+        buildPhase: resources
     dependencies:
       - target: Shared
     settings:

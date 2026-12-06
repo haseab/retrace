@@ -12,6 +12,57 @@ import SQLCipher
 /// that share words are close and everything else is roughly orthogonal. That is enough to exercise what this
 /// code owns: which frames get embedded and in what order, what is stored, and what a query returns.
 final class SemanticSearchTests: XCTestCase {
+    func testEmbeddingPowerPolicyUsesExistingOCRChoices() {
+        let suite = "test.embedding-power.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: "ocrEnabled")
+        XCTAssertNotNil(SmarterSearchSettings.pauseReason(defaults: defaults, onPower: true, lowPower: false))
+        defaults.set(true, forKey: "ocrEnabled")
+        defaults.set(true, forKey: "ocrOnlyWhenPluggedIn")
+        XCTAssertNotNil(SmarterSearchSettings.pauseReason(defaults: defaults, onPower: false, lowPower: false))
+        XCTAssertNil(SmarterSearchSettings.pauseReason(defaults: defaults, onPower: true, lowPower: false))
+        defaults.set(true, forKey: "ocrPauseInLowPowerMode")
+        XCTAssertNotNil(SmarterSearchSettings.pauseReason(defaults: defaults, onPower: true, lowPower: true))
+    }
+
+    func testCoverageDistinguishesSearchableVectorsFromSkippedMarkersInSQLite() async throws {
+        _ = try await insertFrame(text: "History with enough words for meaningful indexing")
+        let sources = try await database.embeddingSources(afterDocID: 0, limit: 10)
+        let source = try XCTUnwrap(sources.first)
+        let record = FrameEmbeddingRecord(frameID: source.frameID, docID: source.docID, vector: Data())
+        _ = try await database.storeFrameEmbeddings([record], from: [source], model: SemanticSearchSettings.modelIdentifier(for: .text))
+        let coverage = try await database.semanticCoverage()
+        XCTAssertEqual(coverage.total, 1)
+        XCTAssertEqual(coverage.text, 0, "A checked-but-empty marker is not a searchable frame")
+        XCTAssertEqual(coverage.skippedText, 1)
+        XCTAssertEqual(coverage.remainingVectors, 1, "Only its screenshot remains")
+    }
+
+    func testRestoredHiddenHistoryIsFoundEvenInsideCompletedCursorBounds() async throws {
+        _ = try await insertFrame(text: "Earlier searchable recording")
+        let frame = try await insertFrame(text: "Recorded history restored after hiding")
+        _ = try await insertFrame(text: "Later searchable recording")
+        let sources = try await database.embeddingSources(afterDocID: 0, limit: 10)
+        let bounds = sources.filter { $0.frameID != frame }
+        let vectors = try await embedder.embed(bounds.map(\.text))
+        let records = zip(bounds, vectors).map { source, values in
+            FrameEmbeddingRecord(frameID: source.frameID, docID: source.docID, vector: EmbeddingVector.storageData(values))
+        }
+        _ = try await database.storeFrameEmbeddings(records, from: bounds, model: model)
+        // A new tail frame must still wait for the normal batching policy.
+        _ = try await insertFrame(text: "New recording not yet due for its batch")
+        let tag: Tag
+        if let existing = try await database.getTag(name: "hidden") { tag = existing }
+        else { tag = try await database.createTag(name: "hidden") }
+        try await database.addTagToSegment(segmentId: SegmentID(value: segmentID), tagId: tag.id)
+        let hidden = try await database.missingEmbeddingSources(kind: .text, model: model, limit: 10)
+        XCTAssertTrue(hidden.isEmpty)
+        try await database.removeTagFromSegment(segmentId: SegmentID(value: segmentID), tagId: tag.id)
+        let restored = try await database.missingEmbeddingSources(kind: .text, model: model, limit: 10)
+        XCTAssertEqual(restored.map(\.frameID), [frame])
+    }
+
     private let model = "test-words/64"
     private let dimension = 64
     private var database: DatabaseManager!
@@ -74,6 +125,7 @@ final class SemanticSearchTests: XCTestCase {
         retryBackoff: TimeInterval = 300
     ) -> SemanticIndexer {
         var configuration = SemanticIndexer.Configuration()
+        configuration.searchYieldInterval = 0
         configuration.batchSize = batchSize
         configuration.retryBackoff = retryBackoff
         // By default a new frame is embedded on the next pass, as most tests expect.
@@ -713,6 +765,7 @@ final class SemanticSearchTests: XCTestCase {
     func testABatchThatCannotBeWrittenIsNotRetriedInATightLoop() async throws {
         try await insertUnrelatedFrames()
         var configuration = SemanticIndexer.Configuration()
+        configuration.searchYieldInterval = 0
         configuration.batchSize = 4
         configuration.newFrameMaximumWait = 0
         let indexer = SemanticIndexer(
@@ -750,7 +803,7 @@ final class SemanticSearchTests: XCTestCase {
 
         XCTAssertEqual(state, .upToDate)
         let status = await indexer.status()
-        XCTAssertEqual(status.embeddedFrames, 13, "it is accounted for")
+        XCTAssertEqual(status.embeddedFrames, 12, "Deleted history is excluded before preparation")
         let stored = try await database.frameEmbeddings(kind: .text, model: model, afterFrameID: -1, limit: 100)
         XCTAssertEqual(stored.count, 12)
         XCTAssertFalse(stored.contains { $0.frameID == flight })
@@ -1242,6 +1295,51 @@ final class SemanticImageIndexingTests: XCTestCase {
         database = nil
     }
 
+    func testSettingsChangeWakesSleepingIndexerWithoutWaitingForIdlePoll() async throws {
+        try await insertFrame(text: "quarterly revenue forecast spreadsheet columns", topic: 0)
+        let resumed = Flag()
+        var configuration = SemanticIndexer.Configuration()
+        configuration.idleInterval = .seconds(60)
+        configuration.newFrameMaximumWait = 0
+        configuration.searchYieldInterval = 0
+        let indexer = SemanticIndexer(
+            store: database, service: service,
+            model: { $0 == .text ? "test-words/64" : "test-images/64" },
+            configuration: configuration,
+            isEnabled: { true }, isImagesEnabled: { false },
+            isReady: { _ in nil }, isOnPower: { true },
+            resourcePauseReason: { resumed.isSet ? nil : "Waiting for settings" }
+        )
+        await indexer.start()
+        for _ in 0..<100 {
+            if await indexer.status().state == .paused { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let paused = await indexer.status()
+        XCTAssertEqual(paused.state, .paused)
+        let embeddingGate = Gate()
+        words.hold = embeddingGate
+        resumed.set()
+        await indexer.settingsDidChange()
+        for _ in 0..<100 {
+            if await indexer.status().state == .indexing { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let starting = await indexer.status()
+        XCTAssertEqual(starting.state, .indexing, "Clear the old pause while the model is still preparing its first batch")
+        XCTAssertNil(starting.detail)
+        XCTAssertEqual(starting.embeddedFrames, 0)
+        embeddingGate.open()
+        for _ in 0..<100 {
+            if await indexer.status().embeddedFrames > 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await indexer.stopAndWait()
+        let finished = await indexer.status()
+        XCTAssertEqual(finished.embeddedFrames, 1, "Settings changes must interrupt the 60-second idle wait")
+        XCTAssertNotEqual(finished.state, .paused)
+    }
+
     private func makeIndexer(
         onPower: Bool = true,
         retryBackoff: TimeInterval = 300,
@@ -1250,6 +1348,7 @@ final class SemanticImageIndexingTests: XCTestCase {
         retryGrace: TimeInterval = 0
     ) -> SemanticIndexer {
         var configuration = SemanticIndexer.Configuration()
+        configuration.searchYieldInterval = 0
         configuration.batchSize = 4
         configuration.imageBatchSize = 2
         configuration.newFrameMaximumWait = 0

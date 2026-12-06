@@ -13,6 +13,7 @@ import SQLCipher
 /// Dependency injection container for all app services
 /// Owner: APP integration
 public actor ServiceContainer {
+    private var cachedRerankerRuntimeBytes: Int64?
     private static let rewindCutoffDateDefaultsKey = "rewindCutoffDate"
     private static let rewindSQLCipherPassword = "soiZ58XZJhdka55hLUp18yOtTUTDXz7Diu7Z4JzuwhRwGG13N6Z9RTVU1fGiKkuF"
     private static let rewindCipherCompatibility = 4
@@ -40,6 +41,7 @@ public actor ServiceContainer {
     public private(set) var semanticIndexer: SemanticIndexer?
     /// The result check (prototype); nil unless `SemanticCheckSettings` names its files.
     public private(set) var semanticChecker: SemanticCheckService?
+    public private(set) var textReranker: EttinReranker?
 
     // MARK: - Configuration
 
@@ -398,6 +400,11 @@ public actor ServiceContainer {
                     return .modelMissing
                 }
                 return nil
+            },
+            resourcePauseReason: {
+                guard let attributes = try? FileManager.default.attributesOfFileSystem(forPath: AppPaths.expandedStorageRoot),
+                      let free = attributes[.systemFreeSize] as? NSNumber else { return "Recording storage is unavailable" }
+                return free.int64Value < 64 * 1024 * 1024 ? "Waiting for free recording storage" : nil
             }
         )
         Self.semanticSearchCanRun.withLock {
@@ -407,6 +414,18 @@ public actor ServiceContainer {
         self.semanticIndexer = indexer
         await adapter.setSemanticSearch(semanticService)
         // The result check (prototype): only when the defaults name a server binary and model files.
+        let rerankDefaults = UserDefaults(suiteName: "io.retrace.app")
+        if let python = rerankDefaults?.string(forKey: TextRerankSettings.pythonPathKey),
+           let model = rerankDefaults?.string(forKey: TextRerankSettings.modelPathKey),
+           FileManager.default.isExecutableFile(atPath: python),
+           FileManager.default.fileExists(atPath: model),
+           let reranker = try? EttinReranker(pythonURL: URL(fileURLWithPath: python), modelPath: model) {
+            self.textReranker = reranker
+            await adapter.setTextReranker(reranker, isEnabled: Self.rerankEnabledProvider(defaults: rerankDefaults ?? .standard))
+        }
+
+        if self.textReranker == nil { await configureBundledTextReranker() }
+
         if let server = SemanticCheckSettings.serverPath,
            let model = SemanticCheckSettings.modelPath,
            let projector = SemanticCheckSettings.projectorPath {
@@ -733,6 +752,7 @@ public actor ServiceContainer {
         // }
 
         // Stop the result check's model server, if it is running
+        textReranker?.shutdown()
         await semanticChecker?.stop()
 
         // Stop processing queue workers
@@ -769,6 +789,72 @@ public actor ServiceContainer {
     }
 
     // MARK: - Semantic Search
+
+    public static var rerankerModelURL: URL {
+        URL(fileURLWithPath: AppPaths.expandedStorageRoot).appendingPathComponent("models/ettin-68m")
+    }
+
+    public static func rerankerAssets() throws -> [ModelManager.ModelInfo] {
+        struct Identity: Decodable { let repo: String; let revision: String; let files: [String: String]; let sizes: [String: Int64] }
+        let identity = try JSONDecoder().decode(Identity.self, from: EttinReranker.modelIdentityData())
+        return try identity.files.sorted { $0.key < $1.key }.map { name, checksum in
+            guard let size = identity.sizes[name], !name.contains(".."), !name.hasPrefix("/") else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return ModelManager.ModelInfo(name: "Ettin 68M", filename: "ettin-68m/" + name,
+                url: "https://huggingface.co/\(identity.repo)/resolve/\(identity.revision)/\(name)",
+                sizeBytes: size, purpose: "Local OCR relevance reranking", sha256: checksum)
+        }
+    }
+
+    public func configureBundledTextReranker() async {
+        guard textReranker == nil, let runtime = EttinReranker.bundledRuntimeURL,
+              let assets = try? Self.rerankerAssets() else { return }
+        for asset in assets {
+            guard await modelManager.isVerifiedModelDownloaded(asset) else { return }
+        }
+        let reranker = EttinReranker(executableURL: runtime, modelPath: Self.rerankerModelURL.path)
+        textReranker = reranker
+        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        await dataAdapter?.setTextReranker(reranker, isEnabled: Self.rerankEnabledProvider(defaults: defaults))
+    }
+
+    /// Keep the ranking callback bound to the same app preference source as Settings.
+    nonisolated static func rerankEnabledProvider(defaults: UserDefaults) -> @Sendable () -> Bool {
+        // UserDefaults supports concurrent access; retain it behind a Sendable lock for this callback.
+        let preferences = OSAllocatedUnfairLock(uncheckedState: defaults)
+        return {
+            let flags = preferences.withLock {
+                ($0.bool(forKey: SemanticSearchSettings.enabledDefaultsKey),
+                 $0.bool(forKey: TextRerankSettings.enabledKey))
+            }
+            Log.info("[Search] App rerank switches: smartSearch=\(flags.0), reranking=\(flags.1)", category: .search)
+            return flags.0 && flags.1
+        }
+    }
+
+    public func clearTextReranker() async {
+        textReranker?.shutdown()
+        textReranker = nil
+        await dataAdapter?.setTextReranker(nil)
+    }
+
+    public func bundledRerankerBytes() -> Int64 {
+        if let cachedRerankerRuntimeBytes { return cachedRerankerRuntimeBytes }
+        guard let directory = EttinReranker.bundledRuntimeURL?.deletingLastPathComponent(),
+              let enumerator = FileManager.default.enumerator(at: directory,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { return 0 }
+        var bytes: Int64 = 0
+        for case let url as URL in enumerator {
+            if let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), values.isRegularFile == true {
+                bytes += Int64(values.fileSize ?? 0)
+            }
+        }
+        cachedRerankerRuntimeBytes = bytes
+        return bytes
+    }
+
+    public func bundledRerankerAvailable() -> Bool { EttinReranker.bundledRuntimeURL != nil || textReranker != nil }
 
     /// Where the embedding model is kept (inside the storage root, with any other downloaded models).
     public static var semanticModelURL: URL {

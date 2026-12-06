@@ -353,6 +353,7 @@ struct DashboardContentView: View {
     @StateObject private var dashboardViewModel: DashboardViewModel
 
     @State private var selectedView: DashboardSelectedView = .dashboard
+    @State private var smarterSearchFocusRequest: UUID?
     @State private var currentSettingsTabTitle = SettingsTab.general.rawValue
     @State private var showFeedbackSheet = false
     @State private var showOnboarding: Bool? = nil
@@ -522,7 +523,8 @@ struct DashboardContentView: View {
             showFeedbackSheet = true
             DashboardWindowController.shared.show()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .openSystemMonitor)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .openSystemMonitor)) { notification in
+            smarterSearchFocusRequest = notification.userInfo?["target"] as? String == "smarter-search-progress" ? UUID() : nil
             withAnimation(.easeInOut(duration: 0.2)) {
                 selectedView = .monitor
             }
@@ -581,7 +583,7 @@ struct DashboardContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
         case .monitor:
-            SystemMonitorView(coordinator: coordinator)
+            SystemMonitorView(coordinator: coordinator, smarterSearchFocusRequest: smarterSearchFocusRequest)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }

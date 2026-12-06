@@ -87,6 +87,7 @@ UI/
 │           ├── TagManagementSettingsView.swift
 │           ├── AdvancedSettingsView.swift
 │           ├── SemanticSearchSettingsView.swift # Semantic Search card (Advanced tab + settings search); observes the shared SemanticSearchSettingsModel
+│           ├── SmarterSearchViews.swift # Consent sheet, model details, announcement and System Monitor card
 │           ├── SettingsFeedbackActions.swift
 │           ├── SettingsUtilityActions.swift
 │           └── SettingsLaunchAndResetActions.swift
@@ -748,3 +749,26 @@ You depend on:
 8. Add UI tests for behaviorally significant flows when warranted
 
 Focus on getting the timeline + search working first before polishing dashboard/settings.
+
+The Semantic Search card includes optional Ettin 68M relevance reranking after
+a verified runtime is configured. Its switch is shared through
+`SemanticSearchSettingsModel`, disabled until semantic search and model availability
+are ready, and reports user changes through the coordinator daily metrics.
+
+UI/Views/Settings/Sections/SmarterSearchViews.swift contains the shared opt-in confirmation, model details, blue Dashboard announcement, and native System Monitor preparation card. The shared settings model owns consent, storage estimates and pause state. Power Settings couples embedding scheduling to the existing OCR controls when enabled.
+Closing the Smart Search confirmation (X or Escape) leaves the announcement visible. Only the announcement's own X persists dismissal; Settings can still reopen setup.
+The opt-in `SemanticSearchSettingsModelTests.testInteractiveSmarterSearchPreview` hosts the native components in an isolated XCTest window with sample history and mocked downloads. It does not initialize production services. Computer-use verification still requires actual observed interaction evidence; creating this window alone is not a visual pass.
+
+Dashboard observes the shared Smart Search preparation state while visible. Its active status hint opens System Monitor at the stable Smarter Search progress anchor. Model download rows retain verified completion across stage changes and pauses; progress navigation records the fixed `progress_opened` daily-metrics action.
+
+Smarter Search monitors refresh on OCRPowerSettingsNotification.didApply, so power-setting changes do not wait for the paused-card polling interval.
+
+Native Settings commands route to the dashboard settings page through LaunchMenuRouting. The Settings scene uses NativeSettingsRouteView to close and redirect restored or externally opened native windows; it must never contain an empty placeholder. UI/Tests/Settings/NativeSettingsRoutingTests.swift exercises the real AppKit window close and coalesced navigation behavior.
+
+System Monitor owns the one-second Smarter Search refresh while visible. Shared settings-model reads join one in-flight task, and only monitor ticks update activity counts, accumulated into 30 one-minute bars like OCR; Dashboard/Settings polling resumes when the monitor closes. Coverage cache freshness matches the monitor cadence.
+
+Smarter Search renders minute activity with the same ActivityBarChart used by OCR and encoding, including empty bars, time axis, scaling and hover details. Its dated history is provided by the shared settings model.
+
+Search refinement is cancelled by explicit navigation, selection, dismissal or a new query, never by passive result-area hover. Existing local reranking metrics distinguish presentation requests, publication and discard from backend scoring outcomes.
+
+SearchFilterBar exposes a per-window Text reranking on/off chip in Relevance order. Switching cancels pending refinement and re-runs retrieval to restore the original hybrid order when off. Global consent/settings still apply; local control changes use fixed semantic_search_rerank control metrics.

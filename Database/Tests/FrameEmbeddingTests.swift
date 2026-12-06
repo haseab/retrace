@@ -12,6 +12,33 @@ final class FrameEmbeddingTests: XCTestCase {
     private var videoID: Int64 = 0
     private var segmentID: Int64 = 0
 
+    func testMonthlySearchGrowthUsesRecentHistoryAndIncludesStoredVectors() async throws {
+        let old = try await insertFrame(text: "Earlier project notes", index: 0)
+        let recent = try await insertFrame(text: "Recent project notes", index: 1)
+        let now = Date().timeIntervalSince1970 * 1000
+        guard let db = await database.getConnection() else { return XCTFail("No database connection") }
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE frame SET createdAt=\(now - 45 * 86400000) WHERE id=\(old.frameID)", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE frame SET createdAt=\(now - 5 * 86400000) WHERE id=\(recent.frameID)", nil, nil, nil), SQLITE_OK)
+        let coverage = try await database.semanticCoverage()
+        XCTAssertEqual(coverage.recentFrames, 1)
+        XCTAssertEqual(coverage.observedDays ?? 0, 30, accuracy: 0.001)
+        let estimate = SmarterSearchStorageEstimate(coverage: coverage, missingModelBytes: 0, freeBytes: 0, rerankerReady: true)
+        XCTAssertEqual(estimate.monthlySearchBytes, 1536)
+        let comparison = SmarterSearchStorageEstimate(coverage: coverage, missingModelBytes: 0,
+            freeBytes: 0, rerankerReady: true, monthlyRecordingBytes: 30_720)
+        XCTAssertEqual(try XCTUnwrap(comparison.monthlyStorageIncreasePercent), 5, accuracy: 0.001)
+        XCTAssertNil(estimate.monthlyStorageIncreasePercent, "Missing recording history must not invent a percentage")
+        let zeroBaseline = SmarterSearchStorageEstimate(coverage: coverage, missingModelBytes: 0,
+            freeBytes: 0, rerankerReady: true, monthlyRecordingBytes: 0)
+        XCTAssertNil(zeroBaseline.monthlyStorageIncreasePercent, "A zero baseline must not divide by zero")
+        _ = try await store([(source: recent, vector: Data(repeating: 0, count: 512))], model: SemanticSearchSettings.modelIdentifier(for: .text))
+        let indexedCoverage = try await database.semanticCoverage()
+        let indexedEstimate = SmarterSearchStorageEstimate(coverage: indexedCoverage, missingModelBytes: 0, freeBytes: 0, rerankerReady: true)
+        XCTAssertEqual(indexedEstimate.monthlySearchBytes, estimate.monthlySearchBytes, "Indexing progress must not reduce the projected recording rate")
+        let empty = SmarterSearchStorageEstimate(coverage: SemanticCoverage(total: 0), missingModelBytes: 0, freeBytes: 0, rerankerReady: true)
+        XCTAssertNil(empty.monthlySearchBytes, "No history must not produce an invented growth estimate")
+    }
+
     override func setUp() async throws {
         database = DatabaseManager(databasePath: "file:memdb_\(UUID().uuidString)?mode=memory&cache=private")
         try await database.initialize()

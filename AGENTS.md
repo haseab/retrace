@@ -72,6 +72,12 @@ retrace/
 ├── Package.swift                # Swift Package Manager configuration
 ├── scripts/                     # Build/release/validation scripts
 │   ├── create-release.sh        # Signed Release archive/export helper
+│   ├── validate_metal_bf16.py # Real-kernel BF16 regression and embedding parity check
+│   ├── patches/llama-metal-bf16-language.patch # Match BF16 runtime support to Metal shader language
+│   ├── dev_app_identity.py # Pins and verifies the Dev bundle/code-signing identifier
+│   ├── build_ettin_runtime.py # Freezes the standalone local reranker runtime
+│   ├── sign_ettin_runtime.sh # Signs nested generated runtime code before release
+│   ├── setup_ettin_reranker.py # Optional pinned Ettin 68M runtime/model preparation
 │   ├── build_llama_embedding.sh # Builds pinned llama.cpp (library + llama-server) into Vendors/llamacpp, then clears SwiftPM's manifest cache
 │   ├── check_no_nanoseconds_sleep.sh # Guardrail for Task.sleep(nanoseconds:)
 │   ├── validate_sleep_wake_stability.sh # Sleep/wake soak validation workflow
@@ -103,6 +109,7 @@ retrace/
 │       ├── CaptureProtocol.swift
 │       ├── ProcessingProtocol.swift
 │       ├── SearchProtocol.swift
+│       ├── TextReranking.swift    # Local raw-score text reranking protocol and settings
 │       ├── SemanticSearchProtocol.swift # Semantic search settings, EmbeddingStoreProtocol, SemanticMatch, index status
 │       └── MigrationProtocol.swift
 │
@@ -156,7 +163,10 @@ retrace/
 │   ├── IngestionManager.swift   # Search index ingestion
 │   ├── QueryParser/             # Query parsing (app:, date:, -exclude)
 │   ├── Ranking/                 # Result ranking implementation
+│   ├── Reranker/                # Bundled local Ettin helper and pinned asset checksums
 │   ├── Semantic/                # Semantic search: helper client, vector index, image sizing, service, background indexer
+│   │   ├── EttinReranker.swift   # Bounded local Metal OCR/title reranker
+│   │   └── SemanticCheckService.swift # Optional local decision-model result checker (prototype)
 │   ├── VectorSearchTODO/        # Earlier Nomic-based prototype, superseded by Semantic/ (excluded from build)
 │   └── Tests/
 │
@@ -525,3 +535,33 @@ Then check which path actually executes and fix the right code.
 ---
 
 _This file follows the AGENTS.md standard for AI agent guidance. Last updated: 2026-11-12_
+
+## Isolated local experiments
+
+`local/decision-rerank/` is an ignored local-only experiment with its own AGENTS.md.
+It compares saved 256-dimensional image retrieval with local decision scores,
+without changing production preferences or recording databases. Setup, workers,
+measurements and local review artifacts remain separate from application behavior.
+
+`local/corpus-benchmark/` contains the ignored full-corpus benchmark coordinator.
+The opt-in `SemanticSearchLiveTests.testFullCorpusBenchmark` exercises copied
+database indexing and DataAdapter retrieval without production preferences.
+
+Optional Ettin 68M reranking uses `Shared/Protocols/TextReranking.swift`,
+`Search/Semantic/EttinReranker.swift` and bundled `Search/Reranker/` resources.
+`Search/Tests/EttinRerankerTests.swift` checks pipe scores and an opt-in pinned
+Metal integration. Setup uses `scripts/setup_ettin_reranker.py`; it downloads
+public pinned assets separately from local inference and can register an existing
+verified runtime. Settings exposes the optional switch after runtime preparation.
+
+Smarter Search consent and storage estimates use shared SemanticCoverage, SmarterSearchStorageEstimate and SmarterSearchSettings in Shared/Protocols/SemanticSearchProtocol.swift. scripts/build_ettin_runtime.py freezes an optional relocatable Ettin helper into ignored Search/Reranker/Runtime resources before release; setup weights remain pinned and separately downloaded.
+
+`scripts/sign_ettin_runtime.sh` signs generated nested reranker code before the release archive. `create-release.sh` now requires a packaged standalone runtime; developer-only Python registration is not a release fallback.
+
+SemanticIndexStatus includes the current recording batch date. SemanticCoverage distinguishes historical coverage from newly captured frames using the accepted activation cutoff. The adapter exposes optional UI refinement separately from initial retrieval; CLI/default search retains synchronous refinement behavior.
+
+`local/dev-deployment/` holds ignored Dev packaging and date-range copy tools. Its generated source copy uses a separate development namespace, preferences, storage root and instance lock. Dev installation preserves the prior app, leaves capture paused and keeps model setup behind consent.
+
+Retrace Dev uses `io.retrace.app.dev` for both its bundle and code-signing identifiers. `scripts/dev_app_identity.py` is the canonical pin: Dev packaging must use its `sign` command and verify the result before installation. Keep the existing signing certificate stable across updates; never derive a signing identifier from a binary UUID or use ad-hoc signing for Dev updates.
+
+App integration explicitly supplies the reranker enablement callback from its app preference source; Shared fallback and Settings reads both use standard preferences if the named suite cannot be created. The callback continues to honor both Smart Search and reranking switches.

@@ -655,3 +655,11 @@ With junction tables and proper indexes:
 - **Database size**: ~500MB metadata/month + ~150GB text regions + ~50MB junctions
 
 Trade-off: Slightly more complex writes (populate junction tables + text regions), but **massive** read speedups and professional UI.
+
+Local text reranking records `semantic_search_rerank` daily metrics with model,
+candidate count, outcome and elapsed milliseconds, and `semantic_search_rerank_toggled`
+with on/off only. Query text, OCR, frame identifiers and paths are not recorded.
+
+EmbeddingQueries.semanticCoverage aggregates current eligible documents and separates vector, skipped and waiting counts for storage estimation and System Monitor. Daily metrics include fixed Smarter Search preparation actions.
+
+Reranking metrics also distinguish presentation, refinement and scoring stages, with fixed skip/cancellation/timeout reasons. Diagnostic metadata still excludes query text, OCR and frame identifiers.

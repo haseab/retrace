@@ -61,6 +61,77 @@ final class SearchLoadMoreDeduplicationTests: XCTestCase {
         return viewModel
     }
 
+    func testRefinementDoesNotDelayFirstResultsOrMoveAnInteractedPage() async throws {
+        let initial = page([1, 2], next: nil)
+        let model = SearchViewModel(coordinator: AppCoordinator(), executeSearch: { _ in initial }, refineResults: { result in
+            try? await Task.sleep(for: .milliseconds(150))
+            return SearchResults(query: result.query, results: result.results.reversed(), searchTimeMs: 150)
+        })
+        model.searchMode = .relevant; model.searchQuery = "refund"
+        await model.performSearch(query: "refund", trigger: "test")
+        XCTAssertEqual(model.results?.results.map(\.id.value), [1, 2])
+        XCTAssertFalse(model.isSearching)
+        model.markSearchInteraction()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(model.results?.results.map(\.id.value), [1, 2])
+        model.cancelSearch()
+    }
+
+    func testRefinementPublishesWhenResultsHaveNotBeenNavigated() async throws {
+        let initial = page([1, 2], next: nil)
+        let model = SearchViewModel(coordinator: AppCoordinator(), executeSearch: { _ in initial }, refineResults: { result in
+            try? await Task.sleep(for: .milliseconds(100))
+            return SearchResults(query: result.query, results: result.results.reversed(), searchTimeMs: 100)
+        })
+        model.searchMode = .relevant
+        model.searchQuery = "refund"
+        await model.performSearch(query: "refund", trigger: "test")
+        XCTAssertEqual(model.results?.results.map(\.id.value), [1, 2])
+        XCTAssertFalse(model.isSearching)
+        try await waitUntil { model.results?.results.map(\.id.value) == [2, 1] }
+        XCTAssertFalse(model.isRefiningResults)
+        model.cancelSearch()
+    }
+
+    func testTurningTextRerankingOffRestoresRetrievalAndOnRefinesAgain() async throws {
+        let initial = page([1, 2], next: nil)
+        let model = SearchViewModel(coordinator: AppCoordinator(), executeSearch: { _ in initial }, refineResults: { result in
+            try? await Task.sleep(for: .milliseconds(80))
+            return SearchResults(query: result.query, results: result.results.reversed(), searchTimeMs: 80)
+        })
+        model.searchMode = .relevant
+        model.searchQuery = "refund"
+        await model.performSearch(query: "refund", trigger: "test")
+        try await waitUntil { model.results?.results.map(\.id.value) == [2, 1] }
+        model.setTextRerankingEnabled(false)
+        XCTAssertFalse(model.isTextRerankingEnabled)
+        try await waitUntil { model.results?.results.map(\.id.value) == [1, 2] }
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(model.results?.results.map(\.id.value), [1, 2])
+        XCTAssertFalse(model.isRefiningResults)
+        model.setTextRerankingEnabled(true)
+        try await waitUntil { model.results?.results.map(\.id.value) == [2, 1] }
+        model.cancelSearch()
+    }
+
+    func testTurningTextRerankingOffDiscardsPendingRefinement() async throws {
+        let initial = page([1, 2], next: nil)
+        let model = SearchViewModel(coordinator: AppCoordinator(), executeSearch: { _ in initial }, refineResults: { result in
+            // Intentionally return a result even if cancelled, as an in-flight helper can do.
+            try? await Task.sleep(for: .milliseconds(150))
+            return SearchResults(query: result.query, results: result.results.reversed(), searchTimeMs: 150)
+        })
+        model.searchMode = .relevant
+        model.searchQuery = "refund"
+        await model.performSearch(query: "refund", trigger: "test")
+        model.setTextRerankingEnabled(false)
+        try await waitUntil { model.results != nil && !model.isSearching }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(model.results?.results.map(\.id.value), [1, 2])
+        XCTAssertFalse(model.isRefiningResults)
+        model.cancelSearch()
+    }
+
     func testAFrameAlreadyShownIsNotRepeatedByALaterPage() async throws {
         let pages = Pages([
             page([1, 2, 3], next: cursor(3)),

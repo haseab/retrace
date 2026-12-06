@@ -162,7 +162,8 @@ let package = Package(
                 "README.md",
                 "AGENTS.md",
                 "PROGRESS.md"
-            ]
+            ],
+            resources: [.copy("Reranker")]
         ),
         .testTarget(
             name: "SearchTests",

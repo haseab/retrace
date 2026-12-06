@@ -70,6 +70,7 @@ public struct DashboardView: View {
 
     @ObservedObject var viewModel: DashboardViewModel
     @StateObject private var coordinatorWrapper: AppCoordinatorWrapper
+    @StateObject private var smarterSearchModel: SemanticSearchSettingsModel
     @StateObject private var crashRecoveryBannerModel: CrashRecoveryBannerModel
     @ObservedObject var launchOnLoginReminderManager: LaunchOnLoginReminderManager
     @ObservedObject var milestoneCelebrationManager: MilestoneCelebrationManager
@@ -86,6 +87,7 @@ public struct DashboardView: View {
     @State private var showSessionsSheet = false
     @State private var usageActionRequest: DashboardUsageActionRequest?
     @State private var showSystemMonitor = false
+    @State private var smarterSearchStatusVisible = false
     @State private var showAppUsageDatePopover = false
     @State private var appUsageDateFocusRequestID: UUID?
     @State private var isHoveringAppUsageRangeReset = false
@@ -383,6 +385,7 @@ public struct DashboardView: View {
             || viewModel.storageHealthBanner != nil
             || viewModel.recentWALFailureCrash != nil
             || viewModel.recentCrashReport != nil
+            || smarterSearchModel.shouldShowAnnouncement
     }
 
     // MARK: - Initialization
@@ -397,6 +400,7 @@ public struct DashboardView: View {
     ) {
         self.viewModel = viewModel
         _coordinatorWrapper = StateObject(wrappedValue: AppCoordinatorWrapper(coordinator: coordinator))
+        _smarterSearchModel = StateObject(wrappedValue: SemanticSearchSettingsModel.shared(for: coordinator))
         _crashRecoveryBannerModel = StateObject(
             wrappedValue: CrashRecoveryBannerModel(coordinator: coordinator)
         )
@@ -545,6 +549,9 @@ public struct DashboardView: View {
                             }
                         )
                     }
+                    if smarterSearchModel.shouldShowAnnouncement {
+                        SmarterSearchAnnouncement(model: smarterSearchModel)
+                    }
                 }
                 .frame(maxWidth: dashboardMaxWidth)
                 .frame(maxWidth: .infinity)
@@ -646,9 +653,11 @@ public struct DashboardView: View {
         )
         .onAppear {
             installAppUsageRangeShortcutMonitorIfNeeded()
+            setSmarterSearchStatusVisible(true)
         }
         .onDisappear {
             removeAppUsageRangeShortcutMonitor()
+            setSmarterSearchStatusVisible(false)
         }
         .task {
             viewModel.isWindowVisible = true
@@ -668,9 +677,11 @@ public struct DashboardView: View {
             Task { await viewModel.loadStatistics(reason: "window_became_key") }
         }
         .onReceive(NotificationCenter.default.publisher(for: .dashboardDidOpen)) { _ in
+            setSmarterSearchStatusVisible(true)
             viewModel.isWindowVisible = true
         }
         .onReceive(NotificationCenter.default.publisher(for: .dashboardDidClose)) { _ in
+            setSmarterSearchStatusVisible(false)
             viewModel.isWindowVisible = false
         }
         .onReceive(NotificationCenter.default.publisher(for: .colorThemeDidChange)) { notification in
@@ -1040,10 +1051,25 @@ public struct DashboardView: View {
 
     // MARK: - Monitor Button
 
+    private func setSmarterSearchStatusVisible(_ visible: Bool) {
+        guard smarterSearchStatusVisible != visible else { return }
+        smarterSearchStatusVisible = visible
+        if visible { smarterSearchModel.cardDidAppear() }
+        else { smarterSearchModel.cardDidDisappear() }
+    }
+
     private var monitorButton: some View {
         MonitorButton(
             isProcessing: viewModel.ocrQueueDepth > 0,
-            tooltipText: systemMonitorTooltipText
+            tooltipText: systemMonitorTooltipText,
+            preparationHint: smarterSearchModel.dashboardPreparationHint,
+            onOpen: {
+                if smarterSearchModel.dashboardPreparationHint != nil {
+                    smarterSearchModel.openPreparationProgress()
+                } else {
+                    NotificationCenter.default.post(name: .openSystemMonitor, object: nil)
+                }
+            }
         )
     }
 
@@ -2774,19 +2800,24 @@ private struct LogoTriangle: Shape {
 private struct MonitorButton: View {
     let isProcessing: Bool
     let tooltipText: String
+    let preparationHint: String?
+    let onOpen: () -> Void
 
     @State private var heartbeatScale: CGFloat = 1.0
     @State private var isHovering = false
 
     var body: some View {
-        Button(action: {
-            NotificationCenter.default.post(name: .openSystemMonitor, object: nil)
-        }) {
-            ZStack {
+        Button(action: onOpen) {
+            HStack(spacing: 8) {
                 Image(systemName: "waveform.path.ecg")
                     .font(.retraceCalloutMedium)
-                    .foregroundColor(isProcessing ? .green : .retraceSecondary)
+                    .foregroundColor(preparationHint != nil ? .retraceAccent : isProcessing ? .green : .retraceSecondary)
                     .scaleEffect(isProcessing ? heartbeatScale : 1.0)
+                if let preparationHint {
+                    Text("Smart Search · " + preparationHint)
+                        .font(.retraceCaption2).foregroundColor(.retraceAccent)
+                        .lineLimit(1)
+                }
             }
             .padding(10)
             .background(Color.white.opacity(0.05))

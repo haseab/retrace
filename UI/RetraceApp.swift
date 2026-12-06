@@ -226,9 +226,13 @@ struct RetraceApp: App {
     var body: some Scene {
         // Windows are managed manually via window controllers.
         Settings {
-            EmptyView()
+            NativeSettingsRouteView()
         }
         .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") { LaunchMenuRouting.showSettings() }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
             CommandGroup(replacing: .newItem) {
                 // Remove "New Window" because window creation is managed by dedicated controllers.
             }

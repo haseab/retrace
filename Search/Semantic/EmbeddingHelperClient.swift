@@ -73,6 +73,18 @@ public final class EmbeddingHelperClient: TextEmbedding, ImageEmbedding, @unchec
     private let idleTimeout: TimeInterval
     private let requestTimeout: TimeInterval
     private let startupTimeout: TimeInterval
+    private let argumentPrefix: [String]
+    private let environment: [String: String]
+    private let shutdownGeneration = ShutdownGeneration()
+    /// Accessed only on the transport queue.
+    private var requestGeneration: UInt64 = 0
+
+    private final class ShutdownGeneration: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: UInt64 = 0
+        var current: UInt64 { lock.withLock { value } }
+        func advance() { lock.withLock { value &+= 1 } }
+    }
 
     /// How long a helper that was asked to quit has to exit before it is killed.
     private static let quitGrace: TimeInterval = 0.5
@@ -102,7 +114,9 @@ public final class EmbeddingHelperClient: TextEmbedding, ImageEmbedding, @unchec
         mediaModelPath: String? = nil,
         idleTimeout: TimeInterval = 120,
         requestTimeout: TimeInterval = 120,
-        startupTimeout: TimeInterval = 90
+        startupTimeout: TimeInterval = 90,
+        argumentPrefix: [String] = [],
+        environment: [String: String] = [:]
     ) {
         self.helperURL = helperURL
         self.modelPath = modelPath
@@ -110,6 +124,8 @@ public final class EmbeddingHelperClient: TextEmbedding, ImageEmbedding, @unchec
         self.idleTimeout = idleTimeout
         self.requestTimeout = requestTimeout
         self.startupTimeout = startupTimeout
+        self.argumentPrefix = argumentPrefix
+        self.environment = environment
     }
 
     deinit {
@@ -152,20 +168,33 @@ public final class EmbeddingHelperClient: TextEmbedding, ImageEmbedding, @unchec
         return try await send(["op": "image", "images": payload], count: images.count)
     }
 
+    /// Shares the same bounded transport, but returns raw scalar cross-encoder scores.
+    public func rerank(query: String, documents: [String]) async throws -> [Double] {
+        guard !documents.isEmpty else { return [] }
+        let rows = try await send(["op": "rerank", "query": String(query.prefix(6000)),
+                                   "documents": documents.map { String($0.prefix(6000)) }], count: documents.count)
+        guard rows.allSatisfy({ $0.count == 1 && $0[0].isFinite }) else {
+            throw EmbeddingHelperError.requestFailed("invalid reranking scores")
+        }
+        return rows.map { Double($0[0]) }
+    }
+
     private func send(_ body: [String: Any], count: Int) async throws -> [[Float]] {
         // Requests wait their turn on the queue. One whose caller has been cancelled by the time its turn comes
         // (a search that was superseded, or gave up on a slow helper) is dropped there, so it neither starts
         // the helper nor holds up the requests behind it. A request already with the helper runs to its reply
         // or its timeout.
         let cancelled = CancellationFlag()
+        let generation = shutdownGeneration.current
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 queue.async {
-                    guard !cancelled.isSet else {
+                    guard !cancelled.isSet, generation == self.shutdownGeneration.current else {
                         continuation.resume(throwing: CancellationError())
                         return
                     }
                     do {
+                        self.requestGeneration = generation
                         continuation.resume(returning: try self.request(body, count: count))
                     } catch {
                         // A helper in an unknown state is not reused, and gets nothing more written to it.
@@ -187,6 +216,7 @@ public final class EmbeddingHelperClient: TextEmbedding, ImageEmbedding, @unchec
     }
 
     public func shutdown() {
+        shutdownGeneration.advance()
         queue.async { self.stop(graceful: true) }
     }
 
@@ -259,7 +289,8 @@ public final class EmbeddingHelperClient: TextEmbedding, ImageEmbedding, @unchec
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
         process.executableURL = helperURL
-        process.arguments = ["--model", modelPath] + (mediaModelPath.map { ["--media", $0] } ?? [])
+        process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+        process.arguments = argumentPrefix + ["--model", modelPath] + (mediaModelPath.map { ["--media", $0] } ?? [])
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
@@ -370,10 +401,11 @@ public final class EmbeddingHelperClient: TextEmbedding, ImageEmbedding, @unchec
             descriptors.append(pollfd(fd: input.fileDescriptor, events: Int16(POLLOUT), revents: 0))
         }
         while true {
+            guard requestGeneration == shutdownGeneration.current else { throw CancellationError() }
             let now = DispatchTime.now()
             guard now < deadline else { throw timeout }
             let milliseconds = (deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000 + 1
-            let ready = poll(&descriptors, nfds_t(descriptors.count), Int32(min(milliseconds, 60_000)))
+            let ready = poll(&descriptors, nfds_t(descriptors.count), Int32(min(milliseconds, 100)))
             if ready > 0 { return descriptors[0].revents != 0 }
             if ready < 0, errno != EINTR { throw EmbeddingHelperError.exited }
         }

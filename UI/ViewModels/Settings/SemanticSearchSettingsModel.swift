@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import Shared
 import App
 
@@ -6,6 +7,9 @@ import App
 protocol SemanticSearchSettingsBackend: AnyObject, Sendable {
     var isSemanticSearchEnabled: Bool { get }
     func setSemanticSearchEnabled(_ enabled: Bool)
+    var isSemanticRerankEnabled: Bool { get }
+    func setSemanticRerankEnabled(_ enabled: Bool)
+    func semanticRerankAvailability() async -> Bool
     var isSemanticImagesEnabled: Bool { get }
     func setSemanticImagesEnabled(_ enabled: Bool)
     /// Whether this build can run the embedding model. May touch the disk, so it is async.
@@ -19,10 +23,25 @@ protocol SemanticSearchSettingsBackend: AnyObject, Sendable {
     ) async throws
     /// Counts frames in the database: not something to call more often than needed.
     func semanticSearchStatus() async -> SemanticIndexStatus
+    func prepareSmarterSearchReranker(progress: @escaping @Sendable (Double) -> Void) async throws
+    func smarterSearchStorageEstimate() async throws -> SmarterSearchStorageEstimate
+    func smarterSearchCoverage() async throws -> SemanticCoverage
+    func recordSmarterSearchAction(_ action: String)
+    func removeSmarterSearchData() async throws
     func removeSemanticIndex() async throws
 }
 
 extension AppCoordinator: SemanticSearchSettingsBackend {}
+
+extension SemanticSearchSettingsBackend {
+    func removeSmarterSearchData() async throws { try await removeSemanticIndex() }
+    func prepareSmarterSearchReranker(progress: @escaping @Sendable (Double) -> Void) async throws { throw CocoaError(.executableNotLoadable) }
+    func smarterSearchStorageEstimate() async throws -> SmarterSearchStorageEstimate {
+        SmarterSearchStorageEstimate(coverage: SemanticCoverage(total: 0), missingModelBytes: 0, freeBytes: 0, rerankerReady: false)
+    }
+    func smarterSearchCoverage() async throws -> SemanticCoverage { SemanticCoverage(total: 0) }
+    func recordSmarterSearchAction(_ action: String) {}
+}
 
 /// State behind the Semantic Search card: the two switches (search by meaning, and screenshots too), their
 /// one-time model downloads, and indexing progress.
@@ -55,11 +74,15 @@ final class SemanticSearchSettingsModel: ObservableObject {
     /// The first switch as shown: the stored setting, or what was asked for while its model downloads.
     @Published private(set) var isEnabled: Bool
     /// The second switch as shown, likewise.
+    @Published private(set) var isRerankEnabled: Bool
+    @Published private(set) var isRerankAvailable = false
     @Published private(set) var isImagesEnabled: Bool
     /// Whether this build has the embedding helper. Nil until that has been looked up.
     @Published private(set) var isAvailableInBuild: Bool?
     @Published private(set) var downloading: Model?
     @Published private(set) var downloadProgress: Double = 0
+    @Published private(set) var textModelReady: Bool?
+    @Published private(set) var imageModelReady: Bool?
     @Published private(set) var status: SemanticIndexStatus?
     @Published private(set) var errorMessage: String?
     @Published private(set) var isRemovingIndex = false
@@ -68,6 +91,178 @@ final class SemanticSearchSettingsModel: ObservableObject {
     let imageModelSizeMB: Int
 
     private let backend: any SemanticSearchSettingsBackend
+    private var powerSettingsObservation: AnyCancellable?
+    private let defaults: UserDefaults
+    @Published var isConfirmingActivation = false
+    @Published private(set) var preparingReranker = false
+    @Published private(set) var rerankerProgress: Double = 0
+    @Published private(set) var estimate: SmarterSearchStorageEstimate?
+    @Published private(set) var estimateError: String?
+    @Published private(set) var isEstimating = false
+    @Published private(set) var coverage: SemanticCoverage?
+    @Published private(set) var announcementDismissed: Bool
+    @Published private(set) var isPreparationPaused: Bool
+    @Published private(set) var recentCompletions: [Int] = []
+    private var lastCompletionTotal: Int?
+    private var completionMinuteCounts: [Int: Int] = [:]
+    private var latestCompletionMinute: Int?
+    var completionHistory: [ProcessingDataPoint] {
+        let minute = latestCompletionMinute ?? Int(Date().timeIntervalSince1970 / 60)
+        return (0..<30).reversed().map { offset in
+            ProcessingDataPoint(
+                minute: Date(timeIntervalSince1970: Double(minute - offset) * 60),
+                count: completionMinuteCounts[minute - offset] ?? 0
+            )
+        }
+    }
+    private var lastSampledRefreshGeneration: Int?
+    private var lastMonitorRefresh: ContinuousClock.Instant?
+    private var systemMonitorConsumers = 0
+    private var refreshTask: Task<Void, Never>?
+    private var refreshRequestedAgain = false
+    private var estimateTask: Task<Void, Never>?
+    private var estimateGeneration = 0
+    var shouldShowAnnouncement: Bool { !announcementDismissed && !isEnabled }
+    var isWaitingForOCR: Bool { isEnabled && defaults.object(forKey: "ocrEnabled") as? Bool == false }
+
+    func openOCRSettings() {
+        backend.recordSmarterSearchAction("ocr_settings_opened")
+        NotificationCenter.default.post(name: .openSettingsPowerOCRCard, object: nil)
+    }
+
+    enum ModelDownloadState { case checking, waiting, downloading, complete, paused, failed }
+
+    func modelDownloadState(_ model: Model) -> ModelDownloadState {
+        let ready = model == .text ? textModelReady : imageModelReady
+        if ready == true { return .complete }
+        if downloading == model { return .downloading }
+        if errorMessage != nil { return .failed }
+        if isPreparationPaused || status?.state == .paused { return .paused }
+        return ready == nil ? .checking : .waiting
+    }
+
+    var rerankerDownloadState: ModelDownloadState {
+        if isRerankAvailable { return .complete }
+        if preparingReranker { return .downloading }
+        if errorMessage != nil { return .failed }
+        if isPreparationPaused || status?.state == .paused { return .paused }
+        return .waiting
+    }
+
+    var shouldShowProgressCard: Bool {
+        isEnabled || downloading != nil || preparingReranker || hasIndex
+            || defaults.bool(forKey: SmarterSearchSettings.acceptedKey)
+    }
+
+    var dashboardPreparationHint: String? {
+        guard isEnabled || downloading != nil || preparingReranker
+                || defaults.bool(forKey: SmarterSearchSettings.preparingKey) else { return nil }
+        if downloading != nil { return "Downloading · \(Int(downloadProgress * 100))%" }
+        if preparingReranker { return "Preparing models" }
+        if errorMessage != nil || status?.state == .failed { return "Needs attention" }
+        if isPreparationPaused || status?.state == .paused { return "Paused" }
+        if status?.state == .upToDate { return nil }
+        return status?.state == .indexing ? "Preparing history" : "Preparing models"
+    }
+
+    func openPreparationProgress() {
+        backend.recordSmarterSearchAction("progress_opened")
+        NotificationCenter.default.post(name: .openSystemMonitor, object: nil,
+            userInfo: ["target": "smarter-search-progress"])
+    }
+
+    func requestActivation() {
+        guard !isRemovingIndex else { return }
+        isConfirmingActivation = true
+        estimate = nil; estimateError = nil; isEstimating = true
+        estimateGeneration += 1
+        let generation = estimateGeneration
+        estimateTask?.cancel()
+        backend.recordSmarterSearchAction("confirmation_opened")
+        estimateTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let value = try await backend.smarterSearchStorageEstimate()
+                guard !Task.isCancelled, generation == estimateGeneration else { return }
+                estimate = value; isEstimating = false
+            } catch {
+                guard !Task.isCancelled, generation == estimateGeneration else { return }
+                estimateError = "Storage could not be checked. Try again when your recording storage is available."
+                isEstimating = false
+            }
+        }
+    }
+
+    func closeConfirmation() {
+        estimateTask?.cancel(); estimateGeneration += 1
+        isConfirmingActivation = false; isEstimating = false
+        backend.recordSmarterSearchAction("confirmation_closed")
+    }
+
+    func dismissAnnouncementFromBanner() {
+        dismissAnnouncement()
+        backend.recordSmarterSearchAction("announcement_dismissed")
+    }
+
+    func noteAnnouncementShown() { backend.recordSmarterSearchAction("announcement_shown") }
+
+    func dismissAnnouncement() {
+        announcementDismissed = true
+        defaults.set(true, forKey: SmarterSearchSettings.announcementKey)
+    }
+
+    func confirmActivation() {
+        guard estimate?.hasCapacity == true, !isEstimating else { return }
+        if defaults.object(forKey: SmarterSearchSettings.historyCutoffKey) == nil {
+            defaults.set(Date(), forKey: SmarterSearchSettings.historyCutoffKey)
+        }
+        defaults.set(true, forKey: SmarterSearchSettings.preparingKey)
+        defaults.set(true, forKey: SmarterSearchSettings.acceptedKey)
+        dismissAnnouncement(); isConfirmingActivation = false
+        setPreparationPaused(false)
+        backend.recordSmarterSearchAction("accepted")
+        isImagesEnabled = true
+        setEnabled(true)
+        if isRerankAvailable { setRerankEnabled(true) }
+    }
+
+    func setPreparationPaused(_ paused: Bool) {
+        isPreparationPaused = paused
+        defaults.set(paused, forKey: SmarterSearchSettings.pausedKey)
+        backend.recordSmarterSearchAction(paused ? "paused" : "resumed")
+        if paused {
+            cancelPendingWork()
+        } else if defaults.bool(forKey: SmarterSearchSettings.preparingKey) {
+            startPendingWork()
+        }
+        stateDidChange()
+    }
+
+    var preparationTitle: String {
+        if isPreparationPaused { return "Paused" }
+        if downloading != nil || preparingReranker { return "Preparing models" }
+        switch status?.state {
+        case .indexing: return "Preparing history"
+        case .upToDate: return "Up to date"
+        case .paused: return "Paused"
+        case .failed: return "Needs attention"
+        case .modelMissing: return "Waiting for model"
+        case .helperMissing: return "Unavailable in this build"
+        case .off, .none: return isEnabled ? "Preparing" : "Off"
+        }
+    }
+
+    func retryPreparation() {
+        guard defaults.bool(forKey: SmarterSearchSettings.acceptedKey) else { requestActivation(); return }
+        errorMessage = nil
+        defaults.set(true, forKey: SmarterSearchSettings.preparingKey)
+        isEnabled = true; isImagesEnabled = true
+        setPreparationPaused(false)
+    }
+
+    static func bytes(_ value: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+    }
 
     /// Downloads whatever the switches still need and then turns the settings on. Nil when nothing is pending.
     private var enableTask: Task<Void, Never>?
@@ -81,12 +276,34 @@ final class SemanticSearchSettingsModel: ObservableObject {
     /// seconds to notice a switch).
     private var settlingReads = 0
 
-    init(backend: any SemanticSearchSettingsBackend) {
+    init(backend: any SemanticSearchSettingsBackend,
+         defaults: UserDefaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard) {
+        self.defaults = defaults
+        self.announcementDismissed = defaults.bool(forKey: SmarterSearchSettings.announcementKey)
+        self.isPreparationPaused = defaults.bool(forKey: SmarterSearchSettings.pausedKey)
         self.backend = backend
+        self.isRerankEnabled = backend.isSemanticRerankEnabled
         self.isEnabled = backend.isSemanticSearchEnabled
         self.isImagesEnabled = backend.isSemanticImagesEnabled
         self.textModelSizeMB = backend.semanticModelSizeMB(.text)
         self.imageModelSizeMB = backend.semanticModelSizeMB(.imageEncoder)
+        powerSettingsObservation = NotificationCenter.default.publisher(for: OCRPowerSettingsNotification.didApply)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.stateDidChange()
+                }
+            }
+        if defaults.bool(forKey: SmarterSearchSettings.preparingKey) {
+            isEnabled = true; isImagesEnabled = true
+            if !isPreparationPaused { startPendingWork() }
+        }
+    }
+
+    func setRerankEnabled(_ enabled: Bool) {
+        guard !enabled || !isRemovingIndex else { return }
+        guard !enabled || (isEnabled && isRerankAvailable) else { return }
+        isRerankEnabled = enabled
+        backend.setSemanticRerankEnabled(enabled)
     }
 
     // MARK: - Switches
@@ -98,12 +315,14 @@ final class SemanticSearchSettingsModel: ObservableObject {
     /// Turning semantic search on downloads the text model first if it isn't there yet.
     /// Turning it off stops a download that was going to turn something on.
     func setEnabled(_ enabled: Bool) {
+        guard !enabled || !isRemovingIndex else { return }
         errorMessage = nil
         if enabled {
             guard isAvailableInBuild != false else { return }
             isEnabled = true
             startPendingWork()
         } else {
+            defaults.set(false, forKey: SmarterSearchSettings.preparingKey)
             cancelPendingWork()
             isEnabled = false
             // "Screenshots too" goes back to its stored position: anything that was only pending is dropped
@@ -117,6 +336,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
 
     /// Turning screenshots on downloads the image encoder first if it isn't there yet.
     func setImagesEnabled(_ enabled: Bool) {
+        guard !enabled || !isRemovingIndex else { return }
         errorMessage = nil
         if enabled {
             guard isAvailableInBuild != false, isEnabled else { return }
@@ -138,6 +358,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
     /// already downloaded and the index are kept. A setting that was already off is left alone, so nothing is
     /// recorded for it.
     func resetToDefaults() {
+        defaults.set(false, forKey: SmarterSearchSettings.preparingKey)
         cancelPendingWork()
         errorMessage = nil
         isEnabled = false
@@ -168,6 +389,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
         enableTask?.cancel()
         enableTask = nil
         downloading = nil
+        preparingReranker = false
         downloadProgress = 0
     }
 
@@ -209,12 +431,27 @@ final class SemanticSearchSettingsModel: ObservableObject {
             }
         }
         guard available else {
+            errorMessage = "This build does not include the Smarter Search embedding helper."
             isEnabled = backend.isSemanticSearchEnabled
             isImagesEnabled = backend.isSemanticImagesEnabled
             return
         }
 
         while let model = nextModelToEnable() {
+            do {
+                let estimate = try await backend.smarterSearchStorageEstimate()
+                // A stand-in with no storage estimate uses the legacy switch tests; real activation always checks capacity.
+                if defaults.bool(forKey: SmarterSearchSettings.acceptedKey), !estimate.hasCapacity {
+                    errorMessage = "Preparation paused because recording storage needs more free space."
+                    setPreparationPaused(true)
+                    return
+                }
+            } catch {
+                if defaults.bool(forKey: SmarterSearchSettings.acceptedKey) {
+                    errorMessage = "Recording storage is unavailable. Try turning on Smarter Search again when it returns."
+                    return
+                }
+            }
             do {
                 let isDownloaded = await backend.isSemanticModelDownloaded(model)
                 guard generation == enableGeneration else { return }
@@ -229,7 +466,11 @@ final class SemanticSearchSettingsModel: ObservableObject {
                         }
                     }
                     guard generation == enableGeneration else { return }
+                    if model == .text { textModelReady = true } else { imageModelReady = true }
                     downloading = nil
+                }
+                if isDownloaded {
+                    if model == .text { textModelReady = true } else { imageModelReady = true }
                 }
                 // The switch may have been turned off meanwhile: the model is kept, nothing is turned on
                 guard isWanted(model) else { continue }
@@ -253,6 +494,32 @@ final class SemanticSearchSettingsModel: ObservableObject {
                 if !(error is CancellationError) {
                     errorMessage = "The model download didn't finish. \(error.localizedDescription)"
                 }
+            }
+        }
+        if defaults.bool(forKey: SmarterSearchSettings.acceptedKey), isEnabled, isImagesEnabled {
+            preparingReranker = true
+            defer { preparingReranker = false }
+            do {
+                try await backend.prepareSmarterSearchReranker { [weak self] value in
+                    Task { @MainActor in
+                        guard let self, generation == self.enableGeneration else { return }
+                        self.rerankerProgress = value
+                    }
+                }
+                guard generation == enableGeneration else { return }
+                isRerankAvailable = await backend.semanticRerankAvailability()
+                setRerankEnabled(true)
+                defaults.set(false, forKey: SmarterSearchSettings.preparingKey)
+                backend.recordSmarterSearchAction("ready")
+            } catch {
+                guard generation == enableGeneration else { return }
+                errorMessage = "Embedding search is ready. The local reranker could not be prepared: \(error.localizedDescription)"
+            }
+        } else if defaults.bool(forKey: SmarterSearchSettings.acceptedKey), isEnabled {
+            isRerankAvailable = await backend.semanticRerankAvailability()
+            if isRerankAvailable {
+                setRerankEnabled(true)
+                defaults.set(false, forKey: SmarterSearchSettings.preparingKey)
             }
         }
     }
@@ -290,6 +557,46 @@ final class SemanticSearchSettingsModel: ObservableObject {
         }
     }
 
+    /// Visible System Monitors share their existing clock instead of starting another poller.
+    func systemMonitorDidAppear() {
+        systemMonitorConsumers += 1
+        pollTask?.cancel()
+        pollTask = nil
+        if systemMonitorConsumers == 1 {
+            lastCompletionTotal = nil
+            lastSampledRefreshGeneration = nil
+            lastMonitorRefresh = nil
+            recentCompletions = []
+            completionMinuteCounts = [:]
+            latestCompletionMinute = nil
+        }
+    }
+
+    func systemMonitorDidDisappear() {
+        systemMonitorConsumers = max(0, systemMonitorConsumers - 1)
+        if systemMonitorConsumers == 0, visibleCards > 0 { restartPolling() }
+    }
+
+    func refreshForSystemMonitor(now: ContinuousClock.Instant = .now, date: Date = Date()) async {
+        // Multiple monitor windows still produce one read/sample per shared interval.
+        if let lastMonitorRefresh, now - lastMonitorRefresh < SystemMonitorViewModel.refreshInterval { return }
+        lastMonitorRefresh = now
+        await refresh()
+        guard !Task.isCancelled, systemMonitorConsumers > 0,
+              lastSampledRefreshGeneration != refreshGeneration, let coverage else { return }
+        lastSampledRefreshGeneration = refreshGeneration
+        let total = coverage.text + coverage.images
+        let minute = Int(date.timeIntervalSince1970 / 60)
+        latestCompletionMinute = minute
+        if let lastCompletionTotal {
+            completionMinuteCounts[minute, default: 0] += max(0, total - lastCompletionTotal)
+        }
+        lastCompletionTotal = total
+        // Like OCR, each bar is one minute; live updates accumulate in the newest bar.
+        completionMinuteCounts = completionMinuteCounts.filter { $0.key > minute - 30 && $0.key <= minute }
+        recentCompletions = (0..<30).reversed().map { completionMinuteCounts[minute - $0] ?? 0 }
+    }
+
     /// How long to wait before reading status again: often while a download runs or frames are being indexed
     /// (the numbers on screen are moving), seldom otherwise.
     var pollInterval: Duration {
@@ -314,14 +621,20 @@ final class SemanticSearchSettingsModel: ObservableObject {
 
     /// A switch, a download or the index changed: read status again now and for the next few seconds.
     private func stateDidChange() {
+        refreshRequestedAgain = true
+        refreshGeneration += 1
         settlingReads = 4
-        if visibleCards > 0 {
+        if systemMonitorConsumers > 0 {
+            Task { [weak self] in await self?.refresh() }
+        } else if visibleCards > 0 {
             restartPolling()
         }
     }
 
     private func restartPolling() {
         pollTask?.cancel()
+        pollTask = nil
+        guard systemMonitorConsumers == 0 else { return }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 let interval: Duration
@@ -342,21 +655,48 @@ final class SemanticSearchSettingsModel: ObservableObject {
     /// Reads what the card shows that can change behind its back: whether the build has the helper (once),
     /// indexing progress, and the stored switch positions.
     func refresh() async {
+        if let refreshTask {
+            await refreshTask.value
+            return
+        }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            repeat {
+                self.refreshRequestedAgain = false
+                await self.readSnapshot()
+            } while self.refreshRequestedAgain
+        }
+        refreshTask = task
+        await task.value
+        refreshTask = nil
+    }
+
+    private func readSnapshot() async {
         refreshGeneration += 1
         let generation = refreshGeneration
         _ = await resolveAvailability()
 
+        let rerankAvailable = await backend.semanticRerankAvailability()
+        let textReady = await backend.isSemanticModelDownloaded(.text)
+        let imageReady = await backend.isSemanticModelDownloaded(.imageEncoder)
         let readsStatus = needsStatusRead
         settlingReads = max(0, settlingReads - 1)
         let newStatus = readsStatus ? await backend.semanticSearchStatus() : nil
+        let newCoverage = readsStatus ? try? await backend.smarterSearchCoverage() : nil
         // A newer refresh has started since: its answer is the one to show
         guard generation == refreshGeneration else { return }
 
+        isRerankAvailable = rerankAvailable
+        // A status read started before a download completed must not erase that completion.
+        textModelReady = textReady || (textModelReady == true && enableTask != nil)
+        imageModelReady = imageReady || (imageModelReady == true && enableTask != nil)
+        if let newCoverage { coverage = newCoverage }
+        isRerankEnabled = backend.isSemanticRerankEnabled
         if let newStatus, newStatus != status {
             status = newStatus
         }
         // The switches follow the stored settings, except while a download is on its way to turning one on
-        if enableTask == nil {
+        if enableTask == nil && !defaults.bool(forKey: SmarterSearchSettings.preparingKey) {
             let storedEnabled = backend.isSemanticSearchEnabled
             let storedImagesEnabled = backend.isSemanticImagesEnabled
             if isEnabled != storedEnabled {
@@ -387,6 +727,19 @@ final class SemanticSearchSettingsModel: ObservableObject {
             ? "Semantic search is on, so indexing will start again from the beginning."
             : "Indexing will start again if you turn semantic search back on."
         return text
+    }
+
+    func removeDownloadedData() {
+        guard !isRemovingIndex else { return }
+        setEnabled(false); setImagesEnabled(false); setRerankEnabled(false)
+        isRemovingIndex = true
+        Task { [weak self, backend] in
+            do { try await backend.removeSmarterSearchData() }
+            catch { self?.errorMessage = "Downloaded search data could not be completely removed. \(error.localizedDescription)" }
+            self?.isRemovingIndex = false
+            self?.status = nil; self?.coverage = nil
+            self?.stateDidChange()
+        }
     }
 
     func removeIndex() {

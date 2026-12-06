@@ -88,6 +88,13 @@ echo -e "${YELLOW}Preflight: Building llama.cpp for the semantic search helper..
 ./scripts/build_llama_embedding.sh
 echo -e "${GREEN}  llama.cpp ready${NC}"
 
+# Smarter Search must never ship an invitation that requires a developer Python setup.
+if [ ! -x "Search/Reranker/Runtime/RetraceRerankerHelper" ] || [ ! -f "Search/Reranker/Runtime/runtime-info.json" ]; then
+    echo "ERROR: Prepare the standalone reranker with scripts/build_ettin_runtime.py before releasing."
+    exit 1
+fi
+bash scripts/sign_ettin_runtime.sh "Search/Reranker/Runtime" "Developer ID Application"
+
 # Create releases directory
 mkdir -p "$RELEASES_DIR"
 

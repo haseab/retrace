@@ -243,6 +243,12 @@ public actor SemanticSearchService: SemanticSearchProtocol {
 
     /// Loads the vectors and the model ahead of a search (the search box just opened), so the first query
     /// doesn't pay for either.
+    /// The indexer yields between batches while an interactive search is recent.
+    public func shouldYieldToSearch(now: Date = Date(), interval: TimeInterval = 3) -> Bool {
+        guard let lastSearchAt else { return false }
+        return now.timeIntervalSince(lastSearchAt) < interval
+    }
+
     public func prepareForSearch() async {
         guard isEnabled() else { return }
         lastSearchAt = Date()
@@ -549,7 +555,7 @@ public actor SemanticSearchService: SemanticSearchProtocol {
     /// The words of a search box query that describe what to find: terms and quoted phrases, without `-excluded`
     /// words or phrases and without `app:` style filters. Uses the keyword search's own tokenizer, so both
     /// searches agree on what was excluded.
-    static func queryText(_ query: String) -> String {
+    public static func queryText(_ query: String) -> String {
         QueryTokenizer().tokenize(query)
             .compactMap { token -> String? in
                 switch token.kind {

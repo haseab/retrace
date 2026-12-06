@@ -24,16 +24,21 @@ Search/
 │   ├── ImageSizing.swift            # Screenshot size for a soft-token budget; CGImage → packed RGB at that size
 │   ├── SemanticSearchService.swift  # SemanticSearchProtocol: query and document prompts, text and screenshot
 │   │                                # embedding batches, loading stored vectors, matches across both kinds
+│   ├── EttinReranker.swift        # Local raw-score text cross-encoder over the best twenty hybrid results
+│   ├── SemanticCheckService.swift # Local screenshot decision checker, streaming verdicts and revision validation
 │   └── SemanticIndexer.swift        # Background loop: new text, new screenshots, then history, newest first;
 │                                    # pauses in Low Power Mode and under thermal pressure, history and screenshots
 │                                    # only on AC power; screenshots only once a frame's pixels are final, retried
 │                                    # until then
+├── Reranker/                     # Resource: ettin_helper.py and pinned identity.json
 ├── VectorSearchTODO/              # Earlier Nomic-based prototype, superseded by Semantic/ (excluded from build)
 │   ├── Embedding/
 │   ├── VectorStore/
 │   ├── Embedding.swift
 │   └── HybridSearchManager.swift
 └── Tests/
+    ├── EttinRerankerTests.swift   # Real pipe protocol and opt-in pinned Metal inference
+    ├── SemanticCheckServiceTests.swift # Decision endpoint, deadlines, local process ownership and frame revision checks
     ├── SemanticSearchTests.swift  # Text and screenshot indexing, service, VectorIndex, ImageSizing (real SQLite)
     ├── EmbeddingHelperClientTests.swift # The client against a stand-in helper that dies, hangs or misbehaves
     ├── QueryParserTests.swift
@@ -449,3 +454,24 @@ The embedding helper's failures are `EmbeddingHelperError` (`Search/Semantic/Emb
 4. Write tests for query parsing
 
 Start with the query parser and FTS integration, then add ranking. Semantic search is separate from this path: its code is in `Search/Semantic/` (see "Semantic Search" above).
+
+Ettin 68M is an optional local text reranker, separate from the screenshot checker.
+It consumes up to twenty query/OCR/title pairs, returns finite raw scores and never
+uses a probability cutoff. The bundled worker verifies publisher asset checksums,
+requires Metal, uses fixed 1,024-token padding and eager attention, and caps CPU
+threads and physical/Metal memory. Helper transport enforces request timeouts and
+idle unloading. `setup_ettin_reranker.py` registers a separate pinned Python/model
+runtime; no recording database or embeddings are modified. The opt-in
+`RETRACE_ETTIN_LIVE_CONFIG` test compares real local scores with a saved benchmark.
+
+Smarter Search preparation observes shared OCR power choices and DispatchSource memory pressure. The optional generated Reranker/Runtime helper is frozen by scripts/build_ettin_runtime.py; it is ignored, must be included in release resources and signed with the app. Its assets are checksum-pinned in Reranker/identity.json.
+
+OCR power-setting changes wake the existing SemanticIndexer loop immediately, interrupting only its idle wait and preserving any batch in flight. The idle timer remains a fallback for external power and resource changes.
+
+The pinned runtime applies scripts/patches/llama-metal-bf16-language.patch: BF16-capable devices use MSL 3.1 and tensor devices retain MSL 4. BF16 capability is disabled on operating systems that lack MSL 3.1. The helper preserves caller environment overrides without forcing the BF16 CPU fallback.
+
+The bundled Ettin request deadline is ten seconds, matching the developer helper; UI refinement allows a bounded cold start while initial hybrid results remain visible.
+
+EttinRerankerTests includes an opt-in bundled-runtime cold/warm scoring check using RETRACE_ETTIN_BUNDLED_EXECUTABLE and RETRACE_ETTIN_MODEL. It executes the actual local Metal helper against generic test text.
+
+Run bundled-runtime integration tests only against a stable signed package, never concurrently with signing that package. UI refinement covers the helper startup and scoring deadlines; initial retrieval remains separate.

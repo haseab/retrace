@@ -149,6 +149,8 @@ Then turn it on in Settings → Advanced → Semantic Search. Without the first 
 
 ### 3. Development Scripts
 
+**Retrace Dev identity:** Keep both `CFBundleIdentifier` and the code-signing identifier pinned to `io.retrace.app.dev`. Dev packaging uses `python3 scripts/dev_app_identity.py sign "<app bundle>" --identity "<existing signing certificate>"`; verify installed packages with the same command using `verify "<app bundle>"`. Reuse the existing signing certificate across updates to preserve privacy-permission continuity.
+
 **Reset database** (keeps settings):
 
 ```bash
@@ -300,3 +302,49 @@ Created with ♥ by [@haseab](https://github.com/haseab)
 ---
 
 **Would appreciate a Github Star if the project is useful!** ⭐
+
+### Optional local relevance reranking
+
+An optional Ettin 68M cross-encoder reranks the first twenty hybrid results in
+Relevance order using their indexed OCR, application and window title. It does
+not create another per-frame index or remove results based on a score threshold.
+Date order and subsequent pages keep their original order. If local inference
+fails, search keeps the hybrid order.
+
+This development integration uses a separate Python 3.11+ runtime with pinned
+PyTorch, Sentence Transformers and Transformers packages. Prepare the optional
+runtime and checksum-verified model with:
+
+```sh
+python3.12 scripts/setup_ettin_reranker.py --configure
+```
+
+Existing verified local assets can be registered without downloading or installing
+again by supplying `--python` and `--model-directory`. Restart an updated Retrace
+build after initial setup, then use Settings → Semantic Search → Improve relevance
+with a local reranker. The runtime is not bundled into the app or automatically
+downloaded by that switch. Disabling the switch unloads its model; it also unloads
+after two idle minutes. Inference requires Metal and never falls back to the CPU.
+Cold Python/model loading can take substantially longer than warm reranking.
+
+
+### Smarter Search rollout
+
+Smarter Search is opt-in. The Dashboard invitation opens a storage estimate before
+any models are downloaded. Closing the confirmation leaves the invitation visible;
+its own close button dismisses it. Activation remains available in Advanced
+Settings. EmbeddingGemma 2 produces 256-dimensional Float16 OCR and screenshot
+vectors; Ettin 68M locally reranks a bounded OCR/title shortlist. The UI publishes
+retrieval first and accepts one timely refinement before result interaction.
+System Monitor shows independent text/screenshot coverage and observed indexing
+activity. Background preparation follows the existing OCR power controls and
+pauses for memory pressure, heat, or unavailable recording storage.
+
+Release preparation must freeze a standalone reranker with
+`scripts/build_ettin_runtime.py --python <verified-runtime-python>`. This uses the
+pinned inference environment prepared by `scripts/setup_ettin_reranker.py`, installs
+build tools separately, and generates ignored `Search/Reranker/Runtime` resources.
+The release script requires that helper and signs nested runtime code before
+archiving. End users do not install Python. Model weights are downloaded separately
+from the pinned manifest after confirmation. Verify the packaged helper with actual
+Metal inference and verify the signed/notarized app before publishing.

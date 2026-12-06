@@ -72,7 +72,20 @@ public actor DataAdapter {
 
     /// Finds frames by meaning. Nil until semantic search is wired up (and in tests that don't need it).
     private var semanticSearch: (any SemanticSearchProtocol)?
-    /// The result check (prototype): looks at the best semantic results and says how sure it is of each.
+    /// Optional OCR/title cross-encoder; raw scores reorder the first relevance page.
+    private var textReranker: (any TextReranking)?
+    private var textRerankIsEnabled: @Sendable () -> Bool = { TextRerankSettings.isEnabled }
+
+    public func setTextReranker(
+        _ reranker: (any TextReranking)?,
+        isEnabled: @escaping @Sendable () -> Bool = { TextRerankSettings.isEnabled }
+    ) {
+        textReranker?.shutdown()
+        textReranker = reranker
+        textRerankIsEnabled = isEnabled
+    }
+
+    /// The earlier screenshot decision checker.
     private var semanticChecker: (any SemanticResultChecking)?
     /// Whether the check is switched on right now, and the confidence a result needs to stay.
     private var semanticCheckIsEnabled: @Sendable () -> Bool = { SemanticCheckSettings.isEnabled }
@@ -198,6 +211,7 @@ public actor DataAdapter {
 
     /// Shutdown the adapter
     public func shutdown() async {
+        textReranker?.shutdown()
         isInitialized = false
         cachedHiddenTagId = nil
         await rewindSearchConnectionPool?.close()
@@ -1286,7 +1300,35 @@ public actor DataAdapter {
     ///
     /// The semantic side runs alongside the keyword search and is given a deadline: keyword results are never
     /// held back by more than `semanticDeadline` (longer only when there are none to show).
-    public func search(query: SearchQuery) async throws -> SearchResults {
+    /// Optional text reranking adds its bounded helper request after retrieval.
+    public func search(query: SearchQuery, rerank: Bool = true) async throws -> SearchResults {
+        let results = try await hybridSearch(query: query)
+        guard rerank else { return results }
+        let began = Date()
+        let ranked = await rerankHybridResults(results.results, query: query)
+        return SearchResults(query: results.query, results: ranked,
+                             searchTimeMs: results.searchTimeMs + Int(Date().timeIntervalSince(began) * 1000),
+                             nextCursor: results.nextCursor)
+    }
+
+    /// UI refinement is separate from retrieval so first results never await the decision model.
+    public func refineSearchResults(_ results: SearchResults, timeout: Duration = .seconds(135)) async -> SearchResults {
+        let began = Date()
+        let task = Task { await self.rerankHybridResults(results.results, query: results.query) }
+        // Initial results are already visible. The helper allows 120 seconds to start plus
+        // 10 seconds to score, so this outer budget must cover both, with a small margin.
+        // Navigation and new queries can still cancel refinement immediately.
+        guard let ranked = await Self.value(of: task, within: timeout), !Task.isCancelled else {
+            recordRerankOutcome(stage: "refinement", outcome: Task.isCancelled ? "cancelled" : "timed_out",
+                candidates: min(results.results.count, TextRerankSettings.candidateLimit),
+                ms: Int(Date().timeIntervalSince(began) * 1000))
+            return results
+        }
+        return SearchResults(query: results.query, results: ranked,
+            searchTimeMs: results.searchTimeMs + Int(Date().timeIntervalSince(began) * 1000), nextCursor: results.nextCursor)
+    }
+
+    private func hybridSearch(query: SearchQuery) async throws -> SearchResults {
         guard let semanticSearch, Self.couldAddSemanticMatches(for: query) else {
             return try await keywordSearch(query: query)
         }
@@ -1402,6 +1444,87 @@ public actor DataAdapter {
         )
     }
 
+    /// Only the first relevance page is reranked. Date order, pagination, membership,
+    /// filters and the tail remain retrieval's responsibility. Raw scores never filter.
+    private func rerankHybridResults(_ results: [SearchResult], query: SearchQuery) async -> [SearchResult] {
+        let skipReason: String?
+        if Task.isCancelled { skipReason = "cancelled_before_scoring" }
+        else if !textRerankIsEnabled() { skipReason = "disabled" }
+        else if textReranker == nil { skipReason = "not_configured" }
+        else if query.mode != .relevant { skipReason = "date_order" }
+        else if query.offset != 0 || query.cursor != nil { skipReason = "later_page" }
+        else if results.count < 2 { skipReason = "too_few_candidates" }
+        else { skipReason = nil }
+        if let skipReason {
+            recordRerankOutcome(stage: "scoring", outcome: "skipped", reason: skipReason,
+                candidates: min(results.count, TextRerankSettings.candidateLimit))
+            return results
+        }
+        guard let textReranker else { return results }
+        let head = Array(results.prefix(TextRerankSettings.candidateLimit))
+        let began = Date()
+        var outcome = "failed"
+        defer {
+            let ms = Int(Date().timeIntervalSince(began) * 1000)
+            Log.recordLatency("search.ettin.rerank_ms", valueMs: Double(ms), category: .app,
+                              summaryEvery: 10, warningThresholdMs: 4000)
+            recordRerankOutcome(stage: "scoring", outcome: outcome, candidates: head.count, ms: ms)
+        }
+        do {
+            // Read the current indexed OCR, not the highlighted/truncated search snippet.
+            // This is the same protected text used by the embedding index, with no decryption.
+            var documents: [String] = []
+            for result in head {
+                let read: @Sendable (DatabaseConnection, DatabaseConfig) throws -> String = { connection, _ in
+                    let sql = """
+                        SELECT sc.c0 FROM doc_segment ds
+                        JOIN searchRanking_content sc ON sc.id = ds.docid
+                        WHERE ds.frameId = ? ORDER BY ds.docid DESC LIMIT 1
+                        """
+                    guard let statement = try connection.prepare(sql: sql) else { return "" }
+                    defer { connection.finalize(statement) }
+                    sqlite3_bind_int64(statement, 1, result.id.value)
+                    guard sqlite3_step(statement) == SQLITE_ROW else { return "" }
+                    return Self.getTextOrNil(statement, 0) ?? ""
+                }
+                let text: String
+                switch result.source {
+                case .native: text = try await withNativeRead(operation: "data_adapter.rerank.text", read)
+                case .rewind: text = try await withRewindRead(operation: "data_adapter.rerank.text", read)
+                default: return results
+                }
+                let document = "App: \(result.metadata.appBundleID ?? "unknown"). Window title: \(result.metadata.windowName ?? "none").\n\(text)"
+                documents.append(String(document.prefix(TextRerankSettings.characterLimit)))
+            }
+            try Task.checkCancellation()
+            let scores = try await textReranker.scores(query: SemanticSearchService.queryText(query.text), documents: documents)
+            guard scores.count == head.count, scores.allSatisfy({ $0.isFinite }), !Task.isCancelled else { return results }
+            outcome = "succeeded"
+            let order = head.indices.sorted { (left: Int, right: Int) -> Bool in
+                if scores[left] == scores[right] { return left < right }
+                return scores[left] > scores[right]
+            }
+            return order.map { head[$0] } + Array(results.dropFirst(head.count))
+        } catch {
+            outcome = Task.isCancelled ? "cancelled" : "failed"
+            Log.warning("[Search] Local text reranking unavailable; keeping hybrid order", category: .search)
+            return results
+        }
+    }
+
+    private func recordRerankOutcome(stage: String, outcome: String, reason: String? = nil,
+                                     candidates: Int, ms: Int = 0) {
+        var payload: [String: Any] = ["model": "ettin-68m", "stage": stage,
+            "outcome": outcome, "candidates": candidates, "ms": ms]
+        if let reason { payload["reason"] = reason }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let metadata = String(data: data, encoding: .utf8) else { return }
+        Log.info("[Search] Ettin \(stage): \(outcome), reason=\(reason ?? "none"), candidates=\(candidates), ms=\(ms)", category: .search)
+        Task { [database] in
+            try? await database.recordMetricEvent(metricType: .semanticSearchRerank, metadata: metadata)
+        }
+    }
+
     // MARK: - Result check
 
     /// What the result check should look at on one page of results, or nil when there is nothing for it to do
@@ -1418,7 +1541,8 @@ public actor DataAdapter {
         let query = results.query.text
         let checkable = results.results.filter { SemanticCheckSettings.judges($0, in: query) }
             .prefix(SemanticCheckSettings.depth)
-        guard let semanticChecker, semanticCheckIsEnabled(), !checkable.isEmpty else { return nil }
+        guard !(textReranker != nil && textRerankIsEnabled()),
+              let semanticChecker, semanticCheckIsEnabled(), !checkable.isEmpty else { return nil }
         let finalImages: Set<Int64>
         do {
             finalImages = try await database.framesWithFinalImage(among: checkable.map(\.id.value))

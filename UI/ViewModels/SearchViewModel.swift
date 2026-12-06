@@ -440,6 +440,12 @@ public class SearchViewModel: ObservableObject {
 
     public let coordinator: AppCoordinator
     private let executeSearch: SearchExecutor
+    private let refineResults: (@Sendable (SearchResults) async -> SearchResults)?
+    private var refinementTask: Task<Void, Never>?
+    private var refinementAllowed = false
+    @Published public private(set) var isRefiningResults = false
+    /// Per-window opt-out; global Smart Search and reranker settings still apply.
+    @Published public private(set) var isTextRerankingEnabled = true
     private let resultCheckEvents: ResultCheckEvents
     private var cancellables = Set<AnyCancellable>()
 
@@ -562,8 +568,9 @@ public class SearchViewModel: ObservableObject {
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
         self.executeSearch = { query in
-            try await coordinator.search(query: query)
+            try await coordinator.search(query: query, rerank: false)
         }
+        self.refineResults = { results in await coordinator.refineSearchResults(results) }
         self.resultCheckEvents = { results in
             coordinator.semanticCheckEvents(for: results)
         }
@@ -576,10 +583,12 @@ public class SearchViewModel: ObservableObject {
     init(
         coordinator: AppCoordinator,
         executeSearch: @escaping SearchExecutor,
-        resultCheckEvents: @escaping ResultCheckEvents = { _ in AsyncStream { $0.finish() } }
+        resultCheckEvents: @escaping ResultCheckEvents = { _ in AsyncStream { $0.finish() } },
+        refineResults: (@Sendable (SearchResults) async -> SearchResults)? = nil
     ) {
         self.coordinator = coordinator
         self.executeSearch = executeSearch
+        self.refineResults = refineResults
         self.resultCheckEvents = resultCheckEvents
         loadRecentSearchEntries()
         setupBindings()
@@ -1362,6 +1371,8 @@ public class SearchViewModel: ObservableObject {
     }
 
     public func performSearch(query: String, trigger: String = "unknown") async {
+        markSearchInteraction()
+        refinementAllowed = true
         cancelInFlightLoadMore(reason: trigger)
         cancelResultCheck()
         isResultCheckComplete = true
@@ -1411,6 +1422,7 @@ public class SearchViewModel: ObservableObject {
                 didReachPaginationEnd = searchResults.nextCursor == nil
                 isSearching = false
                 startResultCheck(for: searchResults)
+                startRefinement(searchResults)
             }
         } catch is CancellationError {
             await MainActor.run {
@@ -1422,6 +1434,52 @@ public class SearchViewModel: ObservableObject {
                 self.error = "Search failed: \(error.localizedDescription)"
                 isSearching = false
             }
+        }
+    }
+
+    /// Switch ranking for this window without changing the app-wide setting or retrieval filters.
+    public func setTextRerankingEnabled(_ enabled: Bool) {
+        guard isTextRerankingEnabled != enabled else { return }
+        isTextRerankingEnabled = enabled
+        markSearchInteraction()
+        UIMetricsRecorder.recordDictionary(coordinator: coordinator, type: .semanticSearchRerank,
+            payload: ["stage": "control", "outcome": enabled ? "enabled" : "disabled", "reason": "search_window"])
+        // Re-fetch the original hybrid order when disabling, rather than keeping an already reranked page.
+        if !committedSearchQuery.isEmpty {
+            startFreshSearchTask(query: committedSearchQuery, trigger: "text-reranking-change")
+        }
+    }
+
+    /// Any navigation freezes the current order. Refinement never changes an active selection.
+    public func markSearchInteraction() {
+        refinementAllowed = false
+        isRefiningResults = false
+        refinementTask?.cancel()
+        refinementTask = nil
+    }
+
+    private func startRefinement(_ initial: SearchResults) {
+        guard isTextRerankingEnabled, let refineResults, initial.query.mode == .relevant, initial.query.offset == 0,
+              initial.query.cursor == nil else { return }
+        let generation = searchGeneration
+        isRefiningResults = true
+        UIMetricsRecorder.recordDictionary(coordinator: coordinator, type: .semanticSearchRerank,
+            payload: ["stage": "presentation", "outcome": "requested"])
+        refinementTask = Task { [weak self] in
+            let refined = await refineResults(initial)
+            guard let self else { return }
+            if searchGeneration == generation { isRefiningResults = false }
+            guard !Task.isCancelled, refinementAllowed, searchGeneration == generation,
+                  searchQuery == initial.query.text, selectedResult == nil,
+                  results?.results.map(Self.resultKey) == initial.results.map(Self.resultKey) else {
+                UIMetricsRecorder.recordDictionary(coordinator: coordinator, type: .semanticSearchRerank,
+                    payload: ["stage": "presentation", "outcome": "discarded",
+                        "reason": Task.isCancelled || !refinementAllowed ? "cancelled_or_interacted" : "page_changed"])
+                return
+            }
+            results = refined
+            UIMetricsRecorder.recordDictionary(coordinator: coordinator, type: .semanticSearchRerank,
+                payload: ["stage": "presentation", "outcome": "published"])
         }
     }
 
@@ -1858,6 +1916,7 @@ public class SearchViewModel: ObservableObject {
     // MARK: - Result Selection
 
     public func selectResult(_ result: SearchResult) {
+        markSearchInteraction()
         selectedResult = result
         showingFrameViewer = true
         updateSavedScrollPosition(for: result)
@@ -2755,6 +2814,7 @@ public class SearchViewModel: ObservableObject {
     /// Cancel any in-flight search and load-more tasks
     /// Call this when the search overlay is dismissed to prevent blocking
     public func cancelSearch() {
+        markSearchInteraction()
         currentSearchTask?.cancel()
         currentSearchTask = nil
         cancelResultCheck()
@@ -2768,6 +2828,7 @@ public class SearchViewModel: ObservableObject {
 
     deinit {
         // Cancel tasks directly - deinit is not actor-isolated so we can't call cancelSearch()
+        refinementTask?.cancel()
         currentSearchTask?.cancel()
         currentResultCheckTask?.cancel()
         currentLoadMoreTask?.cancel()

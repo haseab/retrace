@@ -1,5 +1,6 @@
 import XCTest
 import CoreGraphics
+import ImageIO
 import Foundation
 import Shared
 import Database
@@ -99,6 +100,142 @@ final class SemanticSearchAdapterTests: XCTestCase {
         try await database.close()
         adapter = nil
         database = nil
+    }
+
+    private final class TestReranker: TextReranking, @unchecked Sendable {
+        let lock = NSLock()
+        var seenDocuments: [String] = []
+        var invalid = false
+        var delay: Duration?
+        func scores(query: String, documents: [String]) async throws -> [Double] {
+            lock.withLock { seenDocuments = documents }
+            if let delay { try await Task.sleep(for: delay) }
+            return invalid ? documents.map { _ in Double.nan } : documents.indices.map(Double.init)
+        }
+        func shutdown() {}
+    }
+
+    func testTextRerankerUsesFullStoredOCRAndOnlyReordersFirstTwenty() async throws {
+        var ids: [Int64] = []
+        for n in 0..<25 {
+            ids.append(try await insertFrame(text: "Recorded observation number \(n) with full searchable content"))
+        }
+        semantic.matches = ids.enumerated().map { SemanticMatch(frameID: $0.element, score: 100 - Double($0.offset), cosine: 0.9) }
+        let baseline = try await search("remember the observations", mode: .relevant)
+        XCTAssertGreaterThan(baseline.results.count, 20)
+        let reranker = TestReranker()
+        await adapter.setTextReranker(reranker, isEnabled: { true })
+        let ranked = try await search("remember the observations", mode: .relevant)
+        XCTAssertEqual(ranked.results.map(\.id), Array(baseline.results.prefix(20).reversed()).map(\.id) + baseline.results.dropFirst(20).map(\.id))
+        XCTAssertEqual(reranker.seenDocuments.count, 20)
+        XCTAssertTrue(reranker.seenDocuments.allSatisfy { $0.contains("full searchable content") && $0.contains("App:") && $0.contains("Window title:") })
+        XCTAssertEqual(ranked.nextCursor, baseline.nextCursor)
+        reranker.invalid = true
+        let fallback = try await search("remember the observations", mode: .relevant)
+        XCTAssertEqual(fallback.results.map(\.id), baseline.results.map(\.id), "Invalid model replies must preserve hybrid ranking")
+    }
+
+    func testFirstSearchPageDoesNotInvokeRerankerUntilExplicitRefinement() async throws {
+        let first = try await insertFrame(text: "Initial recorded observation")
+        let second = try await insertFrame(text: "Second recorded observation")
+        semantic.matches = [SemanticMatch(frameID: first, score: 5, cosine: 0.9), SemanticMatch(frameID: second, score: 4, cosine: 0.9)]
+        let reranker = TestReranker()
+        await adapter.setTextReranker(reranker, isEnabled: { true })
+        let query = SearchQuery(text: "remember observations", limit: 50, mode: .relevant)
+        let page = try await adapter.search(query: query, rerank: false)
+        XCTAssertTrue(reranker.seenDocuments.isEmpty, "First usable results must never wait for Ettin")
+        let refined = await adapter.refineSearchResults(page)
+        XCTAssertEqual(reranker.seenDocuments.count, 2)
+        XCTAssertEqual(Set(refined.results.map(\.id)), Set(page.results.map(\.id)))
+    }
+
+    func testRefinementReturnsAtDeadlineInsteadOfWaitingForSlowReranker() async throws {
+        let first = try await insertFrame(text: "Initial recorded observation")
+        let second = try await insertFrame(text: "Second recorded observation")
+        semantic.matches = [SemanticMatch(frameID: first, score: 5, cosine: 0.9), SemanticMatch(frameID: second, score: 4, cosine: 0.9)]
+        let reranker = TestReranker()
+        reranker.delay = .seconds(4)
+        await adapter.setTextReranker(reranker, isEnabled: { true })
+        let page = try await adapter.search(query: SearchQuery(text: "remember observations", mode: .relevant), rerank: false)
+        let began = ContinuousClock.now
+        let refined = await adapter.refineSearchResults(page, timeout: .milliseconds(100))
+        XCTAssertLessThan(began.duration(to: .now), .seconds(1), "A slow model must not keep UI refinement pending beyond its budget")
+        XCTAssertEqual(refined.results.map(\.id), page.results.map(\.id))
+    }
+
+    func testColdRefinementCanFinishAfterThirtySeconds() async throws {
+        let first = try await insertFrame(text: "Initial recorded observation")
+        let second = try await insertFrame(text: "Second recorded observation")
+        semantic.matches = [SemanticMatch(frameID: first, score: 5, cosine: 0.9), SemanticMatch(frameID: second, score: 4, cosine: 0.9)]
+        let reranker = TestReranker()
+        reranker.delay = .seconds(31)
+        await adapter.setTextReranker(reranker, isEnabled: { true })
+        let page = try await adapter.search(query: SearchQuery(text: "remember observations", mode: .relevant), rerank: false)
+        let refined = await adapter.refineSearchResults(page)
+        XCTAssertEqual(refined.results.map(\.id), page.results.reversed().map(\.id), "A cold start must not silently discard otherwise valid ranking")
+    }
+
+    func testMissingRerankerRecordsExplicitSkipReason() async throws {
+        let first = try await insertFrame(text: "Initial recorded observation")
+        let second = try await insertFrame(text: "Second recorded observation")
+        semantic.matches = [SemanticMatch(frameID: first, score: 5, cosine: 0.9), SemanticMatch(frameID: second, score: 4, cosine: 0.9)]
+        await adapter.setTextReranker(nil, isEnabled: { true })
+        let page = try await adapter.search(query: SearchQuery(text: "remember observations", mode: .relevant), rerank: false)
+        _ = await adapter.refineSearchResults(page)
+        let deadline = ContinuousClock.now + .seconds(2)
+        var found = false
+        while ContinuousClock.now < deadline {
+            let events = try await database.getRecentMetricEvents(limit: 20)
+            found = events.contains { event in
+                guard event.metricType == .semanticSearchRerank,
+                      let data = event.metadata?.data(using: .utf8),
+                      let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+                return fields["outcome"] as? String == "skipped" && fields["reason"] as? String == "not_configured"
+            }
+            if found { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(found, "A missing runtime must not silently look like a completed rerank")
+    }
+
+    func testRerankingHonorsLiveAppPreferenceSwitches() async throws {
+        let suite = "test.rerank-preferences.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = try await insertFrame(text: "Initial recorded observation")
+        let second = try await insertFrame(text: "Second recorded observation")
+        semantic.matches = [SemanticMatch(frameID: first, score: 5, cosine: 0.9), SemanticMatch(frameID: second, score: 4, cosine: 0.9)]
+        let query = SearchQuery(text: "remember observations", mode: .relevant)
+        let baseline = try await adapter.search(query: query, rerank: false)
+        let reranker = TestReranker()
+        await adapter.setTextReranker(reranker, isEnabled: ServiceContainer.rerankEnabledProvider(defaults: defaults))
+        defaults.set(true, forKey: SemanticSearchSettings.enabledDefaultsKey)
+        defaults.set(false, forKey: TextRerankSettings.enabledKey)
+        let disabled = await adapter.refineSearchResults(baseline)
+        XCTAssertEqual(disabled.results.map(\.id), baseline.results.map(\.id))
+        XCTAssertTrue(reranker.seenDocuments.isEmpty)
+        defaults.set(true, forKey: TextRerankSettings.enabledKey)
+        let enabled = await adapter.refineSearchResults(baseline)
+        XCTAssertEqual(enabled.results.map(\.id), baseline.results.reversed().map(\.id))
+        defaults.set(false, forKey: SemanticSearchSettings.enabledDefaultsKey)
+        let smartSearchOff = await adapter.refineSearchResults(baseline)
+        XCTAssertEqual(smartSearchOff.results.map(\.id), baseline.results.map(\.id))
+    }
+
+    func testTextRerankingDoesNotOverrideDateOrderOrDisabledSetting() async throws {
+        let id = try await insertFrame(text: "Stored observation")
+        let second = try await insertFrame(text: "Another stored observation")
+        semantic.matches = [SemanticMatch(frameID: id, score: 5, cosine: 0.9), SemanticMatch(frameID: second, score: 4, cosine: 0.9)]
+        let reranker = TestReranker()
+        await adapter.setTextReranker(reranker, isEnabled: { false })
+        _ = try await search("remember observations", mode: .relevant)
+        XCTAssertTrue(reranker.seenDocuments.isEmpty)
+        await adapter.setTextReranker(reranker, isEnabled: { true })
+        _ = try await search("remember observations", mode: .all)
+        XCTAssertTrue(reranker.seenDocuments.isEmpty)
+        semantic.matches = []
+        _ = try await search("observation", mode: .relevant)
+        XCTAssertEqual(reranker.seenDocuments.count, 2, "An empty semantic arm still reranks the keyword candidates")
     }
 
     /// A frame in its own app segment, with indexed OCR text, an hour after the previous one.
@@ -754,4 +891,169 @@ final class SemanticSearchLiveTests: XCTestCase {
         await adapter.shutdown()
         try await database.close()
     }
+
+    private struct CorpusPreviewProvider: FrameImageProviding {
+        let base: StorageFrameImageProvider
+        let preview: URL
+        func discardCachedFrames() { base.discardCachedFrames() }
+        func frameImage(for source: FrameEmbeddingSource) async throws -> CGImage {
+            let image = try await base.frameImage(for: source)
+            let scale = min(320.0 / Double(image.width), 200.0 / Double(image.height))
+            let width = max(1, Int(Double(image.width) * scale))
+            let height = max(1, Int(Double(image.height) * scale))
+            if let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
+                context.interpolationQuality = .medium
+                context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+                let bytes = NSMutableData()
+                if let small = context.makeImage(), let destination = CGImageDestinationCreateWithData(bytes, "public.jpeg" as CFString, 1, nil) {
+                    CGImageDestinationAddImage(destination, small, [kCGImageDestinationLossyCompressionQuality: 0.35] as CFDictionary)
+                    if CGImageDestinationFinalize(destination), bytes.length < 32768 {
+                        try? (bytes as Data).write(to: preview, options: .atomic)
+                    }
+                }
+            }
+            return image
+        }
+    }
+
+    /// Uses vectors already measured offline, so the actual production vector scan,
+    /// filtering, deduplication and hybrid fusion can be compared without a second model process.
+    private struct FrozenQueryEmbedding: TextEmbedding {
+        let vectors: [String: [Float]]
+        func embed(_ texts: [String]) async throws -> [[Float]] {
+            try texts.map { text in
+                guard let vector = vectors[text] else { throw EmbeddingHelperError.requestFailed("frozen query missing") }
+                return vector
+            }
+        }
+        func shutdown() {}
+    }
+
+    /// Explicitly opt-in, isolated copied-corpus indexing and actual DataAdapter retrieval.
+    /// Private paths and query contents are supplied only through ignored runtime configuration.
+    func testFullCorpusBenchmark() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let configPath = environment["RETRACE_CORPUS_CONFIG"],
+              let phase = environment["RETRACE_CORPUS_PHASE"] else {
+            throw XCTSkip("copied-corpus benchmark is opt-in")
+        }
+        let config = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: configPath))) as! [String: Any]
+        func path(_ key: String) throws -> String { try XCTUnwrap(config[key] as? String) }
+        let root = URL(fileURLWithPath: try path("output"))
+        let databaseName = phase == "template" ? "schema-template.sqlite" : (phase == "initialize" || phase == "ocr" ? "ocr.sqlite" : (phase == "decision" ? "decision.sqlite" : "embeddings.sqlite"))
+        let databasePath = root.appendingPathComponent(databaseName).path
+        let database = DatabaseManager(databasePath: databasePath)
+        try await database.initialize()
+        if phase == "initialize" || phase == "template" { try await database.close(); return }
+        let maybePointer = await database.getConnection()
+        let pointer = try XCTUnwrap(maybePointer)
+        let connection = SQLiteConnection(db: pointer)
+        let adapter = DataAdapter(
+            retraceConnection: connection,
+            retraceReadConnectionPool: SQLiteReadConnectionPool(label: "copied_corpus_benchmark", sharedConnection: connection),
+            retraceConfig: .retrace(storageRoot: try path("corpus")),
+            retraceImageExtractor: StubImageExtractor(), database: database)
+        try await adapter.initialize()
+        let helperURL = URL(fileURLWithPath: try path("helper"))
+        let embedder: any TextEmbedding
+        if let frozenPath = config["saved_query_vectors"] as? String {
+            let vectors = try JSONDecoder().decode([String: [Float]].self, from: Data(contentsOf: URL(fileURLWithPath: frozenPath)))
+            embedder = FrozenQueryEmbedding(vectors: vectors)
+        } else {
+            embedder = EmbeddingHelperClient(helperURL: helperURL, modelPath: try path("model"))
+        }
+        let imageEmbedder = EmbeddingHelperClient(helperURL: helperURL, modelPath: try path("model"), mediaModelPath: try path("projector"))
+        defer { embedder.shutdown(); imageEmbedder.shutdown() }
+        let provider = CorpusPreviewProvider(base: StorageFrameImageProvider(extractor: HEVCStorageExtractor(storageRoot: try path("corpus"))), preview: root.appendingPathComponent("current-frame.jpg"))
+        let modelPrefix = config["vector_model_prefix"] as? String
+        let dimension = config["vector_dimension"] as? Int ?? SemanticSearchSettings.dimension
+        let service = SemanticSearchService(store: database, embedder: embedder,
+            imageEmbedder: imageEmbedder, imageProvider: provider,
+            model: { kind in modelPrefix.map { $0 + "/" + String(kind.rawValue) } ?? SemanticSearchSettings.modelIdentifier(for: kind) },
+            dimension: dimension, isEnabled: { true })
+        func save(_ object: Any, _ name: String) throws {
+            try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]).write(
+                to: root.appendingPathComponent(name), options: .atomic)
+        }
+        if phase == "index" || phase == "smoke-index" {
+            let duty = min(1, max(0.05, config["duty_cycle"] as? Double ?? 0.25))
+            var indexConfiguration = SemanticIndexer.Configuration()
+            if duty == 1 { indexConfiguration.backfillInterval = .zero }
+            let indexer = SemanticIndexer(store: database, service: service, configuration: indexConfiguration,
+                isEnabled: { true }, isImagesEnabled: { true }, isReady: { _ in nil }, isOnPower: { true })
+            var passes = 0
+            let indexingStarted = Date()
+            var activeSeconds: TimeInterval = 0
+            var cooldownSeconds: TimeInterval = 0
+            var lastState = SemanticIndexStatus.State.indexing
+            while true {
+                try Task.checkCancellation()
+                if ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical {
+                    try save(["phase": "Waiting for thermal pressure", "passes": passes], "native-progress.json")
+                    try await Task.sleep(for: .seconds(30)); continue
+                }
+                let started = Date()
+                let suggestedPause = await indexer.runPass()
+                passes += 1
+                let status = await indexer.status()
+                lastState = status.state
+                let elapsed = Date().timeIntervalSince(started)
+                activeSeconds += elapsed
+                try save(["phase": "Cooling down", "passes": passes, "state": status.state.rawValue,
+                    "textVectors": status.embeddedFrames, "imageVectors": status.embeddedImages,
+                    "indexedFrames": status.indexedFrames], "native-progress.json")
+                if status.state != .indexing || (phase == "smoke-index" && passes >= 2) { break }
+                let cooldown = elapsed * (1 / duty - 1)
+                let coolingStarted = Date()
+                if cooldown > 0 { try await Task.sleep(for: .seconds(cooldown)) }
+                // Keep the indexer's backfill pause as a minimum without serializing decode onto main.
+                if suggestedPause > .seconds(cooldown) { try await Task.sleep(for: suggestedPause - .seconds(cooldown)) }
+                cooldownSeconds += Date().timeIntervalSince(coolingStarted)
+                try save(["phase": "Index copied frames", "passes": passes], "native-progress.json")
+            }
+            try save(["state": lastState.rawValue, "passes": passes, "active_seconds": activeSeconds, "cooldown_seconds": cooldownSeconds, "wall_seconds": Date().timeIntervalSince(indexingStarted)], phase == "smoke-index" ? "native-smoke-result.json" : "native-index-result.json")
+            XCTAssertNotEqual(lastState, .failed)
+        } else {
+            await adapter.setSemanticSearch(phase == "ocr" ? nil : service)
+            if phase != "ocr" { await service.prepareForSearch() }
+            if phase == "ui-latency", let executable = config["reranker_executable"] as? String,
+               let model = config["reranker_model"] as? String {
+                await adapter.setTextReranker(EttinReranker(executableURL: URL(fileURLWithPath: executable), modelPath: model), isEnabled: { true })
+            }
+            let queryData = try Data(contentsOf: root.appendingPathComponent("queries.json"))
+            let queries = try JSONSerialization.jsonObject(with: queryData) as! [[String: Any]]
+            var observations: [[String: Any]] = []
+            for round in 0..<3 {
+                for item in queries {
+                    let query = try XCTUnwrap(item["text"] as? String)
+                    let id = try XCTUnwrap(item["id"] as? String)
+                    let started = Date()
+                    let searchQuery = SearchQuery(text: query, limit: 50, mode: .relevant)
+                    let result = try await adapter.search(query: searchQuery, rerank: phase != "ui-latency")
+                    let seconds = Date().timeIntervalSince(started)
+                    if phase == "ui-latency" {
+                        let refinementStarted = Date()
+                        let refined = await adapter.refineSearchResults(result)
+                        XCTAssertEqual(Set(result.results.map(\.id)), Set(refined.results.map(\.id)))
+                        observations.append(["query_id": id, "round": round, "initial_seconds": seconds,
+                            "refinement_seconds": Date().timeIntervalSince(refinementStarted),
+                            "initial_ids": result.results.map { $0.id.value }, "refined_ids": refined.results.map { $0.id.value }])
+                        try save(observations, "ui-latency.json")
+                        try save(["phase": "Benchmark first results and refinement", "done": observations.count, "total": queries.count * 3], "native-progress.json")
+                        continue
+                    }
+                    let ids = result.results.map { $0.id.value }
+                    observations.append(["query_id": id, "round": round, "seconds": seconds, "ids": ids,
+                        "semanticOnly": result.results.filter(\.isSemanticOnly).map { $0.id.value }])
+                    try save(observations, "\(phase)-retrieval.json")
+                    try save(["phase": "Retrieve query", "done": observations.count, "total": queries.count * 3], "native-progress.json")
+                }
+            }
+        }
+        await service.unload()
+        await adapter.shutdown()
+        try await database.close()
+    }
+
 }

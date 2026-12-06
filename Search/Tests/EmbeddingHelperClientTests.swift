@@ -270,6 +270,25 @@ final class EmbeddingHelperClientTests: XCTestCase {
         XCTAssertEqual(remaining(of: try startedHelpers()), [], "the hung helper should have been killed")
     }
 
+    func testShutdownInterruptsColdStartupWithoutWaitingForItsLongTimeout() async throws {
+        let client = try makeClient(mode: "hang-on-start", startupTimeout: 30)
+        let request = Task { try await client.embed(["text"]) }
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(3)
+        while (try startedHelpers()).isEmpty, clock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(try startedHelpers().isEmpty)
+        let started = clock.now
+        client.shutdown()
+        do { _ = try await request.value; XCTFail("Shutdown must cancel cold startup") }
+        catch is CancellationError {}
+        XCTAssertLessThan(clock.now - started, .seconds(2))
+        let remaining = await helpersLeft(of: try startedHelpers(), within: .seconds(2))
+        XCTAssertTrue(remaining.isEmpty)
+        try setMode("ok")
+        let restarted = try await client.embed(["again"])
+        XCTAssertEqual(restarted, [expectedVector(for: "again")])
+    }
+
     func testHungStartThrowsWithinTheStartupTimeout() async throws {
         let client = try makeClient(mode: "hang-on-start", startupTimeout: 1)
 

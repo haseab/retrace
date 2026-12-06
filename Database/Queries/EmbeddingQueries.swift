@@ -42,6 +42,9 @@ enum EmbeddingQueries {
         NOT EXISTS (
             SELECT 1 FROM doc_segment newer WHERE newer.frameId = ds.frameId AND newer.docid > ds.docid
         )
+        AND COALESCE(f.rewritePurpose, '') != 'deletion'
+        AND NOT EXISTS (SELECT 1 FROM segment_tag st JOIN tag t ON t.id=st.tagId
+            WHERE st.segmentId=f.segmentId AND t.name='hidden')
         """
 
     private static let sourceJoinsSQL = """
@@ -90,6 +93,26 @@ enum EmbeddingQueries {
         }
         sqlite3_bind_int64(statement, 1, docID)
         sqlite3_bind_int64(statement, 2, Int64(limit))
+        return readSources(statement)
+    }
+
+    static func missingSources(db: OpaquePointer, kind: EmbeddingKind, model: String, limit: Int) throws -> [FrameEmbeddingSource] {
+        let sql = """
+            SELECT \(sourceColumnsSQL), NULL FROM doc_segment ds \(sourceJoinsSQL)
+            WHERE \(isLatestDocumentSQL) AND NOT EXISTS
+              (SELECT 1 FROM frame_embedding e WHERE e.frameId=f.id AND e.kind=?1 AND e.model=?2)
+              AND ds.docid>(SELECT MIN(docid) FROM frame_embedding WHERE kind=?1 AND model=?2)
+              AND ds.docid<(SELECT MAX(docid) FROM frame_embedding WHERE kind=?1 AND model=?2)
+            ORDER BY ds.docid DESC LIMIT ?3
+            """
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+        sqlite3_bind_int64(statement, 1, Int64(kind.rawValue))
+        sqlite3_bind_text(statement, 2, model, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int64(statement, 3, Int64(max(1, limit)))
         return readSources(statement)
     }
 
@@ -618,6 +641,81 @@ extension DatabaseManager: EmbeddingStoreProtocol {
             afterFrameID: frameID,
             limit: limit
         )
+    }
+
+    public nonisolated func missingEmbeddingSources(kind: EmbeddingKind, model: String, limit: Int) async throws -> [FrameEmbeddingSource] {
+        try await readConnectionPool.withConnection(operation: "smarter_search.reconcile") { connection in
+            guard let db = connection.getConnection() else { throw DatabaseError.connectionFailed(underlying: "Read connection unavailable") }
+            return try EmbeddingQueries.missingSources(db: db, kind: kind, model: model, limit: limit)
+        }
+    }
+
+    public nonisolated func semanticCoverage() async throws -> SemanticCoverage {
+        try await readConnectionPool.withConnection(operation: "smarter_search.coverage") { connection in
+        guard let db = connection.getConnection() else {
+            throw DatabaseError.connectionFailed(underlying: "Read connection unavailable")
+        }
+        let sql = """
+            SELECT COUNT(*),
+              SUM(CASE WHEN t.state=0 THEN 1 ELSE 0 END),
+              SUM(CASE WHEN i.state=0 THEN 1 ELSE 0 END),
+              SUM(CASE WHEN t.state=1 THEN 1 ELSE 0 END),
+              SUM(CASE WHEN i.state=1 THEN 1 ELSE 0 END),
+              SUM(CASE WHEN i.state=2 THEN 1 ELSE 0 END),
+              SUM(CASE WHEN f.createdAt<=?3 THEN 1 ELSE 0 END),
+              SUM(CASE WHEN f.createdAt<=?3 AND t.state=0 THEN 1 ELSE 0 END),
+              SUM(CASE WHEN f.createdAt<=?3 AND i.state=0 THEN 1 ELSE 0 END)
+            FROM doc_segment ds JOIN frame f ON f.id=ds.frameId
+            LEFT JOIN frame_embedding t ON t.frameId=f.id AND t.docid=ds.docid AND t.kind=0 AND t.model=?1
+            LEFT JOIN frame_embedding i ON i.frameId=f.id AND i.docid=ds.docid AND i.kind=1 AND i.model=?2
+            WHERE NOT EXISTS (SELECT 1 FROM doc_segment newer WHERE newer.frameId=f.id AND newer.docid>ds.docid)
+              AND COALESCE(f.rewritePurpose,'')!='deletion'
+              AND NOT EXISTS (SELECT 1 FROM segment_tag st JOIN tag tag ON tag.id=st.tagId
+                WHERE st.segmentId=f.segmentId AND tag.name='hidden')
+            """
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(statement, 1, SemanticSearchSettings.modelIdentifier(for: .text), -1, transient)
+        sqlite3_bind_text(statement, 2, SemanticSearchSettings.modelIdentifier(for: .image), -1, transient)
+        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let cutoff = (defaults.object(forKey: SmarterSearchSettings.historyCutoffKey) as? Date) ?? Date.distantFuture
+        sqlite3_bind_double(statement, 3, cutoff.timeIntervalSince1970 * 1000)
+        guard sqlite3_step(statement) == SQLITE_ROW else {
+            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+        var pendingStatement: OpaquePointer?
+        defer { sqlite3_finalize(pendingStatement) }
+        let pendingSQL = """
+            SELECT SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM doc_segment d WHERE d.frameId=f.id) THEN 1 ELSE 0 END),
+              SUM(CASE WHEN f.createdAt>=?1 AND f.createdAt<=?2 THEN 1 ELSE 0 END),
+              MIN(CASE WHEN f.createdAt<=?2 THEN f.createdAt END)
+            FROM frame f WHERE COALESCE(f.rewritePurpose,'')!='deletion' AND COALESCE(f.processingStatus,0)!=3
+              AND NOT EXISTS (SELECT 1 FROM segment_tag st JOIN tag t ON t.id=st.tagId
+                WHERE st.segmentId=f.segmentId AND t.name='hidden')
+            """
+        guard sqlite3_prepare_v2(db, pendingSQL, -1, &pendingStatement, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: pendingSQL, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+        let now = Date().timeIntervalSince1970 * 1000
+        sqlite3_bind_double(pendingStatement, 1, now - 30 * 86_400_000)
+        sqlite3_bind_double(pendingStatement, 2, now)
+        guard sqlite3_step(pendingStatement) == SQLITE_ROW else {
+            throw DatabaseError.queryFailed(query: pendingSQL, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+        return SemanticCoverage(total: Int(sqlite3_column_int64(statement, 0)),
+            text: Int(sqlite3_column_int64(statement, 1)), images: Int(sqlite3_column_int64(statement, 2)),
+            skippedText: Int(sqlite3_column_int64(statement, 3)), skippedImages: Int(sqlite3_column_int64(statement, 4)),
+            pendingImages: Int(sqlite3_column_int64(statement, 5)), awaitingOCR: Int(sqlite3_column_int64(pendingStatement, 0)),
+            historicalTotal: Int(sqlite3_column_int64(statement, 6)), historicalText: Int(sqlite3_column_int64(statement, 7)),
+            historicalImages: Int(sqlite3_column_int64(statement, 8)),
+            recentFrames: Int(sqlite3_column_int64(pendingStatement, 1)),
+            observedDays: sqlite3_column_type(pendingStatement, 2) == SQLITE_NULL ? nil
+                : min(30, max(0, (now - sqlite3_column_double(pendingStatement, 2)) / 86_400_000)))
+        }
     }
 
     public func frameEmbeddingCount(kind: EmbeddingKind, model: String) async throws -> Int {

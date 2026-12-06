@@ -70,3 +70,20 @@ SOFTWARE.
 
 - **Model**: EmbeddingGemma 2 by Google DeepMind, licensed under Apache 2.0
 - Retrace does not bundle the model. When semantic search is turned on in Settings, the app downloads the 8-bit GGUF files (`embeddinggemma-2-Q8_0.gguf` and, for screenshots, `mmproj-embeddinggemma-2-Q8_0.gguf`) from Hugging Face (`ggml-org/embeddinggemma-2-GGUF`, at a pinned revision).
+
+## Optional Ettin reranker
+
+- Model: [cross-encoder/ettin-reranker-68m-v1](https://huggingface.co/cross-encoder/ettin-reranker-68m-v1), Apache-2.0. The pinned revision and per-file SHA-256 identities are in `Search/Reranker/identity.json`. Model weights are downloaded separately and are not included in this repository or application bundle.
+- The optional separately installed runtime uses PyTorch, Sentence Transformers and Transformers under their respective upstream licences. The installer uses their published packages, retaining package licence metadata.
+
+
+## Standalone local reranking runtime
+
+The optional generated Ettin runtime includes CPython, PyTorch, Sentence
+Transformers, Transformers, Tokenizers, NumPy, SciPy, scikit-learn, Safetensors,
+and their runtime dependencies. The build preserves dependency license and notice
+files under `dependency-licenses` alongside a version inventory in
+`runtime-info.json`. CPython's license is included separately. PyInstaller is
+used for packaging and its bootloader distribution exception applies; its license
+and notices are included with the generated runtime. The generated binary bundle
+is a release input, not checked into source control.
