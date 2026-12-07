@@ -199,10 +199,12 @@ public struct CLIJumpRequest: Sendable, Equatable {
 public struct CLIDeeplinkTimelineState: Codable, Sendable, Equatable {
     public let timestamp: Date?
     public let frameID: Int64?
+    public let source: FrameSource?
 
-    public init(timestamp: Date? = nil, frameID: Int64? = nil) {
+    public init(timestamp: Date? = nil, frameID: Int64? = nil, source: FrameSource? = nil) {
         self.timestamp = timestamp
         self.frameID = frameID
+        self.source = source
     }
 }
 

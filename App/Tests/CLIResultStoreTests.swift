@@ -3,6 +3,8 @@ import XCTest
 import Database
 import Shared
 import Search
+import Storage
+import CoreGraphics
 
 final class CLIResultStoreTests: XCTestCase {
     func testResultStorePersistsAndResolvesLatestSearchResults() throws {
@@ -122,6 +124,132 @@ final class CLIResultNormalizationTests: XCTestCase {
 }
 
 final class CLIServiceSearchIntegrationTests: XCTestCase {
+    func testRewindResultSelectionPreservesSourceWhenFrameIDsCollide() async throws {
+        let host = ReviewImageExportHost()
+        let f = try await makeReviewFixture(imageExportHost: host)
+        let rewind = DatabaseManager(databasePath: "file:cli-rewind-\(UUID().uuidString)?mode=memory&cache=private")
+        try await rewind.initialize()
+        defer { Task { await f.service.shutdown(); try? await rewind.close(); f.defaults.removePersistentDomain(forName: f.suite); try? FileManager.default.removeItem(at: f.root) } }
+        let cutoff = Date(timeIntervalSince1970: 1_770_000_000)
+        let native = try await seedFrameRecord(in: f.services.database, timestamp: cutoff.addingTimeInterval(100), bundleID: "com.example.browser", text: "native candidate", windowName: "Native", browserURL: "https://example.com/native")
+        let imported = try await seedFrameRecord(in: rewind, timestamp: cutoff.addingTimeInterval(-100), bundleID: "com.example.browser", text: "imported candidate", windowName: "Imported", browserURL: "https://example.com/imported")
+        XCTAssertEqual(native.frameID, imported.frameID)
+        let rawPointer = await rewind.getConnection()
+        let pointer = try XCTUnwrap(rawPointer)
+        let rawAdapter = await f.services.dataAdapter
+        let adapter = try XCTUnwrap(rawAdapter)
+        await adapter.configureRewind(connection: SQLiteConnection(db: pointer), config: DatabaseConfig(dateFormatter: nil, storageRoot: f.root.path, source: .rewind, cutoffDate: cutoff), imageExtractor: ReviewImageExtractor(), cutoffDate: cutoff)
+        let results = try await adapter.search(query: SearchQuery(text: "imported", retrievalMode: .fts), rerank: false)
+        let normalized = RetraceCLIService.normalizedSearchResults(results.results, limit: 10)
+        XCTAssertEqual(normalized.first?.source, .rewind)
+        try f.store.saveLatestSearchResults(queryText: "imported", results: normalized)
+        let url = try await f.service.extractURL(CLIExtractURLRequest(selector: .resultID(1)))
+        XCTAssertEqual(url.target.matchedFrame.source, .rewind)
+        XCTAssertEqual(url.browserURL, "https://example.com/imported")
+        let text = try await f.service.extractText(CLIExtractTextRequest(selector: .resultID(1)))
+        XCTAssertEqual(text.target.matchedFrame.source, .rewind)
+        let around = try await f.service.around(CLIAroundRequest(anchor: .resultID(1), beforeCount: 0, afterCount: 0))
+        XCTAssertEqual(around.anchor.matchedFrame.source, .rewind)
+        let nativeDatabase = await f.services.database
+        try await nativeDatabase.replaceFrameInPageURLData(frameID: native.frameID, state: Database.FrameInPageURLState(mouseX: 25, mouseY: 50, scrollX: nil, scrollY: nil, videoCurrentTime: nil), rows: [])
+        let inspected = try await f.service.inspectFrame(CLIInspectFrameRequest(selector: .resultID(1)))
+        XCTAssertEqual(inspected.target.matchedFrame.source, .rewind)
+        XCTAssertNil(inspected.inPageURLState, "Imported frames must not read native metadata by colliding ID")
+        XCTAssertEqual(inspected.ocrStatus.state, "unknown")
+        let image = try await f.service.extractImage(CLIExtractImageRequest(selector: .resultID(1), outputPath: f.root.appendingPathComponent("candidate.jpg").path))
+        XCTAssertEqual(image.target.matchedFrame.source, .rewind)
+        let exportedSource = await host.source
+        XCTAssertEqual(exportedSource, .rewind)
+        do {
+            _ = try await f.service.extractURL(CLIExtractURLRequest(selector: .frameID(native.frameID.value)))
+            XCTFail("An ambiguous bare frame ID must not pick a source")
+        } catch let error as CLIError {
+            XCTAssertTrue(String(describing: error).contains("ambiguous"))
+        }
+        // Sessions spanning the handoff must count only each source's owned interval.
+        for database in [nativeDatabase, rewind] {
+            _ = try await database.insertSegment(bundleID: "com.example.editor", startDate: cutoff.addingTimeInterval(-60), endDate: cutoff.addingTimeInterval(60), windowName: "Handoff", browserUrl: nil, type: 0)
+        }
+        let window = CLIUsageTimeRange(from: CLITimeReference(rawValue: "start", date: cutoff.addingTimeInterval(-30)), to: CLITimeReference(rawValue: "end", date: cutoff.addingTimeInterval(30)))
+        let sessions = try await f.service.usageSessions(CLIUsageSessionsRequest(timeRange: window))
+        XCTAssertEqual(sessions.results.count, 2)
+        XCTAssertEqual(sessions.results.reduce(0) { $0 + $1.effectiveDurationSeconds }, 60)
+        // Missing results must not silently fall through to the other database.
+        try await rewind.deleteFrame(id: imported.frameID)
+        do {
+            _ = try await f.service.extractURL(CLIExtractURLRequest(selector: .resultID(1)))
+            XCTFail("A deleted Rewind result must not resolve to the native frame")
+        } catch let error as CLIError {
+            XCTAssertEqual(error, .frameNotFound(String(imported.frameID.value)))
+        }
+    }
+
+    func testUsageSessionsIncludesAndClipsOverlappingSessions() async throws {
+        let f = try await makeReviewFixture()
+        defer { Task { await f.service.shutdown(); f.defaults.removePersistentDomain(forName: f.suite); try? FileManager.default.removeItem(at: f.root) } }
+        let start = Date(timeIntervalSince1970: 1_780_000_000)
+        let database = await f.services.database
+        _ = try await database.insertSegment(bundleID: "com.example.editor", startDate: start.addingTimeInterval(-3600), endDate: start.addingTimeInterval(3600), windowName: "Overlapping", browserUrl: nil, type: 0)
+        _ = try await database.insertSegment(bundleID: "com.example.editor", startDate: start.addingTimeInterval(-3600), endDate: start, windowName: "Ended", browserUrl: nil, type: 0)
+        _ = try await database.insertSegment(bundleID: "com.example.editor", startDate: start.addingTimeInterval(1800), endDate: start.addingTimeInterval(3600), windowName: "Later", browserUrl: nil, type: 0)
+        let rawAdapter = await f.services.dataAdapter
+        let adapter = try XCTUnwrap(rawAdapter)
+        _ = try await adapter.getSegments(from: start, to: start.addingTimeInterval(1800))
+        let parser = CLIArgumentParser()
+        let from = ISO8601DateFormatter().string(from: start)
+        let to = ISO8601DateFormatter().string(from: start.addingTimeInterval(1800))
+        guard case .usage(.sessions(let request)) = try parser.parse(arguments: ["usage", "sessions", "--from", from, "--to", to]) else { return XCTFail("Expected sessions") }
+        let output = try await f.service.usageSessions(request)
+        XCTAssertEqual(output.results.count, 1)
+        XCTAssertEqual(output.results.first?.windowName, "Overlapping")
+        XCTAssertEqual(output.results.first?.effectiveDurationSeconds, 1800)
+        XCTAssertEqual(output.results.first?.effectiveStart, start)
+        XCTAssertEqual(output.results.first?.effectiveEnd, start.addingTimeInterval(1800))
+    }
+
+    func testFTSRerankerIsPreparedIndependentlyOfSemanticServices() async throws {
+        let f = try await makeReviewFixture()
+        defer { Task { await f.service.shutdown(); f.defaults.removePersistentDomain(forName: f.suite); try? FileManager.default.removeItem(at: f.root) } }
+        // Valid local runtime/model paths exercise configuration without inference or downloads.
+        f.defaults.set("/usr/bin/false", forKey: TextRerankSettings.pythonPathKey)
+        f.defaults.set(f.root.path, forKey: TextRerankSettings.modelPathKey)
+        _ = try await seedFrameRecord(in: f.services.database, timestamp: Date(), bundleID: "com.example.editor", text: "needle", windowName: "Example", browserURL: nil)
+        let parser = CLIArgumentParser()
+        for enabled in [false, true] {
+            guard case .search(let request) = try parser.parse(arguments: ["search", "needle", "--retrieval", "fts", "--rerank", enabled ? "on" : "off"]) else { return XCTFail("Expected search") }
+            _ = try await f.service.search(request)
+            let semantic = await f.services.semanticSearch
+            let ranker = await f.services.textReranker
+            XCTAssertNil(semantic, "FTS reranking must not configure semantic services")
+            XCTAssertEqual(ranker != nil, enabled)
+        }
+    }
+
+    private struct ReviewImageExtractor: ImageExtractor {
+        func extractFrame(videoPath: String, frameIndex: Int, frameRate: Double?) async throws -> Data { throw CLIError.usage("Not used") }
+        func extractFrameCGImage(videoPath: String, frameIndex: Int, frameRate: Double?) async throws -> CGImage { throw CLIError.usage("Not used") }
+    }
+
+    private actor ReviewImageExportHost: CLIImageExportHosting {
+        private(set) var source: FrameSource?
+        nonisolated func isAppRunning() -> Bool { true }
+        func exportImage(frameID: Int64, source: FrameSource, outputPath: String, overwrite: Bool) async throws -> CLIImageExportResponse {
+            self.source = source
+            return CLIImageExportResponse(requestID: UUID().uuidString, outputPath: outputPath, byteCount: 1, errorMessage: nil)
+        }
+    }
+
+    private func makeReviewFixture(imageExportHost: any CLIImageExportHosting = AppHostedCLIImageExportHost()) async throws -> (services: ServiceContainer, service: RetraceCLIService, store: CLIResultStore, defaults: UserDefaults, suite: String, root: URL) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("CLIReview-\(UUID().uuidString)")
+        let suite = "CLIReview-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let services = ServiceContainer(databasePath: "file:cli-review-\(UUID().uuidString)?mode=memory&cache=shared", storageConfig: StorageConfig(storageRootPath: root.path, retentionDays: nil, maxStorageGB: nil, segmentDurationSeconds: 300), storageCrashReportDirectory: root.appendingPathComponent("crashes").path)
+        let coordinator = AppCoordinator(services: services)
+        try await coordinator.initializeForCLI(includeRewind: false)
+        let store = CLIResultStore(fileURL: root.appendingPathComponent("results.json"))
+        return (services, RetraceCLIService(coordinator: coordinator, resultStore: store, defaults: defaults, imageExportHost: imageExportHost), store, defaults, suite, root)
+    }
+
     private struct SeededFrame {
         let frameID: FrameID
         let segmentID: Int64

@@ -2107,7 +2107,7 @@ public class TimelineWindowController: NSObject {
         }
     }
 
-    public func showAndNavigate(toFrameID frameID: Int64, fallbackTimestamp: Date? = nil) {
+    public func showAndNavigate(toFrameID frameID: Int64, source: FrameSource? = nil, fallbackTimestamp: Date? = nil) {
         if let fallbackTimestamp {
             showAndNavigate(to: fallbackTimestamp)
         } else {
@@ -2117,7 +2117,7 @@ public class TimelineWindowController: NSObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let viewModel = await self.awaitTimelineViewModelReady()
-            _ = await viewModel.navigateToFrameID(frameID, showFailureUI: true)
+            _ = await viewModel.navigateToFrameID(frameID, source: source, showFailureUI: true)
         }
     }
 

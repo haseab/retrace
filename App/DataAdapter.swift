@@ -55,6 +55,7 @@ public actor DataAdapter {
     private struct SegmentCacheKey: Hashable {
         let startDate: Date
         let endDate: Date
+        let overlapping: Bool
     }
 
     private struct SegmentCacheEntry {
@@ -897,13 +898,14 @@ public actor DataAdapter {
     }
 
     /// Get a single frame by ID with video info
-    public func getFrameWithVideoInfoByID(id: FrameID) async throws -> FrameWithVideoInfo? {
+    public func getFrameWithVideoInfoByID(id: FrameID, source: FrameSource? = nil) async throws -> FrameWithVideoInfo? {
         guard isInitialized else {
             throw DataAdapterError.notInitialized
         }
 
-        // Try Retrace first (more likely for recent frames)
-        if let frame = try await withNativeRead(
+        if let source, source != .native && source != .rewind { return nil }
+        // Preserve legacy native-first behavior only when no source was supplied.
+        if source != .rewind, let frame = try await withNativeRead(
             operation: "data_adapter.frame.by_id.native",
             { connection, config in
                 try Self.queryFrameWithVideoInfoByID(id: id, connection: connection, config: config)
@@ -913,7 +915,7 @@ public actor DataAdapter {
         }
 
         // Try Rewind if available
-        if hasRewindReadSource {
+        if source != .native, hasRewindReadSource {
             return try await withRewindRead(operation: "data_adapter.frame.by_id.rewind") { connection, config in
                 try Self.queryFrameWithVideoInfoByID(id: id, connection: connection, config: config)
             }
@@ -1104,12 +1106,12 @@ public actor DataAdapter {
     // MARK: - Segments
 
     /// Get segments in a time range
-    public func getSegments(from startDate: Date, to endDate: Date) async throws -> [Segment] {
+    public func getSegments(from startDate: Date, to endDate: Date, overlapping: Bool = false) async throws -> [Segment] {
         guard isInitialized else {
             throw DataAdapterError.notInitialized
         }
 
-        let cacheKey = SegmentCacheKey(startDate: startDate, endDate: endDate)
+        let cacheKey = SegmentCacheKey(startDate: startDate, endDate: endDate, overlapping: overlapping)
 
         // Check cache
         if let cached = segmentCache[cacheKey] {
@@ -1130,7 +1132,8 @@ public actor DataAdapter {
                     from: startDate,
                     to: effectiveEnd,
                     connection: connection,
-                    config: config
+                    config: config,
+                    overlapping: overlapping
                 )
             }
             allSegments.append(contentsOf: segments)
@@ -1148,7 +1151,8 @@ public actor DataAdapter {
                     from: queryStart,
                     to: endDate,
                     connection: connection,
-                    config: config
+                    config: config,
+                    overlapping: overlapping
                 )
             }
             allSegments.append(contentsOf: segments)
@@ -3744,12 +3748,14 @@ public actor DataAdapter {
         from startDate: Date,
         to endDate: Date,
         connection: DatabaseConnection,
-        config: DatabaseConfig
+        config: DatabaseConfig,
+        overlapping: Bool = false
     ) throws -> [Segment] {
+        let predicate = overlapping ? "endDate > ? AND startDate < ?" : "startDate >= ? AND startDate <= ?"
         let sql = """
             SELECT id, bundleID, startDate, endDate, windowName, browserUrl, type
             FROM segment
-            WHERE startDate >= ? AND startDate <= ?
+            WHERE \(predicate)
             ORDER BY startDate ASC;
             """
 
@@ -3762,7 +3768,16 @@ public actor DataAdapter {
         var segments: [Segment] = []
         while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             if let segment = try? Self.parseSegment(statement: statement, config: config) {
-                segments.append(segment)
+                if overlapping {
+                    // Respect the handoff between sources before the CLI clips to its time window.
+                    let lower = max(segment.startDate, config.minimumDate ?? segment.startDate)
+                    let upper = min(segment.endDate, config.cutoffDate ?? segment.endDate)
+                    guard lower < upper else { continue }
+                    segments.append(Segment(id: segment.id, bundleID: segment.bundleID, startDate: lower, endDate: upper,
+                        windowName: segment.windowName, browserUrl: segment.browserUrl, type: segment.type))
+                } else {
+                    segments.append(segment)
+                }
             }
         }
 

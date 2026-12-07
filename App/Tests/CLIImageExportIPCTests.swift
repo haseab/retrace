@@ -6,6 +6,7 @@ final class CLIImageExportIPCTests: XCTestCase {
         let request = CLIImageExportRequest(
             requestID: UUID().uuidString,
             frameID: 12345,
+            source: .rewind,
             outputPath: "/tmp/retrace-frame.jpg",
             overwrite: true
         )
@@ -17,9 +18,22 @@ final class CLIImageExportIPCTests: XCTestCase {
         let loadedRequest = try CLIImageExportIPC.loadRequest(from: requestURL)
         XCTAssertEqual(loadedRequest.requestID, request.requestID)
         XCTAssertEqual(loadedRequest.frameID, request.frameID)
+        XCTAssertEqual(loadedRequest.source, .rewind)
         XCTAssertEqual(loadedRequest.outputPath, request.outputPath)
         XCTAssertEqual(loadedRequest.overwrite, request.overwrite)
         XCTAssertLessThan(abs(loadedRequest.createdAt.timeIntervalSince(request.createdAt)), 0.01)
+    }
+
+    func testLegacyExportRequestWithoutSourceStillDecodes() throws {
+        let request = CLIImageExportRequest(frameID: 1, outputPath: "/tmp/example.jpg", overwrite: false)
+        let encoder = JSONEncoder()
+        CLIDateCoding.configure(encoder)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(request)) as? [String: Any])
+        object.removeValue(forKey: "source")
+        let decoder = JSONDecoder()
+        CLIDateCoding.configure(decoder)
+        let legacy = try decoder.decode(CLIImageExportRequest.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertNil(legacy.source)
     }
 
     func testWriteAndLoadResponseRoundTrip() throws {

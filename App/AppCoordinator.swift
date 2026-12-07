@@ -4301,6 +4301,10 @@ public actor AppCoordinator {
         }
     }
 
+    nonisolated func prepareTextRerankerForCLI(defaults: UserDefaults) async {
+        await services.prepareTextRerankerForCLI(defaults: defaults)
+    }
+
     /// CLI commands await cold preparation before entering the bounded hybrid retrieval path.
     public nonisolated func prepareSemanticSearchForCLI() async {
         await services.prepareSemanticSearchForCLI()
@@ -4397,10 +4401,11 @@ public actor AppCoordinator {
     /// This keeps the decode/write path inside the bundled app runtime.
     public func exportFrameImage(
         frameID: FrameID,
+        source: FrameSource? = nil,
         outputPath: String,
         overwrite: Bool
     ) async throws -> Int {
-        guard let frameWithVideoInfo = try await getFrameWithVideoInfoByID(id: frameID) else {
+        guard let frameWithVideoInfo = try await getFrameWithVideoInfoByID(id: frameID, source: source) else {
             throw NSError(
                 domain: "AppCoordinator",
                 code: 404,
@@ -4642,13 +4647,14 @@ public actor AppCoordinator {
     }
 
     /// Get a single frame by ID with video info (optimized - single query with JOINs)
-    public func getFrameWithVideoInfoByID(id: FrameID) async throws -> FrameWithVideoInfo? {
+    public func getFrameWithVideoInfoByID(id: FrameID, source: FrameSource? = nil) async throws -> FrameWithVideoInfo? {
         guard let adapter = await services.dataAdapter else {
-            // Fallback to database
+            // The database fallback contains native frames only.
+            guard source == nil || source == .native else { return nil }
             return try await services.database.getFrameWithVideoInfoByID(id: id)
         }
 
-        return try await adapter.getFrameWithVideoInfoByID(id: id)
+        return try await adapter.getFrameWithVideoInfoByID(id: id, source: source)
     }
 
     public func getVisibleBlockBoundary(
@@ -4677,13 +4683,13 @@ public actor AppCoordinator {
 
     /// Get segments in a time range
     /// Seamlessly blends data from all sources via DataAdapter
-    public func getSegments(from startDate: Date, to endDate: Date) async throws -> [Segment] {
+    public func getSegments(from startDate: Date, to endDate: Date, overlapping: Bool = false) async throws -> [Segment] {
         guard let adapter = await services.dataAdapter else {
             // Fallback to database if adapter not available
             return try await services.database.getSegments(from: startDate, to: endDate)
         }
 
-        return try await adapter.getSegments(from: startDate, to: endDate)
+        return try await adapter.getSegments(from: startDate, to: endDate, overlapping: overlapping)
     }
 
     /// Get the most recent segment

@@ -159,7 +159,8 @@ final class DeeplinkHandlerTests: XCTestCase {
     func testGenerateTimelineLinkRoundTripsFrameID() {
         let state = CLIDeeplinkTimelineState(
             timestamp: Date(timeIntervalSince1970: 1_704_067_200.999),
-            frameID: 123_456
+            frameID: 123_456,
+            source: .rewind
         )
 
         let url = DeeplinkHandler.generateTimelineLink(state: state)

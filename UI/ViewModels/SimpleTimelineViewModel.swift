@@ -15918,11 +15918,13 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Returns true if frame was found and navigation succeeded.
     public func navigateToFrameID(
         _ frameID: Int64,
+        source: FrameSource? = nil,
         includeHiddenSegments: Bool = false,
         showFailureUI: Bool = true
     ) async -> Bool {
         await searchForFrameID(
             frameID,
+            source: source,
             includeHiddenSegments: includeHiddenSegments,
             showFailureUI: showFailureUI
         )
@@ -15932,6 +15934,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Returns true if frame was found and navigation succeeded
     private func searchForFrameID(
         _ frameID: Int64,
+        source: FrameSource? = nil,
         includeHiddenSegments: Bool = false,
         showFailureUI: Bool = true
     ) async -> Bool {
@@ -15941,7 +15944,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         do {
             // Try to get the frame by ID
-            guard let frameWithVideo = try await fetchFrameWithVideoInfoByIDForLookup(id: FrameID(value: frameID)) else {
+            guard let frameWithVideo = try await fetchFrameWithVideoInfoByIDForLookup(id: FrameID(value: frameID), source: source) else {
                 if showFailureUI {
                     error = "Frame #\(frameID) not found"
                     setLoadingState(false, reason: "searchForFrameID.notFound")
@@ -15955,6 +15958,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             // Fetch all frames in the window.
             // Linked-comment jumps intentionally ignore hidden filtering so anchored frames remain reachable.
             var jumpFilters = filterCriteria
+            if let source { jumpFilters.selectedSources = [source] }
             if includeHiddenSegments {
                 jumpFilters.hiddenFilter = .showAll
             }
@@ -16005,13 +16009,13 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
     }
 
-    private func fetchFrameWithVideoInfoByIDForLookup(id: FrameID) async throws -> FrameWithVideoInfo? {
+    private func fetchFrameWithVideoInfoByIDForLookup(id: FrameID, source: FrameSource? = nil) async throws -> FrameWithVideoInfo? {
 #if DEBUG
-        if let override = test_frameLookupHooks.getFrameWithVideoInfoByID {
+        if source == nil, let override = test_frameLookupHooks.getFrameWithVideoInfoByID {
             return try await override(id)
         }
 #endif
-        return try await coordinator.getFrameWithVideoInfoByID(id: id)
+        return try await coordinator.getFrameWithVideoInfoByID(id: id, source: source)
     }
 
     /// Parse relative offsets like "3 hours later" / "10 minutes earlier" / "1 hour before"

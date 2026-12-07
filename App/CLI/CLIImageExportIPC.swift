@@ -6,6 +6,7 @@ import Shared
 public struct CLIImageExportRequest: Codable, Sendable, Equatable {
     public let requestID: String
     public let frameID: Int64
+    public let source: FrameSource?
     public let outputPath: String
     public let overwrite: Bool
     public let createdAt: Date
@@ -13,12 +14,14 @@ public struct CLIImageExportRequest: Codable, Sendable, Equatable {
     public init(
         requestID: String = UUID().uuidString,
         frameID: Int64,
+        source: FrameSource? = nil,
         outputPath: String,
         overwrite: Bool,
         createdAt: Date = Date()
     ) {
         self.requestID = requestID
         self.frameID = frameID
+        self.source = source
         self.outputPath = outputPath
         self.overwrite = overwrite
         self.createdAt = createdAt
@@ -75,6 +78,7 @@ public enum CLIImageExportIPC {
     private static func validateRequest(_ request: CLIImageExportRequest) throws {
         try validateID(request.requestID)
         let age = Date().timeIntervalSince(request.createdAt)
+        guard request.source == nil || request.source == .native || request.source == .rewind else { throw CLIImageExportTransportError.invalidRequest }
         guard request.frameID > 0, request.outputPath.hasPrefix("/"),
               !request.outputPath.contains("\u{0}"), age >= -10, age < 60 else {
             throw CLIImageExportTransportError.invalidRequest
@@ -231,6 +235,7 @@ protocol CLIImageExportHosting: Sendable {
     func isAppRunning() -> Bool
     func exportImage(
         frameID: Int64,
+        source: FrameSource,
         outputPath: String,
         overwrite: Bool
     ) async throws -> CLIImageExportResponse
@@ -243,11 +248,13 @@ struct AppHostedCLIImageExportHost: CLIImageExportHosting {
 
     func exportImage(
         frameID: Int64,
+        source: FrameSource,
         outputPath: String,
         overwrite: Bool
     ) async throws -> CLIImageExportResponse {
         let request = CLIImageExportRequest(
             frameID: frameID,
+            source: source,
             outputPath: outputPath,
             overwrite: overwrite
         )

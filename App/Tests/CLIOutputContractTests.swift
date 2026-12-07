@@ -38,6 +38,12 @@ final class CLIOutputContractTests: XCTestCase {
         XCTAssertEqual(decoded.retrievalMode ?? .hybrid, .hybrid)
     }
 
+    func testLegacyTimelineStateWithoutSourceStillDecodes() throws {
+        let decoded = try JSONDecoder().decode(CLIDeeplinkTimelineState.self, from: Data("{\"frameID\":42}".utf8))
+        XCTAssertEqual(decoded.frameID, 42)
+        XCTAssertNil(decoded.source)
+    }
+
     func testOpenOutputEncodesStableTimelineKeys() throws {
         let encoder = JSONEncoder()
         CLIDateCoding.configure(encoder)

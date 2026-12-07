@@ -446,18 +446,7 @@ public actor ServiceContainer {
         self.semanticSearch = semanticService
         self.semanticIndexer = indexer
         await adapter.setSemanticSearch(semanticService)
-        // The result check (prototype): only when the defaults name a server binary and model files.
-        let rerankDefaults = UserDefaults(suiteName: AppPaths.settingsSuiteName)
-        if let python = rerankDefaults?.string(forKey: TextRerankSettings.pythonPathKey),
-           let model = rerankDefaults?.string(forKey: TextRerankSettings.modelPathKey),
-           FileManager.default.isExecutableFile(atPath: python),
-           FileManager.default.fileExists(atPath: model),
-           let reranker = try? EttinReranker(pythonURL: URL(fileURLWithPath: python), modelPath: model) {
-            self.textReranker = reranker
-            await adapter.setTextReranker(reranker, isEnabled: Self.rerankEnabledProvider(defaults: rerankDefaults ?? .standard))
-        }
-
-        if self.textReranker == nil { await configureBundledTextReranker() }
+        await configureTextReranker(defaults: UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard)
 
         if let server = SemanticCheckSettings.serverPath,
            let model = SemanticCheckSettings.modelPath,
@@ -525,6 +514,26 @@ public actor ServiceContainer {
 
         isInitialized = true
         Log.info("CLI services initialized successfully", category: .app)
+    }
+
+    /// Ranking setup is independent of semantic retrieval and never starts an indexer.
+    func prepareTextRerankerForCLI(defaults: UserDefaults) async {
+        await configureTextReranker(defaults: defaults)
+    }
+
+    private func configureTextReranker(defaults: UserDefaults) async {
+        guard textReranker == nil else { return }
+        // The result check (prototype): only when the defaults name a server binary and model files.
+        if let python = defaults.string(forKey: TextRerankSettings.pythonPathKey),
+           let model = defaults.string(forKey: TextRerankSettings.modelPathKey),
+           FileManager.default.isExecutableFile(atPath: python),
+           FileManager.default.fileExists(atPath: model),
+           let reranker = try? EttinReranker(pythonURL: URL(fileURLWithPath: python), modelPath: model) {
+            self.textReranker = reranker
+            await dataAdapter?.setTextReranker(reranker, isEnabled: Self.rerankEnabledProvider(defaults: defaults))
+        }
+
+        if self.textReranker == nil { await configureBundledTextReranker(defaults: defaults) }
     }
 
     /// CLI search initializes model services only when needed, without preparation workers.
@@ -887,6 +896,10 @@ public actor ServiceContainer {
     }
 
     public func configureBundledTextReranker() async {
+        await configureBundledTextReranker(defaults: UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard)
+    }
+
+    private func configureBundledTextReranker(defaults: UserDefaults) async {
         guard textReranker == nil, let runtime = EttinReranker.bundledRuntimeURL,
               let assets = try? Self.rerankerAssets() else { return }
         for asset in assets {
@@ -894,7 +907,6 @@ public actor ServiceContainer {
         }
         let reranker = EttinReranker(executableURL: runtime, modelPath: Self.rerankerModelURL.path)
         textReranker = reranker
-        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         await dataAdapter?.setTextReranker(reranker, isEnabled: Self.rerankEnabledProvider(defaults: defaults))
     }
 

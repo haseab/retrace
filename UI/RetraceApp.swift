@@ -2566,6 +2566,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             let byteCount = try await coordinator.exportFrameImage(
                 frameID: FrameID(value: request.frameID),
+                source: request.source,
                 outputPath: request.outputPath,
                 overwrite: request.overwrite
             )
@@ -2767,7 +2768,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case let .timeline(state):
             Log.info("[AppDelegate] Opening timeline deeplink at timestamp: \(String(describing: state.timestamp)) frameID=\(state.frameID.map(String.init) ?? "nil")", category: .app)
             if let frameID = state.frameID {
-                TimelineWindowController.shared.showAndNavigate(toFrameID: frameID, fallbackTimestamp: state.timestamp)
+                TimelineWindowController.shared.showAndNavigate(toFrameID: frameID, source: state.source, fallbackTimestamp: state.timestamp)
             } else if let timestamp = state.timestamp {
                 TimelineWindowController.shared.showAndNavigate(to: timestamp)
             } else {

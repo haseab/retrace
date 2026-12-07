@@ -306,6 +306,9 @@ public actor RetraceCLIService {
             }
             await coordinator.prepareSemanticSearchForCLI()
         }
+        if request.rerank, request.semanticRankQuery == nil, request.sort == .relevance {
+            await coordinator.prepareTextRerankerForCLI(defaults: defaults)
+        }
         let searchResults = try await coordinator.search(query: searchQuery, rerank: request.rerank)
 
         try? await coordinator.recordMetricEvent(
@@ -432,13 +435,13 @@ public actor RetraceCLIService {
             }
             anchorResult = (frame: matchedFrame, requestedAt: timeReference.rawValue, requestedFrameID: nil)
         case .frameID(let frameID):
-            guard let frameWithVideoInfo = try await coordinator.getFrameWithVideoInfoByID(id: FrameID(value: frameID)) else {
+            guard let frameWithVideoInfo = try await lookupFrame(id: FrameID(value: frameID)) else {
                 throw CLIError.frameNotFound(String(frameID))
             }
             anchorResult = (frame: frameWithVideoInfo.frame, requestedAt: nil, requestedFrameID: frameID)
         case .resultID(let resultID):
             let storedResult = try resultStore.resolveLatestSearchResult(id: resultID)
-            guard let frameWithVideoInfo = try await coordinator.getFrameWithVideoInfoByID(id: FrameID(value: storedResult.frameID)) else {
+            guard let frameWithVideoInfo = try await lookupFrame(id: FrameID(value: storedResult.frameID), source: storedResult.source) else {
                 throw CLIError.frameNotFound(String(storedResult.frameID))
             }
             anchorResult = (frame: frameWithVideoInfo.frame, requestedAt: nil, requestedFrameID: storedResult.frameID)
@@ -500,10 +503,10 @@ public actor RetraceCLIService {
             timelineState = state
             searchState = nil
         case .frameID(let frameID):
-            guard let frameWithVideoInfo = try await coordinator.getFrameWithVideoInfoByID(id: FrameID(value: frameID)) else {
+            guard let frameWithVideoInfo = try await lookupFrame(id: FrameID(value: frameID)) else {
                 throw CLIError.frameNotFound(String(frameID))
             }
-            let state = CLIDeeplinkTimelineState(timestamp: frameWithVideoInfo.frame.timestamp, frameID: frameID)
+            let state = CLIDeeplinkTimelineState(timestamp: frameWithVideoInfo.frame.timestamp, frameID: frameID, source: frameWithVideoInfo.frame.source)
             guard let timelineURL = CLIDeeplinkBuilder.timelineURL(state: state) else {
                 throw CLIError.openFailed(String(frameID))
             }
@@ -513,12 +516,13 @@ public actor RetraceCLIService {
             searchState = nil
         case .resultID(let resultID):
             let storedResult = try resultStore.resolveLatestSearchResult(id: resultID)
-            guard let frameWithVideoInfo = try await coordinator.getFrameWithVideoInfoByID(id: FrameID(value: storedResult.frameID)) else {
+            guard let frameWithVideoInfo = try await lookupFrame(id: FrameID(value: storedResult.frameID), source: storedResult.source) else {
                 throw CLIError.frameNotFound(String(storedResult.frameID))
             }
             let state = CLIDeeplinkTimelineState(
                 timestamp: frameWithVideoInfo.frame.timestamp,
-                frameID: storedResult.frameID
+                frameID: storedResult.frameID,
+                source: storedResult.source
             )
             guard let timelineURL = CLIDeeplinkBuilder.timelineURL(state: state) else {
                 throw CLIError.openFailed(String(storedResult.frameID))
@@ -613,7 +617,7 @@ public actor RetraceCLIService {
                     "3. WRONG ORDER: keep reliable keywords as the FTS query and put the remembered meaning in --semantic-rank. Example: invoice subscription is the text requirement; charged twice is the ranking description. Requires --retrieval fts, relevance sort (default), and enabled Smarter Search. All FTS filters remain in effect.",
                     "4. NO HITS: remove uncertain words or filters one at a time. Replace uncertain alternatives with explicit OR, or try semantic/hybrid retrieval using a description. Semantic ranking cannot recover a frame excluded by the FTS query or filters.",
                     "5. VERIFY: extract text or extract url for a candidate, then use around for context. A title in a sidebar, browser tab, or background window does not establish that the active URL is the desired page.",
-                    "6. FOLLOW UP: use stable frame IDs for extract/around/open. --result numbers refer to the latest stored search and can change after another search. Use open only for an intentional GUI handoff; --semantic-rank and --rerank are CLI search options, not open --query options.",
+                    "6. FOLLOW UP: frame IDs are stable within a source. If an ID exists in native and Rewind history, bare --frame is ambiguous; use --result from a fresh search to preserve its source. --result numbers refer to the latest stored search and can change after another search. Use open only for an intentional GUI handoff; --semantic-rank and --rerank are CLI search options, not open --query options.",
                     "WORKED PATH: start with invoice subscription in FTS; if noisy and the wording is remembered exactly, add --exact; if plausible candidates remain buried, keep the FTS scope and add --semantic-rank 'charged twice'; extract the best candidate and inspect its neighbors. Loosen an uncertain constraint if any step returns no hits."
                 ],
                 examples: [
@@ -1226,8 +1230,8 @@ public actor RetraceCLIService {
 
         let resolvedSelection = try await resolveFrameSelection(request.selector)
         let frameID = FrameID(value: resolvedSelection.frame.id.value)
-        let rows = try await coordinator.getFrameInPageURLRows(frameID: frameID)
-        let state = try await coordinator.getFrameInPageURLState(frameID: frameID)
+        let rows: [AppCoordinator.FrameInPageURLRow] = resolvedSelection.frame.source == .native ? try await coordinator.getFrameInPageURLRows(frameID: frameID) : []
+        let state: AppCoordinator.FrameInPageURLState? = resolvedSelection.frame.source == .native ? try await coordinator.getFrameInPageURLState(frameID: frameID) : nil
 
         try? await recordCLICommandMetric(
             command: "extract_links",
@@ -1309,6 +1313,7 @@ public actor RetraceCLIService {
         do {
             let response = try await imageExportHost.exportImage(
                 frameID: resolvedSelection.frame.id.value,
+                source: resolvedSelection.frame.source,
                 outputPath: outputPath,
                 overwrite: request.overwrite
             )
@@ -1512,9 +1517,9 @@ public actor RetraceCLIService {
             frameID: frameID,
             source: resolvedSelection.frame.source
         )
-        let links = try await coordinator.getFrameInPageURLRows(frameID: frameID)
-        let linkState = try await coordinator.getFrameInPageURLState(frameID: frameID)
-        let ocrStatus = try await coordinator.getOCRStatus(frameID: frameID)
+        let links: [AppCoordinator.FrameInPageURLRow] = resolvedSelection.frame.source == .native ? try await coordinator.getFrameInPageURLRows(frameID: frameID) : []
+        let linkState: AppCoordinator.FrameInPageURLState? = resolvedSelection.frame.source == .native ? try await coordinator.getFrameInPageURLState(frameID: frameID) : nil
+        let ocrStatus: OCRProcessingStatus = resolvedSelection.frame.source == .native ? try await coordinator.getOCRStatus(frameID: frameID) : .unknown
 
         try? await recordCLICommandMetric(
             command: "inspect_frame",
@@ -2570,6 +2575,16 @@ public actor RetraceCLIService {
         return (matched: matched, previous: previous, next: next)
     }
 
+    private func lookupFrame(id: FrameID, source: FrameSource? = nil) async throws -> FrameWithVideoInfo? {
+        if let source { return try await coordinator.getFrameWithVideoInfoByID(id: id, source: source) }
+        let native = try await coordinator.getFrameWithVideoInfoByID(id: id, source: .native)
+        let rewind = try await coordinator.getFrameWithVideoInfoByID(id: id, source: .rewind)
+        guard native == nil || rewind == nil else {
+            throw CLIError.usage("Frame ID \(id.value) is ambiguous across native and Rewind history. Search first and select --result <n> to preserve its source.")
+        }
+        return native ?? rewind
+    }
+
     private func resolveFrameSelection(_ selector: CLIExtractSelector) async throws -> ResolvedCLIFrameSelection {
         switch selector {
         case .at(let timeReference):
@@ -2577,7 +2592,7 @@ public actor RetraceCLIService {
             guard let matchedFrame = nearestMatch.matched else {
                 throw CLIError.noFramesAvailable(timeReference.rawValue)
             }
-            let frameWithVideoInfo = try await coordinator.getFrameWithVideoInfoByID(id: matchedFrame.id)
+            let frameWithVideoInfo = try await lookupFrame(id: matchedFrame.id, source: matchedFrame.source)
             return ResolvedCLIFrameSelection(
                 requestedAt: timeReference.rawValue,
                 requestedFrameID: nil,
@@ -2586,7 +2601,7 @@ public actor RetraceCLIService {
                 frameWithVideoInfo: frameWithVideoInfo
             )
         case .frameID(let frameID):
-            guard let frameWithVideoInfo = try await coordinator.getFrameWithVideoInfoByID(id: FrameID(value: frameID)) else {
+            guard let frameWithVideoInfo = try await lookupFrame(id: FrameID(value: frameID)) else {
                 throw CLIError.frameNotFound(String(frameID))
             }
             return ResolvedCLIFrameSelection(
@@ -2598,7 +2613,7 @@ public actor RetraceCLIService {
             )
         case .resultID(let resultID):
             let storedResult = try resultStore.resolveLatestSearchResult(id: resultID)
-            guard let frameWithVideoInfo = try await coordinator.getFrameWithVideoInfoByID(id: FrameID(value: storedResult.frameID)) else {
+            guard let frameWithVideoInfo = try await lookupFrame(id: FrameID(value: storedResult.frameID), source: storedResult.source) else {
                 throw CLIError.frameNotFound(String(storedResult.frameID))
             }
             return ResolvedCLIFrameSelection(
@@ -2614,7 +2629,7 @@ public actor RetraceCLIService {
     private func resolveInspectFrameSelection(_ selector: CLIInspectFrameSelector) async throws -> ResolvedCLIFrameSelection {
         switch selector {
         case .frameID(let frameID):
-            guard let frameWithVideoInfo = try await coordinator.getFrameWithVideoInfoByID(id: FrameID(value: frameID)) else {
+            guard let frameWithVideoInfo = try await lookupFrame(id: FrameID(value: frameID)) else {
                 throw CLIError.frameNotFound(String(frameID))
             }
             return ResolvedCLIFrameSelection(
@@ -2626,7 +2641,7 @@ public actor RetraceCLIService {
             )
         case .resultID(let resultID):
             let storedResult = try resultStore.resolveLatestSearchResult(id: resultID)
-            guard let frameWithVideoInfo = try await coordinator.getFrameWithVideoInfoByID(id: FrameID(value: storedResult.frameID)) else {
+            guard let frameWithVideoInfo = try await lookupFrame(id: FrameID(value: storedResult.frameID), source: storedResult.source) else {
                 throw CLIError.frameNotFound(String(storedResult.frameID))
             }
             return ResolvedCLIFrameSelection(
@@ -3046,7 +3061,8 @@ public actor RetraceCLIService {
 
         let segments = try await coordinator.getSegments(
             from: request.timeRange.from.date,
-            to: request.timeRange.to.date
+            to: request.timeRange.to.date,
+            overlapping: true
         )
         let rows = segments
             .sorted { $0.startDate < $1.startDate }
