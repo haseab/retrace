@@ -45,6 +45,10 @@ targets:
           copyFiles:
             destination: wrapper
             subpath: Contents/Library/LaunchAgents
+      # Search is statically linked; Bundle(for:) resolves its resources in the application.
+      - path: Search/Reranker
+        type: folder
+        buildPhase: resources
       # Licence notices for llama.cpp and the code ported from DigUp, both inside RetraceEmbeddingHelper.
       - path: THIRD_PARTY_NOTICES.md
         buildPhase: resources
@@ -287,9 +291,6 @@ targets:
           - README.md
           - AGENTS.md
           - PROGRESS.md
-      - path: Search/Reranker
-        type: folder
-        buildPhase: resources
     dependencies:
       - target: Shared
     settings:
