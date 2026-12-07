@@ -2,6 +2,9 @@
 import argparse, base64, contextlib, ctypes, hashlib, json, math, os, struct, sys
 from pathlib import Path
 
+# Keep inference from writing bytecode into the signed application bundle.
+sys.dont_write_bytecode = True
+
 
 def main():
     parser = argparse.ArgumentParser()

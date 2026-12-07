@@ -78,7 +78,7 @@ def main():
     subprocess.run(install, check=True)
     env = {**os.environ, 'PYTHONPATH': str(tools)}
     subprocess.run([str(args.python), '-m', 'PyInstaller', '--noconfirm', '--onedir',
-        '--name', 'RetraceRerankerHelper', '--distpath', str(work/'dist'), '--workpath', str(work/'build'),
+        '--name', 'RetraceRerankerHelper', '--python-option', 'B', '--distpath', str(work/'dist'), '--workpath', str(work/'build'),
         '--specpath', str(work), '--collect-all', 'sentence_transformers', '--collect-all', 'transformers',
         '--collect-all', 'tokenizers', '--collect-data', 'torch', '--hidden-import', 'torch',
         '--exclude-module', 'tkinter', '--exclude-module', 'matplotlib',
@@ -88,7 +88,8 @@ def main():
     destination = root/'Search/Reranker/Runtime'
     if destination.exists():
         raise SystemExit('Runtime already exists. Preserve or explicitly remove the previous generated runtime before replacing it.')
-    shutil.copytree(work/'dist/RetraceRerankerHelper', destination, symlinks=True)
+    shutil.copytree(work/'dist/RetraceRerankerHelper', destination, symlinks=True,
+                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     # SciPy's array-api compatibility modules use dynamic relative imports that
     # PyInstaller's current hook does not fully enumerate. Include their sources.
     scipy_root = subprocess.check_output([str(args.python), '-c',

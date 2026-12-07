@@ -22,6 +22,9 @@ settings:
       COPY_PHASE_STRIP: NO
       STRIP_SWIFT_SYMBOLS: NO
       DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+      OTHER_SWIFT_FLAGS: '$(inherited) -file-prefix-map "$(SRCROOT)=/usr/src/retrace"'
+      OTHER_CFLAGS: '$(inherited) -ffile-prefix-map="$(SRCROOT)=/usr/src/retrace"'
+      OTHER_CPLUSPLUSFLAGS: '$(inherited) -ffile-prefix-map="$(SRCROOT)=/usr/src/retrace"'
       ARCHS: arm64
 
 targets:
@@ -285,6 +288,7 @@ targets:
           - AGENTS.md
           - PROGRESS.md
       - path: Search/Reranker
+        type: folder
         buildPhase: resources
     dependencies:
       - target: Shared

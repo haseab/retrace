@@ -141,7 +141,7 @@ public enum Log {
     public static func debug(
         _ message: @autoclosure () -> PrivacyLogMessage,
         category: Category = .app,
-        file: String = #file,
+        file: String = #fileID,
         function: String = #function,
         line: Int = #line
     ) {
@@ -153,7 +153,7 @@ public enum Log {
     public static func info(
         _ message: PrivacyLogMessage,
         category: Category = .app,
-        file: String = #file,
+        file: String = #fileID,
         function: String = #function,
         line: Int = #line
     ) {
@@ -163,7 +163,7 @@ public enum Log {
     public static func notice(
         _ message: PrivacyLogMessage,
         category: Category = .app,
-        file: String = #file,
+        file: String = #fileID,
         function: String = #function,
         line: Int = #line
     ) {
@@ -173,7 +173,7 @@ public enum Log {
     public static func warning(
         _ message: PrivacyLogMessage,
         category: Category = .app,
-        file: String = #file,
+        file: String = #fileID,
         function: String = #function,
         line: Int = #line
     ) {
@@ -184,7 +184,7 @@ public enum Log {
         _ message: PrivacyLogMessage,
         category: Category = .app,
         error: Error? = nil,
-        file: String = #file,
+        file: String = #fileID,
         function: String = #function,
         line: Int = #line
     ) {
@@ -196,7 +196,7 @@ public enum Log {
         _ message: PrivacyLogMessage,
         category: Category = .app,
         error: Error? = nil,
-        file: String = #file,
+        file: String = #fileID,
         function: String = #function,
         line: Int = #line
     ) {
@@ -207,7 +207,7 @@ public enum Log {
     @_disfavoredOverload
     public static func debug(
         _ message: @autoclosure () -> String, category: Category = .app,
-        file: String = #file, function: String = #function, line: Int = #line
+        file: String = #fileID, function: String = #function, line: Int = #line
     ) {
         #if DEBUG
         debug(PrivacyLogMessage(redacting: message()), category: category, file: file, function: function, line: line)
@@ -217,7 +217,7 @@ public enum Log {
     @_disfavoredOverload
     public static func info(
         _ message: String, category: Category = .app,
-        file: String = #file, function: String = #function, line: Int = #line
+        file: String = #fileID, function: String = #function, line: Int = #line
     ) {
         info(PrivacyLogMessage(redacting: message), category: category, file: file, function: function, line: line)
     }
@@ -225,7 +225,7 @@ public enum Log {
     @_disfavoredOverload
     public static func notice(
         _ message: String, category: Category = .app,
-        file: String = #file, function: String = #function, line: Int = #line
+        file: String = #fileID, function: String = #function, line: Int = #line
     ) {
         notice(PrivacyLogMessage(redacting: message), category: category, file: file, function: function, line: line)
     }
@@ -233,7 +233,7 @@ public enum Log {
     @_disfavoredOverload
     public static func warning(
         _ message: String, category: Category = .app,
-        file: String = #file, function: String = #function, line: Int = #line
+        file: String = #fileID, function: String = #function, line: Int = #line
     ) {
         warning(PrivacyLogMessage(redacting: message), category: category, file: file, function: function, line: line)
     }
@@ -241,7 +241,7 @@ public enum Log {
     @_disfavoredOverload
     public static func error(
         _ message: String, category: Category = .app, error: Error? = nil,
-        file: String = #file, function: String = #function, line: Int = #line
+        file: String = #fileID, function: String = #function, line: Int = #line
     ) {
         Self.error(PrivacyLogMessage(redacting: message), category: category, error: error, file: file, function: function, line: line)
     }
@@ -249,7 +249,7 @@ public enum Log {
     @_disfavoredOverload
     public static func critical(
         _ message: String, category: Category = .app, error: Error? = nil,
-        file: String = #file, function: String = #function, line: Int = #line
+        file: String = #fileID, function: String = #function, line: Int = #line
     ) {
         critical(PrivacyLogMessage(redacting: message), category: category, error: error, file: file, function: function, line: line)
     }
@@ -257,7 +257,7 @@ public enum Log {
     @_disfavoredOverload
     public static func verbose(
         _ message: @autoclosure () -> String, category: Category = .app,
-        file: String = #file, function: String = #function, line: Int = #line
+        file: String = #fileID, function: String = #function, line: Int = #line
     ) {
         #if DEBUG
         verbose(PrivacyLogMessage(redacting: message()), category: category, file: file, function: function, line: line)
@@ -363,7 +363,7 @@ public enum Log {
     public static func verbose(
         _ message: @autoclosure () -> PrivacyLogMessage,
         category: Category = .app,
-        file: String = #file,
+        file: String = #fileID,
         function: String = #function,
         line: Int = #line
     ) {
@@ -439,7 +439,7 @@ struct LogEntry: Sendable {
     let level: LogLevel
     var message: String
     let category: Log.Category
-    var file: String = #file
+    var file: String = #fileID
     var line: Int = #line
     var consoleOnly = false
 
