@@ -42,7 +42,7 @@ clear_swiftpm_manifest_cache() {
   rm -f "$db" "$db-shm" "$db-wal"
 }
 
-STAMP="$TAG macos$DEPLOYMENT_TARGET mtmd server metal-bf16-language-v1"
+STAMP="$TAG macos$DEPLOYMENT_TARGET mtmd server metal-bf16-language-v1 portable-paths-v1"
 if [[ -f "$OUT/lib/libllamacpp.a" && -x "$OUT/bin/llama-server" && "$(cat "$OUT/BUILD_STAMP" 2>/dev/null)" == "$STAMP" ]]; then
   echo "llama.cpp $TAG is already built in Vendors/llamacpp"
   clear_swiftpm_manifest_cache
@@ -84,6 +84,8 @@ GENERATOR=$(command -v ninja > /dev/null && echo Ninja || echo "Unix Makefiles")
 # No BLAS backend: Accelerate's new cblas entry points need macOS 13.3, and Metal does the work anyway.
 cmake -S "$SOURCE" -B "$BUILD" -G "$GENERATOR" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  "-DCMAKE_C_FLAGS=-ffile-prefix-map=\"$SOURCE\"=/usr/src/llama.cpp" \
+  "-DCMAKE_CXX_FLAGS=-ffile-prefix-map=\"$SOURCE\"=/usr/src/llama.cpp" \
   -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF -DGGML_BLAS=OFF \
   -DLLAMA_BUILD_MTMD=ON -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON \
   -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \

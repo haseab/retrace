@@ -78,7 +78,7 @@ def main():
     subprocess.run(install, check=True)
     env = {**os.environ, 'PYTHONPATH': str(tools)}
     subprocess.run([str(args.python), '-m', 'PyInstaller', '--noconfirm', '--onedir',
-        '--name', 'RetraceRerankerHelper', '--distpath', str(work/'dist'), '--workpath', str(work/'build'),
+        '--name', 'RetraceRerankerHelper', '--python-option', 'B', '--distpath', str(work/'dist'), '--workpath', str(work/'build'),
         '--specpath', str(work), '--collect-all', 'sentence_transformers', '--collect-all', 'transformers',
         '--collect-all', 'tokenizers', '--collect-data', 'torch', '--hidden-import', 'torch',
         '--exclude-module', 'tkinter', '--exclude-module', 'matplotlib',
