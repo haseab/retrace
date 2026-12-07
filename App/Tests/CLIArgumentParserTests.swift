@@ -3,6 +3,37 @@ import XCTest
 import Shared
 
 final class CLIArgumentParserTests: XCTestCase {
+    func testHelpGuidanceIsDiscoverableUnderItsCommand() async throws {
+        let suite = "CLIHelpNavigationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = RetraceCLIService(defaults: defaults, coordinatorFactory: {
+            XCTFail("Help must not initialize recording services")
+            throw CLIError.usage("Unexpected initialization")
+        })
+        let parser = CLIArgumentParser()
+        let root = try await service.help(CLIHelpRequest())
+        XCTAssertTrue(root.subcommands.contains { $0.name == "help" })
+        guard case .help(let searchRequest) = try parser.parse(arguments: ["search", "--help"]) else {
+            return XCTFail("Expected search help")
+        }
+        let search = try await service.help(searchRequest)
+        XCTAssertFalse(search.options.isEmpty)
+        for name in ["strategy", "syntax", "filters", "dates", "limits", "visual", "troubleshooting"] {
+            XCTAssertTrue(search.notes.contains { $0.contains("retrace help search \(name)") })
+            guard case .help(let request) = try parser.parse(arguments: ["help", "search", name]) else {
+                return XCTFail("Expected topic help")
+            }
+            let output = try await service.help(request)
+            XCTAssertEqual(output.topicPath, ["search", name])
+            XCTAssertFalse(output.notes.isEmpty)
+        }
+        let usage = try await service.help(CLIHelpRequest(topicPath: ["usage"]))
+        XCTAssertTrue(usage.subcommands.contains { $0.name == "sessions" })
+        XCTAssertTrue(usage.notes.contains { $0.contains("denominator") })
+        XCTAssertFalse((root.notes + search.notes + usage.notes).contains { $0.contains("help guide") })
+    }
+
     func testSemanticRankingIsASeparateQueryOverFTSResults() throws {
         let parser = CLIArgumentParser()
         // This must become valid without changing the FTS query or its filters.

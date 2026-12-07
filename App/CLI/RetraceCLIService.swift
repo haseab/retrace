@@ -578,7 +578,7 @@ public actor RetraceCLIService {
                 notes: [
                     "All commands emit JSON.",
                     "Search candidate sources: --retrieval hybrid|fts|semantic. Hybrid is the default; FTS enforces keyword AND/OR and semantic matches meaning.",
-                    "Start with `retrace help guide` for task routing, search strategy, and recovery when results miss.",
+                    "Use `retrace search --help` for search flags and strategy topics; `retrace usage --help` for analytics commands and calculation guidance.",
                     "Use `retrace <command> --help` or `retrace help <command>` for command-specific details."
                 ],
                 subcommands: [
@@ -592,6 +592,7 @@ public actor RetraceCLIService {
                     CLIHelpSubcommandOutput(name: "extract", summary: "Recover text, URLs, OCR, links, or frame images."),
                     CLIHelpSubcommandOutput(name: "inspect", summary: "Inspect OCR, queue, storage, metrics, and frame metadata."),
                     CLIHelpSubcommandOutput(name: "config", summary: "View or modify curated Retrace settings."),
+                    CLIHelpSubcommandOutput(name: "help", summary: "Show command help and search guidance: retrace help <command> [topic]."),
                     CLIHelpSubcommandOutput(name: "completions", summary: "Generate shell completion scripts.")
                 ],
                 examples: [
@@ -601,42 +602,13 @@ public actor RetraceCLIService {
                     "retrace completions zsh"
                 ]
             )
-        case ["guide"]:
-            return CLIHelpOutput(
-                topicPath: topic,
-                summary: "AI search playbook: choose a route, run a small search, recover, then verify.",
-                usage: "retrace help guide [history|syntax|filters|dates|limits|visual|analytics|troubleshooting]",
-                notes: [
-                    "1. ROUTE: remembered words -> search --retrieval fts; remembered meaning -> search --retrieval semantic; both or uncertain -> search --retrieval hybrid (default). Semantic requires enabled Smarter Search; hybrid can fall back to FTS when it is off.",
-                    "2. TASK: past content -> guide history; a picture/scene -> guide visual; time spent or calculations -> guide analytics. A known time with no words -> jump --at, then around.",
-                    "3. SCOPE: use only remembered dates, apps, URL/domain, window titles, or visible words. Read guide syntax for AND/OR and phrases; guide filters for metadata; guide dates for time boundaries.",
-                    "4. RECOVER: too many hits -> narrow with reliable wording/filters; plausible hits in the wrong order -> --retrieval fts --semantic-rank with a separate description; no hits -> loosen uncertain constraints or change retrieval route. Follow guide troubleshooting.",
-                    "5. VERIFY: extract text/url and inspect neighboring frames with around. Verify the actual page before returning its URL. A sidebar mention is only a candidate.",
-                    "6. REPORT: state the evidence and remaining uncertainty. Read guide limits before claiming completeness. Ask for the next useful date/app/URL/window clue when unresolved; missing results do not prove an event never happened."
-                ],
-                subcommands: [
-                    CLIHelpSubcommandOutput(name: "history", summary: "Step-by-step content search and a worked recovery example."),
-                    CLIHelpSubcommandOutput(name: "syntax", summary: "AND, OR, exclusions, phrase quoting, and token matching."),
-                    CLIHelpSubcommandOutput(name: "filters", summary: "Metadata matching and how repeated filters combine."),
-                    CLIHelpSubcommandOutput(name: "dates", summary: "Timezone, inclusive boundaries, and date-range unions."),
-                    CLIHelpSubcommandOutput(name: "limits", summary: "Result caps, cursors, indexing coverage, and unavailable models."),
-                    CLIHelpSubcommandOutput(name: "visual", summary: "Find scenes and verify exported images."),
-                    CLIHelpSubcommandOutput(name: "analytics", summary: "Choose usage aggregates, exports, or interaction metrics."),
-                    CLIHelpSubcommandOutput(name: "troubleshooting", summary: "If/then recovery checklist.")
-                ],
-                examples: [
-                    "retrace help guide history",
-                    "retrace help guide syntax",
-                    "retrace help guide troubleshooting"
-                ]
-            )
-        case ["guide", "history"]:
+        case ["search", "strategy"]:
             return CLIHelpOutput(
                 topicPath: topic,
                 summary: "Follow these steps to find remembered content.",
                 usage: "retrace search <query...> [--retrieval hybrid|fts|semantic] [filters]",
                 notes: [
-                    "1. START SMALL: choose one or two distinctive words for FTS, or a concise natural-language description for semantic retrieval. Use hybrid when both routes may help. Read guide syntax before using phrases or Boolean operators.",
+                    "1. START SMALL: choose one or two distinctive words for FTS, or a concise natural-language description for semantic retrieval. Use hybrid when both routes may help. Read `retrace help search syntax` before using phrases or Boolean operators.",
                     "2. TOO MANY: if the user remembers exact wording, use --exact --retrieval fts to require the whole query as a token phrase. Otherwise require reliable words with implicit AND. Add only known --range/--app/--url/--window clues; ask for missing clues rather than inventing them.",
                     "3. WRONG ORDER: keep reliable keywords as the FTS query and put the remembered meaning in --semantic-rank. Example: invoice subscription is the text requirement; charged twice is the ranking description. Requires --retrieval fts, relevance sort (default), and enabled Smarter Search. All FTS filters remain in effect.",
                     "4. NO HITS: remove uncertain words or filters one at a time. Replace uncertain alternatives with explicit OR, or try semantic/hybrid retrieval using a description. Semantic ranking cannot recover a frame excluded by the FTS query or filters.",
@@ -653,7 +625,7 @@ public actor RetraceCLIService {
                     "retrace around --frame 123456 --before 4 --after 4"
                 ]
             )
-        case ["guide", "syntax"]:
+        case ["search", "syntax"]:
             return CLIHelpOutput(
                 topicPath: topic,
                 summary: "FTS query syntax: shell grouping, token phrases, intersection, union, and exclusions.",
@@ -665,7 +637,7 @@ public actor RetraceCLIService {
                     "EXCLUSIONS: -draft removes draft from every OR branch; -\"old version\" removes that phrase. Keep a positive word or phrase in the query. Exclusions are global: alpha OR beta -draft excludes draft from both alternatives.",
                     "WHAT EXACT MEANS: FTS matches normalized word tokens, not character-for-character text. Case, punctuation, and accents do not provide literal-character guarantees. Unquoted longer terms normally use word-prefix matching; short terms and common stopwords may require a whole token. Use --exact for a single word, or preserve inner double quotes, to prevent prefix expansion.",
                     "SCOPE: these Boolean/phrase requirements constrain FTS, including the FTS stage of --semantic-rank. Hybrid can add meaning matches without the words; semantic retrieval does not impose FTS Boolean requirements. For strict phrase-only results, explicitly select --retrieval fts.",
-                    "METADATA IS DIFFERENT: --window and --url use their own substring rules, not this Boolean grammar. Read guide filters. There is no arbitrary exact-character OCR substring search option."
+                    "METADATA IS DIFFERENT: --window and --url use their own substring rules, not this Boolean grammar. Read `retrace help search filters`. There is no arbitrary exact-character OCR substring search option."
                 ],
                 examples: [
                     "retrace search 'alpha beta' --retrieval fts",
@@ -675,7 +647,7 @@ public actor RetraceCLIService {
                     "retrace search '\"invoice\"' --retrieval fts"
                 ]
             )
-        case ["guide", "filters"]:
+        case ["search", "filters"]:
             return CLIHelpOutput(
                 topicPath: topic,
                 summary: "Search metadata filters: require known clues without confusing them with FTS syntax.",
@@ -685,7 +657,7 @@ public actor RetraceCLIService {
                     "WINDOW/URL WORDS: --window 'alpha beta' requires both substrings in any order in the window title. Repeating --window alpha --window beta has the same inclusion meaning. Repeated --url values also require every supplied value. These are substrings, not FTS tokens or word-boundary matches.",
                     "WINDOW/URL PHRASES: to require a contiguous substring, preserve inner double quotes: --window '\"alpha beta\"'. Outer shell quotes alone do not request a metadata phrase. Matching is case-insensitive for ordinary ASCII text. Unquoted % and _ have SQL LIKE wildcard meaning; preserved phrase quotes use a literal substring comparison instead.",
                     "METADATA EXCLUSIONS: --not-window 'alpha beta' rejects a title containing either word; --not-url works the same way. Preserve inner quotes to exclude only a contiguous phrase. Do not use AND/OR as metadata operators: --window 'alpha OR beta' treats OR as another required word. For alternative metadata scopes, issue separate searches and merge by (source, frameID).",
-                    "COMBINATIONS: repeated --app values allow any selected app; --not-app removes selected apps. Repeated --tag values allow any selected tag; --not-tag removes matching tags. Repeated --range values form a union of date intervals. Different active filter types intersect. Read guide dates for boundaries.",
+                    "COMBINATIONS: repeated --app values allow any selected app; --not-app removes selected apps. Repeated --tag values allow any selected tag; --not-tag removes matching tags. Repeated --range values form a union of date intervals. Different active filter types intersect. Read `retrace help search dates` for boundaries.",
                     "DISCOVERY: use apps list and prefer an exact bundle ID when a name is ambiguous. Tag and app names are resolved against known records; report ambiguity instead of guessing. Tags/comments are native-history features and can exclude imported history that lacks them.",
                     "VISIBILITY: hidden segments are excluded by default. --hidden show includes them; --hidden only selects them. Use --commented or --uncommented when comment presence is a real clue. Remove uncertain filters incrementally when results disappear."
                 ],
@@ -697,7 +669,7 @@ public actor RetraceCLIService {
                     "retrace search invoice --retrieval fts --app Chrome --app Safari"
                 ]
             )
-        case ["guide", "dates"]:
+        case ["search", "dates"]:
             return CLIHelpOutput(
                 topicPath: topic,
                 summary: "Resolve search times explicitly and check the returned boundaries.",
@@ -716,7 +688,7 @@ public actor RetraceCLIService {
                     "retrace jump --at '2026-04-03 14:30'"
                 ]
             )
-        case ["guide", "limits"]:
+        case ["search", "limits"]:
             return CLIHelpOutput(
                 topicPath: topic,
                 summary: "Treat search output as bounded evidence, not proof of exhaustive coverage.",
@@ -737,7 +709,7 @@ public actor RetraceCLIService {
                     "retrace status"
                 ]
             )
-        case ["guide", "visual"]:
+        case ["search", "visual"]:
             return CLIHelpOutput(
                 topicPath: topic,
                 summary: "Find scenes using descriptions, then verify the actual image.",
@@ -746,7 +718,7 @@ public actor RetraceCLIService {
                     "1. SEARCH: describe visible objects, actions, setting, or colors. Use --retrieval semantic for meaning alone, or hybrid for meaning plus indexed text. Smarter Search and relevant indexed vectors are required for meaning matches.",
                     "2. RANK: compare --rerank off for scenes. Ettin scores OCR and titles, not screenshot pixels; its order can bury useful image matches. --rerank off does not enable Smarter Search or force image-only retrieval.",
                     "3. NARROW: ask for approximate time, app/site, URL/domain, or window title. If reliable visible words exist, an alternative is FTS for those words plus --semantic-rank for the scene. It cannot recover images whose indexed text fails that FTS requirement.",
-                    "4. RECOVER: try a few short description variants. For a known time, use jump --at and around. Read guide limits: bounded retrieval or missing vectors can miss a real scene; a larger --limit is not an exhaustive image search.",
+                    "4. RECOVER: try a few short description variants. For a known time, use jump --at and around. Read `retrace help search limits`: bounded retrieval or missing vectors can miss a real scene; a larger --limit is not an exhaustive image search.",
                     "5. VERIFY: export candidates with extract image (requires the app running). OCR alone cannot establish depicted actions, identities, or details absent from text. Distinguish a candidate image from a confirmed match.",
                     "6. REPORT: inspect status for recording state and the app for Smarter Search coverage. If unresolved, describe the limitation and ask for another clue. Do not silently present an out-of-band vector/database scan as a normal CLI search."
                 ],
@@ -756,39 +728,18 @@ public actor RetraceCLIService {
                     "retrace extract image --frame 123456 --output /tmp/candidate.jpg"
                 ]
             )
-        case ["guide", "analytics"]:
-            return CLIHelpOutput(
-                topicPath: topic,
-                summary: "Use structured usage data for time analysis and recent metrics for interaction events.",
-                usage: "retrace usage <apps|websites|tabs|sessions|screen-time|switches> --from <time> --to <time>",
-                notes: [
-                    "App totals: usage apps. Site totals within a browser: usage websites. Individual tabs or windows: usage tabs. Daily totals: usage screen-time. Activity detail: usage sessions. App transitions: usage switches.",
-                    "Specify --from and --to with dates and optional times. Check the returned resolved time window before calculating; distinguish a single period from daily or hourly groups and use explicit dates for repeatable comparisons.",
-                    "Use usage sessions for custom calculations such as hourly groups or averages. Follow its limit/offset pagination and check returned counts before claiming a complete export. Do not treat a limited list of top apps or transitions as the entire dataset.",
-                    "Outputs are JSON for analysis in a separate script. The CLI provides predefined aggregates, not an arbitrary formula or SQL execution command. State the period, units, filters, and denominator used for averages or percentages.",
-                    "inspect metrics returns a bounded list of recent daily_metrics events, not every calculated dashboard statistic or a date-filtered usage series. Use inspect metrics --help for its supported limit.",
-                    "Usage measures recorded activity, not necessarily attention or productivity. Missing recording coverage and hidden/filter choices can affect totals; do not claim dashboard parity without comparing equivalent periods and filters."
-                ],
-                examples: [
-                    "retrace usage apps --from '2026-04-03 09:00' --to '2026-04-03 17:00'",
-                    "retrace usage websites --app Chrome --from 2026-04-01 --to 2026-04-08",
-                    "retrace usage screen-time --from 2026-04-01 --to 2026-04-08",
-                    "retrace usage sessions --from 2026-04-01 --to 2026-04-08 --limit 100 --offset 0",
-                    "retrace inspect metrics --recent 100"
-                ]
-            )
-        case ["guide", "troubleshooting"]:
+        case ["search", "troubleshooting"]:
             return CLIHelpOutput(
                 topicPath: topic,
                 summary: "Apply the matching recovery step; change one uncertain constraint at a time.",
-                usage: "retrace help guide troubleshooting",
+                usage: "retrace help search troubleshooting",
                 notes: [
-                    "IF TOO MANY HITS: require distinctive reliable words with AND; if exact wording is remembered, use --exact --retrieval fts. Add a known date/app/URL/window clue. Ask for missing clues; do not invent them. Read guide syntax and guide filters for their different matching rules.",
+                    "IF TOO MANY HITS: require distinctive reliable words with AND; if exact wording is remembered, use --exact --retrieval fts. Add a known date/app/URL/window clue. Ask for missing clues; do not invent them. Read `retrace help search syntax` and `retrace help search filters` for their different matching rules.",
                     "IF NO FTS HITS: remove --exact or an uncertain word, use OR for genuine word alternatives, and widen the date interval or remove one uncertain metadata filter. Then try semantic/hybrid with a concise description. --semantic-rank cannot add frames outside the FTS set.",
                     "IF PLAUSIBLE HITS ARE BURIED: retain reliable FTS words and filters; use --retrieval fts --semantic-rank with a separate meaning description. It only changes order, keeps low-scoring results, and leaves frames without vectors at the end. Requires relevance sort and enabled Smarter Search.",
-                    "IF VISUAL HITS ARE POOR: try --retrieval semantic --rerank off, concise scene variants, and a time clue. Export candidates for actual image verification. Read guide visual and guide limits for missing coverage and bounded retrieval.",
-                    "IF RESULTS LOOK TRUNCATED: inspect nextCursor and resultCount. Read guide limits; there is no CLI search cursor/offset resume flag. Narrow the scope or increase --limit without claiming semantic exhaustion. Do not treat an empty semantic response as proof of absence.",
-                    "IF WORDS ARE UNKNOWN BUT TIME IS KNOWN: use jump --at, around, then extract text/url/image. Check the resolved timezone/bounds in guide dates.",
+                    "IF VISUAL HITS ARE POOR: try --retrieval semantic --rerank off, concise scene variants, and a time clue. Export candidates for actual image verification. Read `retrace help search visual` and `retrace help search limits` for missing coverage and bounded retrieval.",
+                    "IF RESULTS LOOK TRUNCATED: inspect nextCursor and resultCount. Read `retrace help search limits`; there is no CLI search cursor/offset resume flag. Narrow the scope or increase --limit without claiming semantic exhaustion. Do not treat an empty semantic response as proof of absence.",
+                    "IF WORDS ARE UNKNOWN BUT TIME IS KNOWN: use jump --at, around, then extract text/url/image. Check the resolved timezone/bounds in `retrace help search dates`.",
                     "IF A TITLE LOOKS RIGHT BUT THE PAGE IS WRONG: inspect extracted content and neighboring frames. Sidebar entries and background tabs can mention the target while the active URL belongs elsewhere. Do not return an unverified destination.",
                     "IF STILL UNRESOLVED: check status and indexing availability. Ask for the next useful approximate date/time, app/site, URL/domain, window title, or visible phrase. Report tried routes and remaining uncertainty; distinguish candidate from confirmed evidence."
                 ],
@@ -806,7 +757,13 @@ public actor RetraceCLIService {
                 summary: "Search indexed text and meaning, constrained by recorded metadata filters.",
                 usage: "retrace search <query...> [--retrieval hybrid|fts|semantic] [--semantic-rank <description>] [--rerank on|off] [filters]",
                 notes: [
-                    "START: read retrace help guide for the decision path; guide syntax for phrases/AND/OR; guide filters and guide dates for narrowing; guide limits before claiming completeness; guide troubleshooting for recovery.",
+                    "1. ROUTE: remembered words -> search --retrieval fts; remembered meaning -> search --retrieval semantic; both or uncertain -> search --retrieval hybrid (default). Semantic requires enabled Smarter Search; hybrid can fall back to FTS when it is off.",
+                    "2. TASK: past content -> retrace help search strategy; a picture/scene -> retrace help search visual; time spent or calculations -> retrace usage --help. A known time with no words -> jump --at, then around.",
+                    "3. SCOPE: use only remembered dates, apps, URL/domain, window titles, or visible words. Read `retrace help search syntax` for AND/OR and phrases; `retrace help search filters` for metadata; `retrace help search dates` for time boundaries.",
+                    "4. RECOVER: too many hits -> narrow with reliable wording/filters; plausible hits in the wrong order -> --retrieval fts --semantic-rank with a separate description; no hits -> loosen uncertain constraints or change retrieval route. Follow `retrace help search troubleshooting`.",
+                    "5. VERIFY: extract text/url and inspect neighboring frames with around. Verify the actual page before returning its URL. A sidebar mention is only a candidate.",
+                    "6. REPORT: state the evidence and remaining uncertainty. Read `retrace help search limits` before claiming completeness. Ask for the next useful date/app/URL/window clue when unresolved; missing results do not prove an event never happened.",
+                    "TOPICS (help only, not search arguments): retrace help search strategy; retrace help search syntax; retrace help search filters; retrace help search dates; retrace help search limits; retrace help search visual; retrace help search troubleshooting.",
                     "FTS: separate words use AND; uppercase OR permits alternatives; AND has precedence; exclusions apply globally; user parentheses are unsupported. Shell quotes alone group arguments. --exact makes the whole query a normalized-token phrase, not an exact-character match. Preserve inner double quotes to mix a phrase with other terms.",
                     "SOURCES: hybrid (default) combines FTS with available meaning matches; fts enforces text requirements; semantic uses meaning alone and requires enabled Smarter Search. FTS syntax does not constrain meaning candidates added by hybrid.",
                     "WITHIN FTS: --retrieval fts --semantic-rank uses a separate description to order the full filtered FTS set without a similarity cutoff, before --limit. Requires relevance sort and enabled Smarter Search; overrides Ettin. Missing vectors stay in a date-ordered tail. It cannot recover excluded frames.",
@@ -885,6 +842,14 @@ public actor RetraceCLIService {
                 topicPath: topic,
                 summary: "Usage analytics and raw activity exports for apps, websites, tabs, sessions, screen time, and switches.",
                 usage: "retrace usage <apps|websites|tabs|sessions|screen-time|switches> ...",
+                notes: [
+                    "App totals: usage apps. Site totals within a browser: usage websites. Individual tabs or windows: usage tabs. Daily totals: usage screen-time. Activity detail: usage sessions. App transitions: usage switches.",
+                    "Specify --from and --to with dates and optional times. Check the returned resolved time window before calculating; distinguish a single period from daily or hourly groups and use explicit dates for repeatable comparisons.",
+                    "Use usage sessions for custom calculations such as hourly groups or averages. Follow its limit/offset pagination and check returned counts before claiming a complete export. Do not treat a limited list of top apps or transitions as the entire dataset.",
+                    "Outputs are JSON for analysis in a separate script. The CLI provides predefined aggregates, not an arbitrary formula or SQL execution command. State the period, units, filters, and denominator used for averages or percentages.",
+                    "inspect metrics returns a bounded list of recent daily_metrics events, not every calculated dashboard statistic or a date-filtered usage series. Use inspect metrics --help for its supported limit.",
+                    "Usage measures recorded activity, not necessarily attention or productivity. Missing recording coverage and hidden/filter choices can affect totals; do not claim dashboard parity without comparing equivalent periods and filters."
+                ],
                 subcommands: [
                     CLIHelpSubcommandOutput(name: "apps", summary: "Aggregate time spent per app in a contiguous range."),
                     CLIHelpSubcommandOutput(name: "websites", summary: "Browser-only website breakdown for a supported browser app."),
@@ -894,6 +859,11 @@ public actor RetraceCLIService {
                     CLIHelpSubcommandOutput(name: "switches", summary: "Derived app-to-app context-switch transitions.")
                 ],
                 examples: [
+                    "retrace usage apps --from '2026-04-03 09:00' --to '2026-04-03 17:00'",
+                    "retrace usage websites --app Chrome --from 2026-04-01 --to 2026-04-08",
+                    "retrace usage screen-time --from 2026-04-01 --to 2026-04-08",
+                    "retrace usage sessions --from 2026-04-01 --to 2026-04-08 --limit 100 --offset 0",
+                    "retrace inspect metrics --recent 100",
                     "retrace usage apps --from today --to now",
                     "retrace usage sessions --from \"2pm\" --to \"4pm\""
                 ]
@@ -1042,7 +1012,7 @@ public actor RetraceCLIService {
                 topicPath: topic,
                 summary: "Return a bounded list of recent daily_metrics events, not all dashboard calculations.",
                 usage: "retrace inspect metrics [--recent <n>]",
-                notes: ["For time spent by date, app, or website, use usage commands; see `retrace help guide analytics`."],
+                notes: ["For time spent by date, app, or website, use usage commands; see `retrace usage --help`."],
                 options: [CLIHelpOptionOutput(flag: "--recent", valueName: "n", description: "Maximum recent events to return (default: 100).")],
                 examples: ["retrace inspect metrics --recent 100"]
             )
@@ -3192,14 +3162,14 @@ public actor RetraceCLIService {
     private func searchOptionHelp(includeLimit: Bool) -> [CLIHelpOptionOutput] {
         var options: [CLIHelpOptionOutput] = [
             CLIHelpOptionOutput(flag: "--retrieval", valueName: "hybrid|fts|semantic", description: "Candidate source (default: hybrid). FTS enforces keyword Boolean matching; semantic uses meaning only and requires enabled Smarter Search."),
-            CLIHelpOptionOutput(flag: "--exact", description: "Require the whole query as a normalized-token phrase, not exact characters. Shell quotes alone do not request a phrase. Use --retrieval fts for strict results; guide syntax shows mixed phrases."),
+            CLIHelpOptionOutput(flag: "--exact", description: "Require the whole query as a normalized-token phrase, not exact characters. Shell quotes alone do not request a phrase. Use --retrieval fts for strict results; `retrace help search syntax` shows mixed phrases."),
             CLIHelpOptionOutput(flag: "--app", valueName: "bundle-or-name", repeatable: true, description: "Include matching apps."),
             CLIHelpOptionOutput(flag: "--not-app", valueName: "bundle-or-name", repeatable: true, description: "Exclude matching apps. `open --query` does not allow mixing this with `--app`."),
-            CLIHelpOptionOutput(flag: "--range", valueName: "start..end", repeatable: true, description: "Inclusive search bounds; local date-only endpoints expand to whole days. Repeat up to 5 ranges for a union. See guide dates for timezones and explicit timestamps."),
-            CLIHelpOptionOutput(flag: "--url", valueName: "term", repeatable: true, description: "Require every supplied word as a URL substring, in any order; repeated values also AND. Preserve inner double quotes for a contiguous literal substring. No AND/OR operators; see guide filters."),
-            CLIHelpOptionOutput(flag: "--not-url", valueName: "term", repeatable: true, description: "Reject a URL containing any supplied word; preserve inner double quotes to exclude a contiguous phrase. See guide filters."),
-            CLIHelpOptionOutput(flag: "--window", valueName: "term", repeatable: true, description: "Require every supplied word as a window-title substring, in any order; repeated values also AND. Preserve inner double quotes for a contiguous literal substring. No AND/OR operators; see guide filters."),
-            CLIHelpOptionOutput(flag: "--not-window", valueName: "term", repeatable: true, description: "Reject a title containing any supplied word; preserve inner double quotes to exclude a contiguous phrase. See guide filters."),
+            CLIHelpOptionOutput(flag: "--range", valueName: "start..end", repeatable: true, description: "Inclusive search bounds; local date-only endpoints expand to whole days. Repeat up to 5 ranges for a union. See `retrace help search dates` for timezones and explicit timestamps."),
+            CLIHelpOptionOutput(flag: "--url", valueName: "term", repeatable: true, description: "Require every supplied word as a URL substring, in any order; repeated values also AND. Preserve inner double quotes for a contiguous literal substring. No AND/OR operators; see `retrace help search filters`."),
+            CLIHelpOptionOutput(flag: "--not-url", valueName: "term", repeatable: true, description: "Reject a URL containing any supplied word; preserve inner double quotes to exclude a contiguous phrase. See `retrace help search filters`."),
+            CLIHelpOptionOutput(flag: "--window", valueName: "term", repeatable: true, description: "Require every supplied word as a window-title substring, in any order; repeated values also AND. Preserve inner double quotes for a contiguous literal substring. No AND/OR operators; see `retrace help search filters`."),
+            CLIHelpOptionOutput(flag: "--not-window", valueName: "term", repeatable: true, description: "Reject a title containing any supplied word; preserve inner double quotes to exclude a contiguous phrase. See `retrace help search filters`."),
             CLIHelpOptionOutput(flag: "--tag", valueName: "tag", repeatable: true, description: "Include matching tags."),
             CLIHelpOptionOutput(flag: "--not-tag", valueName: "tag", repeatable: true, description: "Exclude matching tags. `open --query` does not allow mixing this with `--tag`."),
             CLIHelpOptionOutput(flag: "--commented", description: "Only include frames with comments."),
@@ -3211,7 +3181,7 @@ public actor RetraceCLIService {
         if includeLimit {
             options.append(CLIHelpOptionOutput(flag: "--semantic-rank", valueName: "description", description: "With --retrieval fts and relevance sort: order the complete filtered FTS set by this separate meaning query before --limit. No similarity cutoff. Frames without vectors (including Rewind history) stay at the end in date order. semanticScore identifies scored results; if inference is unavailable, the original date order is retained. Requires Smarter Search. Overrides Ettin reranking; a broad FTS set costs more time and memory."))
             options.append(CLIHelpOptionOutput(flag: "--rerank", valueName: "on|off", description: "Request Ettin text reranking (default: on). Text scores can deprioritize strong image matches; off preserves hybrid retrieval order."))
-            options.append(CLIHelpOptionOutput(flag: "--limit", valueName: "n", description: "Limit output, not semantic candidate coverage or total matching count. Search nextCursor cannot currently be resumed through a CLI flag; see guide limits."))
+            options.append(CLIHelpOptionOutput(flag: "--limit", valueName: "n", description: "Limit output, not semantic candidate coverage or total matching count. Search nextCursor cannot currently be resumed through a CLI flag; see `retrace help search limits`."))
         }
 
         return options
