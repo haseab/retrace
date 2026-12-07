@@ -328,6 +328,20 @@ final class CLIServiceSearchIntegrationTests: XCTestCase {
             XCTAssertEqual(result.query.retrievalMode, .fts)
             XCTAssertEqual(Set(result.results.map(\.frameID)), expected, words.joined(separator: " "))
         }
+        for (arguments, expected) in [
+            (["--window", "Workspace Missing"], Set<Int64>()),
+            (["--window", "Search Workspace"], Set([older.frameID.value, newest.frameID.value])),
+            (["--url", "openai.com /newer"], Set([newest.frameID.value])),
+            (["--url", "openai.com missing"], Set<Int64>()),
+            (["--not-window", "Workspace Missing"], Set<Int64>())
+        ] {
+            guard case .search(let request) = try parser.parse(arguments:
+                ["search", "needle", "--app", "Chrome", "--url", "openai.com", "--window", "Workspace", "--retrieval", "fts", "--rerank", "off"] + arguments) else {
+                return XCTFail("Expected metadata search request")
+            }
+            let result = try await service.search(request)
+            XCTAssertEqual(Set(result.results.map(\.frameID)), expected, arguments.joined(separator: " "))
+        }
         await service.shutdown()
 
     }

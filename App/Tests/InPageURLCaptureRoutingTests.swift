@@ -1384,6 +1384,26 @@ final class DataAdapterRewindBoundaryTests: XCTestCase {
         XCTAssertEqual(hourValues(hours), [9, 15])
     }
 
+    func testMultiwordMetadataFiltersRequireEveryWordThroughSQLite() async throws {
+        let fixture = try await makeFixture(cutoffDate: .distantPast)
+        let timestamp = Date(timeIntervalSince1970: 1_780_000_000)
+        let matching = try await seedFrame(in: fixture.retraceDatabase, timestamp: timestamp,
+            bundleID: "com.example.browser", text: "notes", source: .native,
+            windowName: "Cobalt Amber Notes", browserURL: "https://example.com/cobalt/amber")
+        for (offset, word) in ["cobalt", "amber"].enumerated() {
+            _ = try await seedFrame(in: fixture.retraceDatabase, timestamp: timestamp.addingTimeInterval(Double(offset + 1)),
+                bundleID: "com.example.browser", text: "notes", source: .native,
+                windowName: word + " Notes", browserURL: "https://example.com/" + word)
+        }
+        for words in ["cobalt amber", "amber cobalt"] {
+            for filters in [FilterCriteria(windowNameFilter: words), FilterCriteria(browserUrlFilter: words)] {
+                let results = try await fixture.adapter.getMostRecentFramesWithVideoInfo(limit: 10, filters: filters)
+                XCTAssertEqual(results.map { $0.frame.id }, [matching])
+            }
+        }
+        try await close(fixture)
+    }
+
     func testQuotedMetadataFiltersMatchLiteralPhrasesThroughSQLite() async throws {
         let fixture = try await makeFixture(cutoffDate: .distantPast)
         let timestamp = Date(timeIntervalSince1970: 1_780_000_000)

@@ -5733,8 +5733,8 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
                 bindValues: [phrase]
             )
         case .tokens(let tokens):
-            // Exclusion must reject rows matching any token, so combine NOT LIKE terms with AND.
-            let tokenJoiner = negate ? " AND " : " OR "
+            // Require every included word. Exclusions reject any listed word via AND of NOT LIKE.
+            let tokenJoiner = " AND "
             let clause = tokens.map { _ in
                 "COALESCE(\(columnName), '') \(op) ?"
             }.joined(separator: tokenJoiner)
