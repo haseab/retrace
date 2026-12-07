@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Shared
 
@@ -8,6 +9,7 @@ public struct CLILauncherStatus: Sendable, Equatable {
         case notInstalled
         case installed
         case needsRepair
+        case conflict
     }
 
     public let state: State
@@ -63,6 +65,7 @@ public enum CLILauncherManagerError: LocalizedError, Sendable, Equatable {
     case privilegedOperationFailed(String)
     case launcherWriteFailed(String)
     case launcherRemoveFailed(String)
+    case launcherConflict(String)
 
     public var errorDescription: String? {
         switch self {
@@ -78,6 +81,8 @@ public enum CLILauncherManagerError: LocalizedError, Sendable, Equatable {
             return "Couldn't install the terminal command at \(path)."
         case .launcherRemoveFailed(let path):
             return "Couldn't remove the terminal command at \(path)."
+        case .launcherConflict(let path):
+            return "Another command named retrace already exists at \(path). Move or rename it yourself before installing Retrace’s command."
         }
     }
 }
@@ -104,7 +109,10 @@ public struct CLILauncherManager {
     ) {
         self.fileManager = fileManager
         self.supportedAppBundlePath = Self.normalizedPath(supportedAppBundlePath)
-        self.launcherPath = Self.normalizedPath(launcherPath)
+        // Resolve parent aliases, but never resolve the command itself through a symlink.
+        let launcherURL = URL(fileURLWithPath: launcherPath).standardizedFileURL
+        self.launcherPath = launcherURL.deletingLastPathComponent().resolvingSymlinksInPath()
+            .appendingPathComponent(launcherURL.lastPathComponent).path
         self.currentAppBundlePathProvider = currentAppBundlePathProvider
         self.privilegedCommandRunner = privilegedCommandRunner
     }
@@ -116,15 +124,69 @@ public struct CLILauncherManager {
     public var expectedWrapperScript: String {
         """
         #!/bin/sh
+        # Managed by Retrace CLI launcher v1
         exec "\(bundledCLIExecutablePath)" "$@"
         """
         + "\n"
     }
 
+    // Recognize complete known wrappers, never an arbitrary file containing our name or marker.
+    private var legacyWrapperScript: String {
+        "#!/bin/sh\nexec \"\(bundledCLIExecutablePath)\" \"$@\"\n"
+    }
+
+    private enum ExistingLauncher: Equatable {
+        case missing, current, legacy, conflict
+    }
+
+    private func existingLauncher() -> ExistingLauncher {
+        var info = stat()
+        guard lstat(launcherPath, &info) == 0 else {
+            return errno == ENOENT ? .missing : .conflict
+        }
+        guard info.st_mode & S_IFMT == S_IFREG else { return .conflict }
+        let descriptor = Darwin.open(launcherPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { return .conflict }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size <= 8192,
+              let data = try? handle.read(upToCount: 8193), data.count <= 8192,
+              let contents = String(data: data, encoding: .utf8) else { return .conflict }
+        if contents == expectedWrapperScript { return .current }
+        if contents == legacyWrapperScript { return .legacy }
+        return .conflict
+    }
+
+    @discardableResult
+    private func requireOwnedLauncherOrMissing() throws -> ExistingLauncher {
+        let existing = existingLauncher()
+        guard existing != .conflict else {
+            throw CLILauncherManagerError.launcherConflict(launcherPath)
+        }
+        return existing
+    }
+
+    /// Runs inside the authorized command too, after any administrator prompt has completed.
+    private var privilegedOwnershipGuard: String {
+        let path = Self.shQuote(launcherPath)
+        let failure = "printf '%s\\n' \(Self.shQuote(CLILauncherManagerError.launcherConflict(launcherPath).localizedDescription)) >&2; exit 73"
+        return """
+        if [ -L \(path) ]; then \(failure); fi
+        if [ -e \(path) ]; then
+            if [ ! -f \(path) ]; then \(failure); fi
+            if ! (printf '%s' \(Self.shQuote(expectedWrapperScript)) | /usr/bin/cmp -s - \(path)) && \
+               ! (printf '%s' \(Self.shQuote(legacyWrapperScript)) | /usr/bin/cmp -s - \(path)); then
+                \(failure)
+            fi
+        fi
+        """
+    }
+
     public func status() -> CLILauncherStatus {
         let currentAppBundlePath = Self.normalizedPath(currentAppBundlePathProvider())
         let bundledCLIExecutablePath = Self.normalizedPath(self.bundledCLIExecutablePath)
-        let launcherPath = Self.normalizedPath(self.launcherPath)
+        let launcherPath = self.launcherPath
 
         guard currentAppBundlePath == supportedAppBundlePath else {
             return CLILauncherStatus(
@@ -148,7 +210,8 @@ public struct CLILauncherManager {
             )
         }
 
-        guard fileManager.fileExists(atPath: launcherPath) else {
+        let existing = existingLauncher()
+        guard existing != .missing else {
             return CLILauncherStatus(
                 state: .notInstalled,
                 currentAppBundlePath: currentAppBundlePath,
@@ -159,15 +222,25 @@ public struct CLILauncherManager {
             )
         }
 
-        guard let installedLauncherContents = try? String(contentsOfFile: launcherPath, encoding: .utf8),
-              installedLauncherContents == expectedWrapperScript else {
+        if existing == .conflict {
+            return CLILauncherStatus(
+                state: .conflict,
+                currentAppBundlePath: currentAppBundlePath,
+                supportedAppBundlePath: supportedAppBundlePath,
+                bundledCLIExecutablePath: bundledCLIExecutablePath,
+                launcherPath: launcherPath,
+                detail: CLILauncherManagerError.launcherConflict(launcherPath).localizedDescription
+            )
+        }
+
+        if existing == .legacy || !fileManager.isExecutableFile(atPath: launcherPath) {
             return CLILauncherStatus(
                 state: .needsRepair,
                 currentAppBundlePath: currentAppBundlePath,
                 supportedAppBundlePath: supportedAppBundlePath,
                 bundledCLIExecutablePath: bundledCLIExecutablePath,
                 launcherPath: launcherPath,
-                detail: "The installed terminal launcher needs repair."
+                detail: "Retrace’s terminal launcher needs an update or executable permissions repaired."
             )
         }
 
@@ -204,7 +277,8 @@ public struct CLILauncherManager {
     public func removeLauncher() throws -> CLILauncherOperationResult {
         let launcherURL = URL(fileURLWithPath: launcherPath)
 
-        guard fileManager.fileExists(atPath: launcherPath) else {
+        let existing = try requireOwnedLauncherOrMissing()
+        guard existing != .missing else {
             return CLILauncherOperationResult(action: .remove, launcherPath: launcherPath, usedPrivileges: false)
         }
 
@@ -218,7 +292,8 @@ public struct CLILauncherManager {
         }
 
         do {
-            try privilegedCommandRunner("/bin/rm -f \(Self.shQuote(launcherPath))")
+            try requireOwnedLauncherOrMissing()
+            try privilegedCommandRunner(privilegedOwnershipGuard + "\n/bin/rm -f \(Self.shQuote(launcherPath))")
             return CLILauncherOperationResult(action: .remove, launcherPath: launcherPath, usedPrivileges: true)
         } catch let launcherError as CLILauncherManagerError {
             throw launcherError
@@ -238,6 +313,8 @@ public struct CLILauncherManager {
             )
         case .bundledCLIMissing:
             throw CLILauncherManagerError.bundledCLIMissing(status.bundledCLIExecutablePath)
+        case .conflict:
+            throw CLILauncherManagerError.launcherConflict(status.launcherPath)
         case .notInstalled, .installed, .needsRepair:
             return
         }
@@ -252,10 +329,16 @@ public struct CLILauncherManager {
                 withIntermediateDirectories: true,
                 attributes: nil
             )
-            try expectedWrapperScript.write(toFile: launcherPath, atomically: true, encoding: .utf8)
+            let existing = try requireOwnedLauncherOrMissing()
+            let data = Data(expectedWrapperScript.utf8)
+            try data.write(to: URL(fileURLWithPath: launcherPath),
+                           options: existing == .missing ? .withoutOverwriting : .atomic)
             try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcherPath)
             return false
+        } catch let launcherError as CLILauncherManagerError {
+            throw launcherError
         } catch {
+            try requireOwnedLauncherOrMissing()
             guard Self.requiresPrivileges(for: error) else {
                 throw CLILauncherManagerError.launcherWriteFailed(launcherPath)
             }
@@ -269,7 +352,9 @@ public struct CLILauncherManager {
         do {
             try expectedWrapperScript.write(to: tempURL, atomically: true, encoding: .utf8)
             try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tempURL.path)
+            try requireOwnedLauncherOrMissing()
             let shellCommand = """
+            \(privilegedOwnershipGuard)
             /bin/mkdir -p \(Self.shQuote(launcherDirectoryURL.path)) && \
             /usr/bin/install -m 755 \(Self.shQuote(tempURL.path)) \(Self.shQuote(launcherPath))
             """

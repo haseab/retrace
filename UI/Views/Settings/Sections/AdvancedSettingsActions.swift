@@ -19,6 +19,8 @@ extension SettingsView {
             return "Installed"
         case .needsRepair:
             return "Needs Repair"
+        case .conflict:
+            return "Command Conflict"
         }
     }
 
@@ -26,7 +28,7 @@ extension SettingsView {
         switch retraceCLIStatus.state {
         case .installed:
             return .green
-        case .needsRepair, .bundledCLIMissing:
+        case .needsRepair, .bundledCLIMissing, .conflict:
             return .orange
         case .unsupportedAppLocation:
             return .yellow
@@ -49,7 +51,7 @@ extension SettingsView {
 
     var canRemoveRetraceCLI: Bool {
         !isPerformingRetraceCLILauncherOperation &&
-            FileManager.default.fileExists(atPath: retraceCLIStatus.launcherPath)
+            retraceCLIStatus.launcherExistsOrNeedsRepair
     }
 
     func refreshRetraceCLIStatus() {

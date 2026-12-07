@@ -853,3 +853,5 @@ panel before native key-equivalent handling.
 The search filter bar exposes Hybrid, Keywords (FTS), and Semantic candidate selection separately from order and text reranking. SearchViewModel caches the selection, propagates it through pagination/deeplinks, and records search_retrieval_mode_changed.
 
 CLI timeline links preserve an optional FrameSource through frame lookup and navigation filters; legacy links without a source retain their existing behavior. App-hosted CLI image exports carry the resolved source as well as the frame ID.
+
+CLI installation displays Command Conflict for unrelated command entries and disables Install, Repair, and Remove. The existing command location remains visible; users can move or rename that file themselves.
