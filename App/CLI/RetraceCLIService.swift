@@ -604,65 +604,155 @@ public actor RetraceCLIService {
         case ["guide"]:
             return CLIHelpOutput(
                 topicPath: topic,
-                summary: "Choose a retrieval route, narrow the evidence, and verify the answer.",
-                usage: "retrace help guide [history|visual|analytics|troubleshooting]",
+                summary: "AI search playbook: choose a route, run a small search, recover, then verify.",
+                usage: "retrace help guide [history|syntax|filters|dates|limits|visual|analytics|troubleshooting]",
                 notes: [
-                    "Find something you saw or read: use search, then extract and around to verify the matched content.",
-                    "If keyword results contain plausible candidates but the desired memory is buried, try --retrieval fts --semantic-rank with a separate meaning description. See the history and troubleshooting guides for examples.",
-                    "Find a picture or scene: use visual descriptions and compare --rerank off; see `retrace help guide visual` for coverage limits.",
-                    "Measure time spent or compare periods: use usage commands, not content search. Recent interaction events use inspect metrics.",
-                    "If evidence is missing or ambiguous, ask for a date/time, app, URL/domain, window title, or words visible on screen. Do not guess an identity or link from a weak match.",
-                    "All results describe recorded local history. A missing result does not establish that the activity never happened."
+                    "1. ROUTE: remembered words -> search --retrieval fts; remembered meaning -> search --retrieval semantic; both or uncertain -> search --retrieval hybrid (default). Semantic requires enabled Smarter Search; hybrid can fall back to FTS when it is off.",
+                    "2. TASK: past content -> guide history; a picture/scene -> guide visual; time spent or calculations -> guide analytics. A known time with no words -> jump --at, then around.",
+                    "3. SCOPE: use only remembered dates, apps, URL/domain, window titles, or visible words. Read guide syntax for AND/OR and phrases; guide filters for metadata; guide dates for time boundaries.",
+                    "4. RECOVER: too many hits -> narrow with reliable wording/filters; plausible hits in the wrong order -> --retrieval fts --semantic-rank with a separate description; no hits -> loosen uncertain constraints or change retrieval route. Follow guide troubleshooting.",
+                    "5. VERIFY: extract text/url and inspect neighboring frames with around. Verify the actual page before returning its URL. A sidebar mention is only a candidate.",
+                    "6. REPORT: state the evidence and remaining uncertainty. Read guide limits before claiming completeness. Ask for the next useful date/app/URL/window clue when unresolved; missing results do not prove an event never happened."
                 ],
                 subcommands: [
-                    CLIHelpSubcommandOutput(name: "history", summary: "Retrieve and verify past content."),
-                    CLIHelpSubcommandOutput(name: "visual", summary: "Search scenes and understand image retrieval limits."),
-                    CLIHelpSubcommandOutput(name: "analytics", summary: "Choose usage exports or recent metric events."),
-                    CLIHelpSubcommandOutput(name: "troubleshooting", summary: "Recover from missing, noisy, or misleading results.")
+                    CLIHelpSubcommandOutput(name: "history", summary: "Step-by-step content search and a worked recovery example."),
+                    CLIHelpSubcommandOutput(name: "syntax", summary: "AND, OR, exclusions, phrase quoting, and token matching."),
+                    CLIHelpSubcommandOutput(name: "filters", summary: "Metadata matching and how repeated filters combine."),
+                    CLIHelpSubcommandOutput(name: "dates", summary: "Timezone, inclusive boundaries, and date-range unions."),
+                    CLIHelpSubcommandOutput(name: "limits", summary: "Result caps, cursors, indexing coverage, and unavailable models."),
+                    CLIHelpSubcommandOutput(name: "visual", summary: "Find scenes and verify exported images."),
+                    CLIHelpSubcommandOutput(name: "analytics", summary: "Choose usage aggregates, exports, or interaction metrics."),
+                    CLIHelpSubcommandOutput(name: "troubleshooting", summary: "If/then recovery checklist.")
                 ],
-                examples: ["retrace help guide history", "retrace help guide analytics"]
+                examples: [
+                    "retrace help guide history",
+                    "retrace help guide syntax",
+                    "retrace help guide troubleshooting"
+                ]
             )
         case ["guide", "history"]:
             return CLIHelpOutput(
                 topicPath: topic,
-                summary: "Search remembered content, then verify the actual frame and destination.",
-                usage: "retrace search <query...> [filters]",
+                summary: "Follow these steps to find remembered content.",
+                usage: "retrace search <query...> [--retrieval hybrid|fts|semantic] [filters]",
                 notes: [
-                    "Start with distinctive remembered words, a topic, or a short description. Try shorter queries and alternate wording before adding every remembered detail.",
-                    "Use --retrieval fts --exact for strict remembered wording. Separate terms use AND; uppercase OR requests alternatives. Meaning-based retrieval depends on enabled Smarter Search and indexed coverage; --exact is useful for text, not as a visual-search strategy.",
-                    "Narrow with --range, --app, --url, and --window when those clues are known. Use apps list to discover app identifiers and search --help for available filters.",
-                    "If FTS finds plausible candidates but the desired result is buried, keep reliable visible words as the main query and add --retrieval fts --semantic-rank '<description of what you remember>'. For example, search invoice subscription and rank by charged twice. Existing date/app/URL/window filters still apply; meaning reorders the complete FTS set before --limit, without a similarity cutoff. Results without embeddings remain at the end. Requires enabled Smarter Search.",
-                    "Semantic ranking cannot recover a frame excluded by FTS or its filters. If FTS finds nothing, loosen uncertain words or filters, or try --retrieval semantic or hybrid with a description instead.",
-                    "Ask for an approximate date/time, which app/site, a URL/domain, or part of the window/conversation title if initial results are weak. Add clues incrementally; remove uncertain filters if they eliminate results.",
-                    "Read extract text or extract urls for a candidate, then inspect neighboring frames with around. A sidebar entry or background window can mention a topic while the active URL belongs to something else; verify the actual content before returning a link.",
-                    "Use stable frame IDs for follow-up commands. --result IDs refer to the latest stored search and can be replaced by another invocation. Use open only when a GUI handoff is wanted."
+                    "1. START SMALL: choose one or two distinctive words for FTS, or a concise natural-language description for semantic retrieval. Use hybrid when both routes may help. Read guide syntax before using phrases or Boolean operators.",
+                    "2. TOO MANY: if the user remembers exact wording, use --exact --retrieval fts to require the whole query as a token phrase. Otherwise require reliable words with implicit AND. Add only known --range/--app/--url/--window clues; ask for missing clues rather than inventing them.",
+                    "3. WRONG ORDER: keep reliable keywords as the FTS query and put the remembered meaning in --semantic-rank. Example: invoice subscription is the text requirement; charged twice is the ranking description. Requires --retrieval fts, relevance sort (default), and enabled Smarter Search. All FTS filters remain in effect.",
+                    "4. NO HITS: remove uncertain words or filters one at a time. Replace uncertain alternatives with explicit OR, or try semantic/hybrid retrieval using a description. Semantic ranking cannot recover a frame excluded by the FTS query or filters.",
+                    "5. VERIFY: extract text or extract url for a candidate, then use around for context. A title in a sidebar, browser tab, or background window does not establish that the active URL is the desired page.",
+                    "6. FOLLOW UP: use stable frame IDs for extract/around/open. --result numbers refer to the latest stored search and can change after another search. Use open only for an intentional GUI handoff; --semantic-rank and --rerank are CLI search options, not open --query options.",
+                    "WORKED PATH: start with invoice subscription in FTS; if noisy and the wording is remembered exactly, add --exact; if plausible candidates remain buried, keep the FTS scope and add --semantic-rank 'charged twice'; extract the best candidate and inspect its neighbors. Loosen an uncertain constraint if any step returns no hits."
                 ],
                 examples: [
-                    "retrace search 'registration fee' --range 2026-04-01..2026-04-07",
-                    "retrace search 'pricing' --app Chrome --url example.com --window registration",
+                    "retrace search 'invoice subscription' --retrieval fts",
+                    "retrace search 'invoice subscription' --exact --retrieval fts",
                     "retrace search 'invoice subscription' --retrieval fts --semantic-rank 'charged twice' --range 2026-04-01..2026-04-07",
                     "retrace extract text --frame 123456",
-                    "retrace around --frame 123456 --before 4 --after 4",
+                    "retrace extract url --frame 123456",
+                    "retrace around --frame 123456 --before 4 --after 4"
+                ]
+            )
+        case ["guide", "syntax"]:
+            return CLIHelpOutput(
+                topicPath: topic,
+                summary: "FTS query syntax: shell grouping, token phrases, intersection, union, and exclusions.",
+                usage: "retrace search <query...> --retrieval fts",
+                notes: [
+                    "SHELL QUOTES: search 'alpha beta' passes one argument, but the shell removes its outer quotes. FTS receives alpha beta and requires alpha AND beta; it is not a phrase. Use --exact for a whole-query phrase, or preserve inner double quotes: search '\"alpha beta\"'.",
+                    "PHRASES: --exact quotes the entire query. To mix a phrase with more terms, preserve inner quotes instead: search '\"registration fee\" invoice' --retrieval fts requires the phrase plus invoice. Do not add --exact to a mixed Boolean query unless the entire query is meant literally.",
+                    "INTERSECTION: alpha beta and alpha AND beta both require the terms in indexed text. UNION: alpha OR beta permits either. Operators must be unquoted uppercase AND/OR; lowercase and/or are ordinary words, and quoted operator words are literal. AND binds before OR: alpha beta OR gamma means (alpha AND beta) OR gamma. Parentheses are not supported in user queries; write alternatives as OR-separated AND groups.",
+                    "EXCLUSIONS: -draft removes draft from every OR branch; -\"old version\" removes that phrase. Keep a positive word or phrase in the query. Exclusions are global: alpha OR beta -draft excludes draft from both alternatives.",
+                    "WHAT EXACT MEANS: FTS matches normalized word tokens, not character-for-character text. Case, punctuation, and accents do not provide literal-character guarantees. Unquoted longer terms normally use word-prefix matching; short terms and common stopwords may require a whole token. Use --exact for a single word, or preserve inner double quotes, to prevent prefix expansion.",
+                    "SCOPE: these Boolean/phrase requirements constrain FTS, including the FTS stage of --semantic-rank. Hybrid can add meaning matches without the words; semantic retrieval does not impose FTS Boolean requirements. For strict phrase-only results, explicitly select --retrieval fts.",
+                    "METADATA IS DIFFERENT: --window and --url use their own substring rules, not this Boolean grammar. Read guide filters. There is no arbitrary exact-character OCR substring search option."
+                ],
+                examples: [
+                    "retrace search 'alpha beta' --retrieval fts",
+                    "retrace search 'alpha beta' --exact --retrieval fts",
+                    "retrace search '\"registration fee\" invoice' --retrieval fts",
+                    "retrace search 'invoice receipt OR refund receipt -draft' --retrieval fts",
+                    "retrace search '\"invoice\"' --retrieval fts"
+                ]
+            )
+        case ["guide", "filters"]:
+            return CLIHelpOutput(
+                topicPath: topic,
+                summary: "Search metadata filters: require known clues without confusing them with FTS syntax.",
+                usage: "retrace search <query...> [--app <name>] [--window <term>] [--url <term>] [--range <start..end>]",
+                notes: [
+                    "WHERE THEY APPLY: the main FTS query searches indexed text. --window constrains recorded window-title metadata; --url constrains recorded URL metadata. These are separate conditions combined with the text query and other active filter types.",
+                    "WINDOW/URL WORDS: --window 'alpha beta' requires both substrings in any order in the window title. Repeating --window alpha --window beta has the same inclusion meaning. Repeated --url values also require every supplied value. These are substrings, not FTS tokens or word-boundary matches.",
+                    "WINDOW/URL PHRASES: to require a contiguous substring, preserve inner double quotes: --window '\"alpha beta\"'. Outer shell quotes alone do not request a metadata phrase. Matching is case-insensitive for ordinary ASCII text. Unquoted % and _ have SQL LIKE wildcard meaning; preserved phrase quotes use a literal substring comparison instead.",
+                    "METADATA EXCLUSIONS: --not-window 'alpha beta' rejects a title containing either word; --not-url works the same way. Preserve inner quotes to exclude only a contiguous phrase. Do not use AND/OR as metadata operators: --window 'alpha OR beta' treats OR as another required word. For alternative metadata scopes, issue separate searches and merge by (source, frameID).",
+                    "COMBINATIONS: repeated --app values allow any selected app; --not-app removes selected apps. Repeated --tag values allow any selected tag; --not-tag removes matching tags. Repeated --range values form a union of date intervals. Different active filter types intersect. Read guide dates for boundaries.",
+                    "DISCOVERY: use apps list and prefer an exact bundle ID when a name is ambiguous. Tag and app names are resolved against known records; report ambiguity instead of guessing. Tags/comments are native-history features and can exclude imported history that lacks them.",
+                    "VISIBILITY: hidden segments are excluded by default. --hidden show includes them; --hidden only selects them. Use --commented or --uncommented when comment presence is a real clue. Remove uncertain filters incrementally when results disappear."
+                ],
+                examples: [
+                    "retrace apps list",
+                    "retrace search invoice --retrieval fts --window 'Billing History' --url example.com",
+                    "retrace search invoice --retrieval fts --window '\"Billing History\"'",
+                    "retrace search invoice --retrieval fts --not-window 'draft archive'",
+                    "retrace search invoice --retrieval fts --app Chrome --app Safari"
+                ]
+            )
+        case ["guide", "dates"]:
+            return CLIHelpOutput(
+                topicPath: topic,
+                summary: "Resolve search times explicitly and check the returned boundaries.",
+                usage: "retrace search <query...> --range <start>..<end>",
+                notes: [
+                    "TIMEZONE: date-only and local/natural-language times use the local calendar/timezone of the machine running the CLI, which may differ from the user location. Ask when uncertain. Use ISO8601 timestamps with an explicit offset or Z for an unambiguous instant. JSON timestamps are emitted in UTC.",
+                    "WHOLE DAYS: --range 2026-04-03..2026-04-03 covers that entire local day. A date-only start expands to the day start; a date-only end expands to the last millisecond before the next local day. Month/year resolutions similarly expand to their calendar boundaries. Day length follows the local calendar, including daylight-saving changes.",
+                    "EXACT TIMES: timestamp bounds are inclusive, with start <= recorded timestamp <= end. An explicit end at midnight is that instant, not the whole following day. Search --range and usage --from/--to are separate interfaces; do not assume identical end-bound expansion across them.",
+                    "MULTIPLE RANGES: up to five --range values are ORed (union), then combined with other filters. An omitted bound is open-ended, such as ..2026-04-03. Start after end is invalid. Avoid a completely empty range when trying to narrow.",
+                    "VERIFY: inspect query.filters.dateRanges in search JSON for resolved UTC bounds. Relative words such as today depend on command time; prefer explicit dates for repeatable work. If the date is only approximate, widen the interval before declaring the recording missing."
+                ],
+                examples: [
+                    "retrace search invoice --retrieval fts --range 2026-04-03..2026-04-03",
+                    "retrace search invoice --retrieval fts --range '2026-04-03T09:00:00Z..2026-04-03T17:00:00Z'",
+                    "retrace search invoice --retrieval fts --range 2026-04-01..2026-04-03 --range 2026-04-10..2026-04-12",
                     "retrace jump --at '2026-04-03 14:30'"
+                ]
+            )
+        case ["guide", "limits"]:
+            return CLIHelpOutput(
+                topicPath: topic,
+                summary: "Treat search output as bounded evidence, not proof of exhaustive coverage.",
+                usage: "retrace search <query...> [--limit <n>]",
+                notes: [
+                    "OUTPUT: resultCount counts returned results, not every matching frame in history. --limit limits output; results are also deduplicated. nextCursor indicates more underlying results may exist, but the CLI search parser currently has no cursor/offset resume option. Do not invent one or call the first response a complete export.",
+                    "RECOVERY FROM A LIMITED PAGE: increase --limit for another request or split the search into narrower known dates/metadata scopes. Normal FTS reads and deduplication can still yield a partial page. Inspect nextCursor; changing the limit is not equivalent to following a resumable cursor. Deduplicate combined searches by (source, frameID).",
+                    "ORDINARY MEANING RETRIEVAL: semantic/hybrid use bounded candidate retrieval, a score gate, deduplication, and a cap on semantic-only additions. Semantic additions are first-page behavior; ordinary later pages are keyword-only. Raising --limit does not remove these semantic caps or guarantee every meaning match was examined within your filters.",
+                    "SCOPED SEMANTIC ORDERING: --retrieval fts --semantic-rank scores the complete filtered FTS search result set before applying --limit, without a similarity cutoff. Missing/stale vectors and imported Rewind frames remain in an unranked date-ordered tail. Broad FTS scopes cost more time/memory. This option is not subject to the ordinary semantic-only addition cap.",
+                    "AVAILABILITY: meaning depends on Smarter Search being enabled, usable models, and indexed coverage. Semantic-only requires enabled Smarter Search and never falls back to FTS; hybrid can fall back to FTS. Scoped ranking requires enabled Smarter Search, but unavailable inference can leave the original date order. semanticScore identifies scored results; scores are not probabilities or proof of relevance.",
+                    "RANKING CONTROLS: --retrieval selects sources; --sort selects relevance/newest/oldest; --rerank requests bounded Ettin OCR/title reranking. --semantic-rank uses a separate query, requires FTS and relevance order, and overrides Ettin. Date order is for chronology; it does not mean higher semantic similarity.",
+                    "COVERAGE: status reports recording/database state, not per-frame vector coverage or exhaustive search success. The CLI provides no dedicated exhaustive image-only scan. Report which queries/scopes were tried and what remains uncertain; a missing result is not proof that the memory is absent."
+                ],
+                examples: [
+                    "retrace search invoice --retrieval fts --limit 100",
+                    "retrace search invoice --retrieval fts --range 2026-04-03..2026-04-03 --limit 100",
+                    "retrace search 'invoice subscription' --retrieval fts --semantic-rank 'charged twice' --limit 20",
+                    "retrace status"
                 ]
             )
         case ["guide", "visual"]:
             return CLIHelpOutput(
                 topicPath: topic,
-                summary: "Retrieve a remembered scene without treating text ranking as visual verification.",
-                usage: "retrace search <scene-description> --rerank off [filters]",
+                summary: "Find scenes using descriptions, then verify the actual image.",
+                usage: "retrace search <scene-description> --retrieval semantic --rerank off [filters]",
                 notes: [
-                    "Select --retrieval semantic for meaning-only candidates or hybrid (default) to include FTS. Use --retrieval fts only when looking for visible words or phrases.",
-                    "Describe visible objects, actions, setting, or colors. Try a few concise variants; visible captions or nearby text can provide a separate text-search route.",
-                    "Compare --rerank off with the default order. Ettin reranks OCR and titles, not screenshot pixels, and may move useful image matches lower. --rerank off preserves hybrid retrieval order; it does not force an image-only search or enable Smarter Search.",
-                    "Ask when the scene appeared and in which app, site, or window. A date/time clue can be more useful than increasingly elaborate descriptions. Use jump and around to inspect the known time neighborhood.",
-                    "Meaning-based image retrieval depends on Smarter Search being enabled and the relevant frames being indexed. Use status to check the latest recorded frame and database statistics. It does not report per-frame semantic coverage; check Smarter Search in the app when needed. A zero-result query does not prove the scene is absent.",
-                    "Export candidate images for visual verification with extract image; exports require the app to be running. OCR alone cannot confirm the depicted action, a person's identity, or details absent from the text.",
-                    "The CLI has no dedicated image-only exhaustive scan. If normal search misses, report the limitation and request another clue rather than claiming an unverified match or silently treating an out-of-band database scan as CLI search."
+                    "1. SEARCH: describe visible objects, actions, setting, or colors. Use --retrieval semantic for meaning alone, or hybrid for meaning plus indexed text. Smarter Search and relevant indexed vectors are required for meaning matches.",
+                    "2. RANK: compare --rerank off for scenes. Ettin scores OCR and titles, not screenshot pixels; its order can bury useful image matches. --rerank off does not enable Smarter Search or force image-only retrieval.",
+                    "3. NARROW: ask for approximate time, app/site, URL/domain, or window title. If reliable visible words exist, an alternative is FTS for those words plus --semantic-rank for the scene. It cannot recover images whose indexed text fails that FTS requirement.",
+                    "4. RECOVER: try a few short description variants. For a known time, use jump --at and around. Read guide limits: bounded retrieval or missing vectors can miss a real scene; a larger --limit is not an exhaustive image search.",
+                    "5. VERIFY: export candidates with extract image (requires the app running). OCR alone cannot establish depicted actions, identities, or details absent from text. Distinguish a candidate image from a confirmed match.",
+                    "6. REPORT: inspect status for recording state and the app for Smarter Search coverage. If unresolved, describe the limitation and ask for another clue. Do not silently present an out-of-band vector/database scan as a normal CLI search."
                 ],
                 examples: [
-                    "retrace search 'red umbrella in a park' --rerank off --range 2026-04-03..2026-04-03",
-                    "retrace search 'red umbrella in a park' --rerank on --range 2026-04-03..2026-04-03",
+                    "retrace search 'red umbrella in a park' --retrieval semantic --rerank off --range 2026-04-03..2026-04-03",
+                    "retrace search 'red umbrella in a park' --retrieval hybrid --rerank off",
                     "retrace extract image --frame 123456 --output /tmp/candidate.jpg"
                 ]
             )
@@ -690,45 +780,46 @@ public actor RetraceCLIService {
         case ["guide", "troubleshooting"]:
             return CLIHelpOutput(
                 topicPath: topic,
-                summary: "Recover from misses without mistaking weak evidence for a verified answer.",
+                summary: "Apply the matching recovery step; change one uncertain constraint at a time.",
                 usage: "retrace help guide troubleshooting",
                 notes: [
-                    "No useful hits: try shorter terms, synonyms, or remembered visible wording; compare --rerank off for a visual query. Inspect status for the latest recorded frame and database statistics; use the app to check Smarter Search indexing rather than assuming coverage.",
-                    "Too many hits: ask for an approximate date/time first, then app/site, URL/domain, window title, or nearby text. Apply only clues the user actually remembers; do not invent dates or identifiers.",
-                    "Plausible FTS hits, but the desired memory is hard to find: try --retrieval fts --semantic-rank '<meaning description>'. Keep reliable keywords in the main query and retain known filters. This only reorders FTS matches, including low-scoring ones; it cannot introduce excluded frames. If FTS has no matches, loosen the FTS query or filters, or use semantic/hybrid retrieval instead. See search --help for Smarter Search requirements and unranked-result behavior.",
-                    "No hits after filtering: widen the date range and remove uncertain URL/window/app filters one at a time. Hidden frames are excluded by default; use search --help to inspect hidden-frame options when relevant.",
-                    "Known time but unknown words: use jump --at, then around, and extract text or an image from candidate frames.",
-                    "Plausible title, wrong page: inspect the frame content and neighboring frames. Sidebar text, browser tabs, and background windows can cause incidental matches. Never return the active URL solely because the desired title appears somewhere on screen.",
-                    "Still unresolved: report which clues and routes were tried, explain any recording/index or visual-search limitation, and ask for the next useful clue. Distinguish a candidate from a confirmed result."
+                    "IF TOO MANY HITS: require distinctive reliable words with AND; if exact wording is remembered, use --exact --retrieval fts. Add a known date/app/URL/window clue. Ask for missing clues; do not invent them. Read guide syntax and guide filters for their different matching rules.",
+                    "IF NO FTS HITS: remove --exact or an uncertain word, use OR for genuine word alternatives, and widen the date interval or remove one uncertain metadata filter. Then try semantic/hybrid with a concise description. --semantic-rank cannot add frames outside the FTS set.",
+                    "IF PLAUSIBLE HITS ARE BURIED: retain reliable FTS words and filters; use --retrieval fts --semantic-rank with a separate meaning description. It only changes order, keeps low-scoring results, and leaves frames without vectors at the end. Requires relevance sort and enabled Smarter Search.",
+                    "IF VISUAL HITS ARE POOR: try --retrieval semantic --rerank off, concise scene variants, and a time clue. Export candidates for actual image verification. Read guide visual and guide limits for missing coverage and bounded retrieval.",
+                    "IF RESULTS LOOK TRUNCATED: inspect nextCursor and resultCount. Read guide limits; there is no CLI search cursor/offset resume flag. Narrow the scope or increase --limit without claiming semantic exhaustion. Do not treat an empty semantic response as proof of absence.",
+                    "IF WORDS ARE UNKNOWN BUT TIME IS KNOWN: use jump --at, around, then extract text/url/image. Check the resolved timezone/bounds in guide dates.",
+                    "IF A TITLE LOOKS RIGHT BUT THE PAGE IS WRONG: inspect extracted content and neighboring frames. Sidebar entries and background tabs can mention the target while the active URL belongs elsewhere. Do not return an unverified destination.",
+                    "IF STILL UNRESOLVED: check status and indexing availability. Ask for the next useful approximate date/time, app/site, URL/domain, window title, or visible phrase. Report tried routes and remaining uncertainty; distinguish candidate from confirmed evidence."
                 ],
                 examples: [
-                    "retrace status",
-                    "retrace search --help",
+                    "retrace search 'registration fee' --exact --retrieval fts",
+                    "retrace search 'invoice OR receipt' --retrieval fts --range 2026-04-01..2026-04-07",
                     "retrace search 'invoice subscription' --retrieval fts --semantic-rank 'charged twice'",
+                    "retrace search 'blue bicycle beside a lake' --retrieval semantic --rerank off",
                     "retrace jump --at '2026-04-03 14:30'"
                 ]
             )
         case ["search"]:
             return CLIHelpOutput(
                 topicPath: topic,
-                summary: "Content-first retrieval across OCR, titles, URLs, comments, and tags.",
-                usage: "retrace search <query...> [--retrieval hybrid|fts|semantic] [--rerank on|off] [filters]",
+                summary: "Search indexed text and meaning, constrained by recorded metadata filters.",
+                usage: "retrace search <query...> [--retrieval hybrid|fts|semantic] [--semantic-rank <description>] [--rerank on|off] [filters]",
                 notes: [
-                    "FTS uses AND between separate terms. Unquoted uppercase AND and OR are operators; AND binds more tightly than OR. Quoted operators are literal. Exclusions apply to every OR branch. Parentheses are not supported.",
-                    "Use --retrieval fts for strict words/phrases, semantic for meaning alone, or hybrid (default) for both. Boolean operators constrain only FTS; semantic matches need not contain the words or phrase. --exact quotes the whole query; use it with --retrieval fts for strict phrase-only results.",
-                    "If plausible keyword results bury the desired memory, use --retrieval fts --semantic-rank with a separate description to reorder that FTS set. It keeps low-scoring results and cannot recover frames excluded by FTS; see `retrace help guide history` for the recovery workflow.",
-                    "Text reranking defaults to on for Relevance order, using the configured, enabled Ettin 68M model. Unavailable models keep retrieval order.",
-                    "Ettin scores OCR and titles, not screenshot pixels. Text reranking can deprioritize strong image matches; compare --rerank off for visual descriptions.",
-                    "--rerank changes only this command, not app settings or Smarter Search opt-in. query.rerank reports the requested setting, not proof that inference ran.",
-                    "See `retrace help guide history`, `retrace help guide visual`, and `retrace help guide troubleshooting` for retrieval strategy."
+                    "START: read retrace help guide for the decision path; guide syntax for phrases/AND/OR; guide filters and guide dates for narrowing; guide limits before claiming completeness; guide troubleshooting for recovery.",
+                    "FTS: separate words use AND; uppercase OR permits alternatives; AND has precedence; exclusions apply globally; user parentheses are unsupported. Shell quotes alone group arguments. --exact makes the whole query a normalized-token phrase, not an exact-character match. Preserve inner double quotes to mix a phrase with other terms.",
+                    "SOURCES: hybrid (default) combines FTS with available meaning matches; fts enforces text requirements; semantic uses meaning alone and requires enabled Smarter Search. FTS syntax does not constrain meaning candidates added by hybrid.",
+                    "WITHIN FTS: --retrieval fts --semantic-rank uses a separate description to order the full filtered FTS set without a similarity cutoff, before --limit. Requires relevance sort and enabled Smarter Search; overrides Ettin. Missing vectors stay in a date-ordered tail. It cannot recover excluded frames.",
+                    "OTHER RANKING: --sort newest/oldest requests chronology. --rerank on|off requests bounded Ettin text reranking for relevance; it scores OCR/titles, not pixels. Compare off for visual descriptions. query.rerank records the requested setting, not proof of inference. Search options do not change Smarter Search consent or app preferences.",
+                    "RESULTS: resultCount is returned count; nextCursor can signal additional results, but CLI search has no cursor/offset resume option. Ordinary meaning retrieval is bounded independently of --limit. Narrow known scopes, verify candidates with extract/around, and report coverage uncertainty."
                 ],
                 options: searchOptionHelp(includeLimit: true),
                 examples: [
-                    "retrace search \"form 5472\" --range 2024-01-01..2024-12-31",
-                    "retrace search 'verification code' --url openai.com --window login",
-                    "retrace search 'blue bicycle' --retrieval semantic --rerank off",
-                    "retrace search 'cobalt amber OR violet' --retrieval fts",
-                    "retrace search 'exact phrase' --exact --retrieval fts",
+                    "retrace search 'registration fee' --exact --retrieval fts",
+                    "retrace search '\"registration fee\" invoice' --retrieval fts",
+                    "retrace search 'invoice receipt OR refund receipt -draft' --retrieval fts",
+                    "retrace search invoice --retrieval fts --window '\"Billing History\"' --url example.com",
+                    "retrace search 'blue bicycle beside a lake' --retrieval semantic --rerank off",
                     "retrace search 'invoice subscription' --retrieval fts --semantic-rank 'charged twice'"
                 ]
             )
@@ -768,7 +859,7 @@ public actor RetraceCLIService {
                 summary: "Explicit GUI handoff into Retrace timeline or search.",
                 usage: "retrace open (--frame <id> | --result <n> | --at <time> | --query <text> [filters])",
                 notes: [
-                    "`open --query` supports the same search filters as `search`, except it does not accept `--limit`.",
+                    "`open --query` supports retrieval mode, --exact, and search metadata/date filters. --limit, --rerank, and --semantic-rank belong to CLI search and are not accepted by open.",
                     "`open --frame` and `open --result` preserve the resolved frame ID in the deeplink."
                 ],
                 options: [
@@ -3101,14 +3192,14 @@ public actor RetraceCLIService {
     private func searchOptionHelp(includeLimit: Bool) -> [CLIHelpOptionOutput] {
         var options: [CLIHelpOptionOutput] = [
             CLIHelpOptionOutput(flag: "--retrieval", valueName: "hybrid|fts|semantic", description: "Candidate source (default: hybrid). FTS enforces keyword Boolean matching; semantic uses meaning only and requires enabled Smarter Search."),
-            CLIHelpOptionOutput(flag: "--exact", description: "Treat the query as an exact phrase if it is not already quoted."),
+            CLIHelpOptionOutput(flag: "--exact", description: "Require the whole query as a normalized-token phrase, not exact characters. Shell quotes alone do not request a phrase. Use --retrieval fts for strict results; guide syntax shows mixed phrases."),
             CLIHelpOptionOutput(flag: "--app", valueName: "bundle-or-name", repeatable: true, description: "Include matching apps."),
             CLIHelpOptionOutput(flag: "--not-app", valueName: "bundle-or-name", repeatable: true, description: "Exclude matching apps. `open --query` does not allow mixing this with `--app`."),
-            CLIHelpOptionOutput(flag: "--range", valueName: "start..end", repeatable: true, description: "Restrict search to a date range. Up to 5 ranges."),
-            CLIHelpOptionOutput(flag: "--url", valueName: "term", repeatable: true, description: "Require every whitespace-separated word in the URL, in any order."),
-            CLIHelpOptionOutput(flag: "--not-url", valueName: "term", repeatable: true, description: "Exclude URL substring matches."),
-            CLIHelpOptionOutput(flag: "--window", valueName: "term", repeatable: true, description: "Require every whitespace-separated word in the window title, in any order."),
-            CLIHelpOptionOutput(flag: "--not-window", valueName: "term", repeatable: true, description: "Exclude window-title matches."),
+            CLIHelpOptionOutput(flag: "--range", valueName: "start..end", repeatable: true, description: "Inclusive search bounds; local date-only endpoints expand to whole days. Repeat up to 5 ranges for a union. See guide dates for timezones and explicit timestamps."),
+            CLIHelpOptionOutput(flag: "--url", valueName: "term", repeatable: true, description: "Require every supplied word as a URL substring, in any order; repeated values also AND. Preserve inner double quotes for a contiguous literal substring. No AND/OR operators; see guide filters."),
+            CLIHelpOptionOutput(flag: "--not-url", valueName: "term", repeatable: true, description: "Reject a URL containing any supplied word; preserve inner double quotes to exclude a contiguous phrase. See guide filters."),
+            CLIHelpOptionOutput(flag: "--window", valueName: "term", repeatable: true, description: "Require every supplied word as a window-title substring, in any order; repeated values also AND. Preserve inner double quotes for a contiguous literal substring. No AND/OR operators; see guide filters."),
+            CLIHelpOptionOutput(flag: "--not-window", valueName: "term", repeatable: true, description: "Reject a title containing any supplied word; preserve inner double quotes to exclude a contiguous phrase. See guide filters."),
             CLIHelpOptionOutput(flag: "--tag", valueName: "tag", repeatable: true, description: "Include matching tags."),
             CLIHelpOptionOutput(flag: "--not-tag", valueName: "tag", repeatable: true, description: "Exclude matching tags. `open --query` does not allow mixing this with `--tag`."),
             CLIHelpOptionOutput(flag: "--commented", description: "Only include frames with comments."),
@@ -3120,7 +3211,7 @@ public actor RetraceCLIService {
         if includeLimit {
             options.append(CLIHelpOptionOutput(flag: "--semantic-rank", valueName: "description", description: "With --retrieval fts and relevance sort: order the complete filtered FTS set by this separate meaning query before --limit. No similarity cutoff. Frames without vectors (including Rewind history) stay at the end in date order. semanticScore identifies scored results; if inference is unavailable, the original date order is retained. Requires Smarter Search. Overrides Ettin reranking; a broad FTS set costs more time and memory."))
             options.append(CLIHelpOptionOutput(flag: "--rerank", valueName: "on|off", description: "Request Ettin text reranking (default: on). Text scores can deprioritize strong image matches; off preserves hybrid retrieval order."))
-            options.append(CLIHelpOptionOutput(flag: "--limit", valueName: "n", description: "Limit returned results."))
+            options.append(CLIHelpOptionOutput(flag: "--limit", valueName: "n", description: "Limit output, not semantic candidate coverage or total matching count. Search nextCursor cannot currently be resumed through a CLI flag; see guide limits."))
         }
 
         return options
