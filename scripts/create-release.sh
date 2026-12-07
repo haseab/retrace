@@ -15,9 +15,9 @@ set -euo pipefail
 
 run_xcodebuild() {
     if command -v xcbeautify > /dev/null 2>&1; then
-        xcodebuild "$@" | xcbeautify
+        xcodebuild -packageAuthorizationProvider netrc "$@" | xcbeautify
     else
-        xcodebuild "$@"
+        xcodebuild -packageAuthorizationProvider netrc "$@"
     fi
 }
 
@@ -110,7 +110,7 @@ if command -v xcodegen &> /dev/null; then
     xcodegen generate
     sync_swiftpm_resolution
     rm -rf "$DERIVED_DATA_PATH"
-    xcodebuild -resolvePackageDependencies \
+    xcodebuild -resolvePackageDependencies -packageAuthorizationProvider netrc \
         -project "$XCODE_PROJECT_PATH" \
         -scheme Retrace \
         -derivedDataPath "$DERIVED_DATA_PATH" \
@@ -131,6 +131,8 @@ GIT_COMMIT_FULL=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
 GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
 BUILD_DATE=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
 XCODE_BUILDINFO_ARGS=(
+    'OTHER_CFLAGS=$(inherited)'" -ffile-prefix-map=\"$PWD=/usr/src/retrace\""
+    'OTHER_CPLUSPLUSFLAGS=$(inherited)'" -ffile-prefix-map=\"$PWD=/usr/src/retrace\""
     "INFOPLIST_KEY_RetraceVersion=${VERSION}"
     "INFOPLIST_KEY_RetraceBuildNumber=${BUILD_NUMBER}"
     "INFOPLIST_KEY_RetraceGitCommit=${GIT_COMMIT}"
