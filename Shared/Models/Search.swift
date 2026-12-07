@@ -1,5 +1,12 @@
 import Foundation
 
+/// Which indexes supply candidates, independently of result ordering.
+public enum SearchRetrievalMode: String, Codable, Sendable, CaseIterable {
+    case hybrid
+    case fts
+    case semantic
+}
+
 // MARK: - Search Query
 
 /// Search mode determines how results are ranked and filtered
@@ -45,6 +52,7 @@ public struct SearchQuery: Codable, Sendable {
     public let cursor: SearchPageCursor?
     public let mode: SearchMode
     public let sortOrder: SearchSortOrder
+    public let retrievalMode: SearchRetrievalMode
 
     public init(
         text: String,
@@ -53,7 +61,8 @@ public struct SearchQuery: Codable, Sendable {
         offset: Int = 0,
         cursor: SearchPageCursor? = nil,
         mode: SearchMode = .all,
-        sortOrder: SearchSortOrder = .newestFirst
+        sortOrder: SearchSortOrder = .newestFirst,
+        retrievalMode: SearchRetrievalMode = .hybrid
     ) {
         self.text = text
         self.filters = filters
@@ -62,6 +71,24 @@ public struct SearchQuery: Codable, Sendable {
         self.cursor = cursor
         self.mode = mode
         self.sortOrder = sortOrder
+        self.retrievalMode = retrievalMode
+    }
+    private enum CodingKeys: String, CodingKey {
+        case text, filters, limit, offset, cursor, mode, sortOrder, retrievalMode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            text: try values.decode(String.self, forKey: .text),
+            filters: try values.decode(SearchFilters.self, forKey: .filters),
+            limit: try values.decode(Int.self, forKey: .limit),
+            offset: try values.decode(Int.self, forKey: .offset),
+            cursor: try values.decodeIfPresent(SearchPageCursor.self, forKey: .cursor),
+            mode: try values.decode(SearchMode.self, forKey: .mode),
+            sortOrder: try values.decode(SearchSortOrder.self, forKey: .sortOrder),
+            retrievalMode: try values.decodeIfPresent(SearchRetrievalMode.self, forKey: .retrievalMode) ?? .hybrid
+        )
     }
 }
 

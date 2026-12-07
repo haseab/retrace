@@ -63,6 +63,7 @@ public enum DailyMetricsQueries {
         case semanticSearchRerankToggled = "semantic_search_rerank_toggled" // metadata: on|off
         case semanticSearchRerank = "semantic_search_rerank" // metadata: JSON {stage, outcome, reason?, model?, candidates?, ms?}; fixed diagnostics only, no query or OCR
         case semanticSearchCheck = "semantic_search_check"  // metadata: JSON {asked, answered, rejected, ms}
+        case searchRetrievalModeChanged = "search_retrieval_mode_changed" // metadata: hybrid|fts|semantic
         case semanticSearchToggled = "semantic_search_toggled"  // metadata: "on", "off", "images_on" or "images_off"
         case semanticIndexRemoved = "semantic_index_removed"  // metadata: "succeeded" or "failed"
         case semanticModelDownload = "semantic_model_download"  // metadata: "<text|imageEncoder>_<succeeded|failed|cancelled>"

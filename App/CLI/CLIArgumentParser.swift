@@ -82,6 +82,7 @@ public struct CLIArgumentParser {
 
         var rerank = true
         var exact = false
+        var retrievalMode: SearchRetrievalMode = .hybrid
         var includeApps: [String] = []
         var excludeApps: [String] = []
         var ranges: [DateRangeCriterion] = []
@@ -106,6 +107,12 @@ public struct CLIArgumentParser {
                 case "off": rerank = false
                 default: throw CLIError.invalidValue(option: argument, value: value)
                 }
+            case "--retrieval":
+                let value = try cursor.requireValue(for: argument)
+                guard let selected = SearchRetrievalMode(rawValue: value) else {
+                    throw CLIError.invalidValue(option: argument, value: value)
+                }
+                retrievalMode = selected
             case "--exact":
                 exact = true
             case "--app":
@@ -160,6 +167,7 @@ public struct CLIArgumentParser {
 
         return CLISearchRequest(
             queryText: queryTerms.joined(separator: " "),
+            retrievalMode: retrievalMode,
             exact: exact,
             includeApps: deduplicated(includeApps),
             excludeApps: deduplicated(excludeApps),
@@ -289,6 +297,7 @@ public struct CLIArgumentParser {
         var timeReference: CLITimeReference?
         var query: String?
         var exact = false
+        var retrievalMode: SearchRetrievalMode = .hybrid
         var includeApps: [String] = []
         var excludeApps: [String] = []
         var ranges: [DateRangeCriterion] = []
@@ -330,6 +339,12 @@ public struct CLIArgumentParser {
                 )
             case "--query":
                 query = try cursor.requireValue(for: argument)
+            case "--retrieval":
+                let value = try cursor.requireValue(for: argument)
+                guard let selected = SearchRetrievalMode(rawValue: value) else {
+                    throw CLIError.invalidValue(option: argument, value: value)
+                }
+                retrievalMode = selected
             case "--exact":
                 exact = true
             case "--app":
@@ -392,7 +407,8 @@ public struct CLIArgumentParser {
                   commentFilter == .allFrames,
                   hiddenFilter == .hide,
                   sort == .relevance,
-                  exact == false else {
+                  exact == false,
+                  retrievalMode == .hybrid else {
                 throw CLIError.invalidSelectorCombination(
                     command: "open",
                     details: ["selectors": "`--result` cannot be combined with other open selectors or search filters"]
@@ -417,7 +433,8 @@ public struct CLIArgumentParser {
                   commentFilter == .allFrames,
                   hiddenFilter == .hide,
                   sort == .relevance,
-                  exact == false else {
+                  exact == false,
+                  retrievalMode == .hybrid else {
                 throw CLIError.invalidSelectorCombination(
                     command: "open",
                     details: ["selectors": "`--frame` cannot be combined with other open selectors or search filters"]
@@ -449,6 +466,7 @@ public struct CLIArgumentParser {
                 selector: .search(
                     CLIOpenSearchRequest(
                         queryText: query,
+                        retrievalMode: retrievalMode,
                         exact: exact,
                         includeApps: normalizedIncludeApps,
                         excludeApps: normalizedExcludeApps,
@@ -481,7 +499,8 @@ public struct CLIArgumentParser {
                   commentFilter == .allFrames,
                   hiddenFilter == .hide,
                   sort == .relevance,
-                  exact == false else {
+                  exact == false,
+                  retrievalMode == .hybrid else {
                 throw CLIError.invalidSelectorCombination(
                     command: "open",
                     details: ["selectors": "Search filters require `--query`"]

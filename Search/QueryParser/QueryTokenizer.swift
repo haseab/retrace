@@ -1,4 +1,5 @@
 import Foundation
+import Shared
 
 public struct QueryToken: Sendable, Equatable {
     public enum Kind: Sendable, Equatable {
@@ -313,4 +314,60 @@ public struct QueryTokenizer: Sendable {
         "yarn",
         "zsh"
     ]
+}
+
+/// Positive terms form AND groups; only an unquoted uppercase OR starts another group.
+/// Exclusions apply to every group. Quoted AND/OR remain literal phrase content.
+public struct BooleanSearchQuery: Sendable {
+    public let groups: [[QueryToken]]
+    public let exclusions: [QueryToken]
+    public let hasExplicitOperator: Bool
+
+    public init(_ text: String) throws {
+        try self.init(tokens: QueryTokenizer().tokenize(text))
+    }
+
+    public init(tokens: [QueryToken]) throws {
+        var groups: [[QueryToken]] = [[]]
+        var exclusions: [QueryToken] = []
+        var needsOperand = false
+        var hasOperator = false
+        for token in tokens {
+            switch token.kind {
+            case .ignoredShellOption:
+                continue
+            case .excludedTerm, .excludedPhrase:
+                exclusions.append(token)
+            case .term where token.text == "AND" || token.text == "OR":
+                guard !groups[groups.count - 1].isEmpty, !needsOperand else {
+                    throw SearchError.invalidQuery(reason: "AND and OR require a search term or phrase on both sides")
+                }
+                hasOperator = true
+                needsOperand = true
+                if token.text == "OR" { groups.append([]) }
+            case .term, .phrase:
+                guard !token.sanitizedText.isEmpty else { continue }
+                groups[groups.count - 1].append(token)
+                needsOperand = false
+            }
+        }
+        guard !needsOperand else {
+            throw SearchError.invalidQuery(reason: "AND and OR require a search term or phrase on both sides")
+        }
+        self.groups = groups.filter { !$0.isEmpty }
+        self.exclusions = exclusions
+        self.hasExplicitOperator = hasOperator
+    }
+
+    /// Parenthesized disjunction, with implicit AND inside each group. All leaves are escaped literals.
+    public func includeFTSQuery(formatTerm: (String) -> String) -> String {
+        let clauses = groups.map { group in
+            group.map { token in
+                let escaped = token.sanitizedText
+                return token.kind == .phrase ? "\"\(escaped)\"" : formatTerm(escaped)
+            }.joined(separator: " ")
+        }
+        if clauses.count <= 1 { return clauses.first ?? "" }
+        return "(" + clauses.map { "(\($0))" }.joined(separator: " OR ") + ")"
+    }
 }

@@ -3,6 +3,31 @@ import XCTest
 import Shared
 
 final class CLIArgumentParserTests: XCTestCase {
+    func testSearchRetrievalModeDefaultsAndExplicitChoices() throws {
+        let parser = CLIArgumentParser()
+        for (arguments, expected) in [
+            (["search", "cobalt"], SearchRetrievalMode.hybrid),
+            (["search", "cobalt", "--retrieval", "fts"], .fts),
+            (["search", "cobalt", "--retrieval", "semantic"], .semantic),
+            (["search", "cobalt", "--retrieval", "hybrid"], .hybrid)
+        ] {
+            guard case .search(let request) = try parser.parse(arguments: arguments) else {
+                return XCTFail("Expected search request")
+            }
+            XCTAssertEqual(request.retrievalMode, expected)
+        }
+        XCTAssertThrowsError(try parser.parse(arguments: ["search", "cobalt", "--retrieval", "unknown"]))
+        XCTAssertThrowsError(try parser.parse(arguments: ["search", "cobalt", "--retrieval"]))
+    }
+
+    func testOpenSearchCarriesRetrievalModeAndRejectsItForFrameSelector() throws {
+        let parser = CLIArgumentParser()
+        guard case .open(let request) = try parser.parse(arguments: ["open", "--query", "cobalt", "--retrieval", "fts"]),
+              case .search(let search) = request.selector else { return XCTFail("Expected search handoff") }
+        XCTAssertEqual(search.retrievalMode, .fts)
+        XCTAssertThrowsError(try parser.parse(arguments: ["open", "--frame", "123", "--retrieval", "semantic"]))
+    }
+
     func testSearchParsesRepeatedRangesAndFilters() throws {
         let parser = CLIArgumentParser()
 

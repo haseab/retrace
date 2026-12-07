@@ -1735,7 +1735,15 @@ public actor DataAdapter {
     }
 
     private func hybridSearch(query: SearchQuery) async throws -> SearchResults {
-        guard let semanticSearch, Self.couldAddSemanticMatches(for: query) else {
+        if query.retrievalMode == .fts { return try await keywordSearch(query: query) }
+        guard let semanticSearch else {
+            if query.retrievalMode == .semantic { throw SearchError.indexNotReady }
+            return try await keywordSearch(query: query)
+        }
+        guard Self.couldAddSemanticMatches(for: query) else {
+            if query.retrievalMode == .semantic {
+                return SearchResults(query: query, results: [], searchTimeMs: 0)
+            }
             return try await keywordSearch(query: query)
         }
 
@@ -1752,7 +1760,9 @@ public actor DataAdapter {
 
         let keywordResults: SearchResults
         do {
-            keywordResults = try await keywordSearch(query: query)
+            keywordResults = query.retrievalMode == .semantic
+                ? SearchResults(query: query, results: [], searchTimeMs: 0)
+                : try await keywordSearch(query: query)
         } catch {
             semanticTask?.cancel()
             throw error
@@ -1813,7 +1823,7 @@ public actor DataAdapter {
                 }
                 // A frame can contain every query word and still be missing from this page of keyword results
                 // (it ranked below the page). Such a frame was found by its words too: say so.
-                let containingQuery = try Self.framesMatchingKeywordQuery(
+                let containingQuery = query.retrievalMode == .semantic ? Set<Int64>() : try Self.framesMatchingKeywordQuery(
                     among: candidates.map(\.id.value),
                     query: query,
                     connection: connection
@@ -1827,13 +1837,19 @@ public actor DataAdapter {
             return keywordResults
         }
 
-        let merged = Self.mergeSemanticResults(
+        var merged = Self.mergeSemanticResults(
             keywordResults: keywordResults.results,
             matches: matches,
             semanticOnly: semanticOnly,
             mode: query.mode,
             isLookup: Self.isLookupQuery(query.text)
         )
+        if query.retrievalMode == .semantic {
+            if query.mode == .all {
+                merged.sort { query.sortOrder == .oldestFirst ? $0.timestamp < $1.timestamp : $0.timestamp > $1.timestamp }
+            }
+            merged = Array(merged.prefix(query.limit))
+        }
         let addedMs = Date().timeIntervalSince(keywordReady) * 1000
         Log.recordLatency(
             "search.semantic.added_ms",
@@ -4037,7 +4053,7 @@ public actor DataAdapter {
         hiddenTagId: Int64?
     ) throws -> SearchResults {
         let startTime = Date()
-        let ftsQueryComponents = parseFTSQueryComponents(query.text)
+        let ftsQueryComponents = try parseFTSQueryComponents(query.text)
         let ftsQuery = scopeToSearchableTextColumns(ftsQueryComponents)
         let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         let redactionReasonColumn = source == .rewind ? "NULL as redaction_reason" : "f.redactionReason as redaction_reason"
@@ -4550,7 +4566,7 @@ public actor DataAdapter {
     /// side can start alongside the keyword search). Only the first page does: keyword paging walks a BM25 or
     /// date cursor that meaning has no place in.
     static func couldAddSemanticMatches(for query: SearchQuery) -> Bool {
-        query.cursor == nil && query.offset == 0
+        query.retrievalMode != .fts && query.cursor == nil && query.offset == 0
             && !query.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -4576,7 +4592,9 @@ public actor DataAdapter {
     /// A short query, or one with a quoted phrase, is someone looking a name up: the frames that contain it
     /// come first.
     static func isLookupQuery(_ text: String) -> Bool {
-        let tokens = queryTokenizer.tokenize(text).filter { $0.kind == .term || $0.kind == .phrase }
+        let tokens = queryTokenizer.tokenize(text).filter {
+            $0.kind == .phrase || ($0.kind == .term && $0.text != "AND" && $0.text != "OR")
+        }
         return tokens.count <= 2 || tokens.contains { $0.kind == .phrase }
     }
 
@@ -4692,18 +4710,13 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         connection: DatabaseConnection
     ) throws -> Set<Int64> {
         guard !frameIDs.isEmpty else { return [] }
-        let required: [(words: [String], prefix: Bool)] = queryTokenizer.tokenize(query.text).compactMap { token in
-            let sanitized = token.sanitizedText
-            guard !sanitized.isEmpty else { return nil }
-            switch token.kind {
-            case .phrase:
-                return (keywordWords(in: sanitized), false)
-            case .term:
-                return (keywordWords(in: sanitized), !shouldUseExactMatch(sanitized))
-            case .excludedTerm, .excludedPhrase, .ignoredShellOption:
-                return nil
+        let boolean = try BooleanSearchQuery(query.text)
+        let required = boolean.groups.map { group in
+            group.map { token in
+                (words: keywordWords(in: token.sanitizedText),
+                 prefix: token.kind == .term && !shouldUseExactMatch(token.sanitizedText))
             }
-        }.filter { !$0.words.isEmpty }
+        }
         guard !required.isEmpty else { return [] }
 
         let placeholders = frameIDs.map { _ in "?" }.joined(separator: ", ")
@@ -4726,7 +4739,9 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
                 keywordWords(in: sqlite3_column_text(statement, Int32(column)).map { String(cString: $0) } ?? "")
             }
             let matches = columns.contains { words in
-                !words.isEmpty && required.allSatisfy { contains(words, $0.words, lastIsPrefix: $0.prefix) }
+                !words.isEmpty && required.contains { group in
+                    group.allSatisfy { contains(words, $0.words, lastIsPrefix: $0.prefix) }
+                }
             }
             if matches { found.insert(sqlite3_column_int64(statement, 0)) }
         }
@@ -4874,7 +4889,12 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         // The match is asked of each candidate's own document (by rowid), not of the whole index: an excluded
         // word can be in a large share of the history, and only these frames matter here. Excluded terms are
         // exact words or phrases, so each check is one small lookup.
-        let excludeTerms = parseFTSQueryComponents(query.text).excludeTerms
+        let excludeTerms = queryTokenizer.tokenize(query.text).compactMap { token -> String? in
+            switch token.kind {
+            case .excludedTerm, .excludedPhrase: return "\"\(token.sanitizedText)\""
+            default: return nil
+            }
+        }
         if !excludeTerms.isEmpty {
             let exclusionQuery = excludeTerms
                 .map { "(text:(\($0)) OR otherText:(\($0)))" }
@@ -4975,7 +4995,7 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         hiddenTagId: Int64?
     ) throws -> SearchResults {
         let startTime = Date()
-        let ftsQueryComponents = parseFTSQueryComponents(query.text)
+        let ftsQueryComponents = try parseFTSQueryComponents(query.text)
         let ftsQuery = scopeToSearchableTextColumns(ftsQueryComponents)
         let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         let redactionReasonColumn = source == .rewind ? "NULL as redaction_reason" : "f.redactionReason as redaction_reason"
@@ -5577,29 +5597,13 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         let excludeTerms: [String]
     }
 
-    private static func parseFTSQueryComponents(_ text: String) -> FTSQueryComponents {
-        var includeParts: [String] = []
-        var excludeTerms: [String] = []
-
-        for token in Self.queryTokenizer.tokenize(text) {
-            let sanitized = token.sanitizedText
-            guard !sanitized.isEmpty else {
-                continue
-            }
-
-            switch token.kind {
-            case .ignoredShellOption:
-                continue
-            case .excludedTerm, .excludedPhrase:
-                excludeTerms.append("\"\(sanitized)\"")
-            case .phrase:
-                includeParts.append("\"\(sanitized)\"")
-            case .term:
-                includeParts.append(formatUnquotedTerm(sanitized))
-            }
-        }
-
-        return FTSQueryComponents(includeParts: includeParts, excludeTerms: excludeTerms)
+    private static func parseFTSQueryComponents(_ text: String) throws -> FTSQueryComponents {
+        let boolean = try BooleanSearchQuery(text)
+        let include = boolean.includeFTSQuery(formatTerm: formatUnquotedTerm)
+        return FTSQueryComponents(
+            includeParts: include.isEmpty ? [] : [include],
+            excludeTerms: boolean.exclusions.map { "\"\($0.sanitizedText)\"" }
+        )
     }
 
     /// Restrict FTS MATCH to content columns only (exclude window title metadata).
@@ -5846,7 +5850,6 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
 
     private static func parseSearchDedupeTokens(_ query: String) -> [SearchDedupeToken] {
         let normalizedQuery = query
-            .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedQuery.isEmpty else { return [] }
 
@@ -5860,7 +5863,8 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         }
 
         for token in Self.queryTokenizer.tokenize(normalizedQuery) {
-            let sanitized = token.sanitizedText
+            if token.kind == .term && (token.text == "AND" || token.text == "OR") { continue }
+            let sanitized = token.sanitizedText.lowercased()
             guard !sanitized.isEmpty else { continue }
 
             switch token.kind {

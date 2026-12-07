@@ -3,6 +3,26 @@ import XCTest
 import Shared
 
 final class CLIOutputContractTests: XCTestCase {
+    func testLegacySearchQueryDecodesAsHybridAndExplicitModeRoundTrips() throws {
+        let query = SearchQuery(text: "cobalt", retrievalMode: .fts)
+        let encoded = try JSONEncoder().encode(query)
+        XCTAssertEqual(try JSONDecoder().decode(SearchQuery.self, from: encoded).retrievalMode, .fts)
+        var legacy = try jsonObject(from: encoded)
+        legacy.removeValue(forKey: "retrievalMode")
+        let decoded = try JSONDecoder().decode(SearchQuery.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertEqual(decoded.retrievalMode, .hybrid)
+    }
+
+    func testSearchHandoffPreservesModeAndLegacyPayloadDefaultsToHybrid() throws {
+        let state = CLIDeeplinkSearchState(queryText: "cobalt", retrievalMode: .fts)
+        let url = try XCTUnwrap(CLIDeeplinkBuilder.searchURL(state: state))
+        XCTAssertEqual(CLIDeeplinkBuilder.decodedSearchState(from: url)?.retrievalMode, .fts)
+        var legacy = try jsonObject(from: JSONEncoder().encode(state))
+        legacy.removeValue(forKey: "retrievalMode")
+        let decoded = try JSONDecoder().decode(CLIDeeplinkSearchState.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertEqual(decoded.retrievalMode ?? .hybrid, .hybrid)
+    }
+
     func testOpenOutputEncodesStableTimelineKeys() throws {
         let encoder = JSONEncoder()
         CLIDateCoding.configure(encoder)

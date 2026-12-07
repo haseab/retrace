@@ -315,6 +315,19 @@ final class CLIServiceSearchIntegrationTests: XCTestCase {
         let metrics = try await coordinator.getRecentMetricEvents(limit: 100)
         XCTAssertTrue(metrics.contains { $0.details["command"] == "search" && $0.details["rerankRequested"] == "false" })
         XCTAssertTrue(metrics.contains { $0.details["command"] == "search" && $0.details["rerankRequested"] == "true" })
+        for (words, expected) in [
+            (["older", "chrome"], Set([older.frameID.value])),
+            (["older", "AND", "chrome"], Set([older.frameID.value])),
+            (["older", "OR", "newest"], Set([older.frameID.value, newest.frameID.value])),
+            (["older", "chrome", "OR", "newest", "chrome"], Set([older.frameID.value, newest.frameID.value]))
+        ] {
+            guard case .search(let request) = try parser.parse(arguments: ["search"] + words + ["--retrieval", "fts", "--rerank", "off"]) else {
+                return XCTFail("Expected Boolean search request")
+            }
+            let result = try await service.search(request)
+            XCTAssertEqual(result.query.retrievalMode, .fts)
+            XCTAssertEqual(Set(result.results.map(\.frameID)), expected, words.joined(separator: " "))
+        }
         await service.shutdown()
 
     }

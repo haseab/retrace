@@ -97,7 +97,7 @@ retrace/
 │   │   ├── AccessibilitySnapshot.swift # Bounded saved capture-time OCR correction references
 │   │   ├── Text.swift           # ExtractedText, OCRTextRegion
 │   │   ├── TextRegion.swift     # OCR text region types
-│   │   ├── Search.swift         # SearchQuery, SearchResult
+│   │   ├── Search.swift         # SearchQuery, SearchRetrievalMode (hybrid/fts/semantic), SearchResult
 │   │   ├── Segment.swift        # Segment data model
 │   │   ├── ConferencePrivacy.swift # Shared call kinds and capture privacy outcome events
 │   │   ├── Config.swift         # Configuration types and per-node PhraseRedactionMode
@@ -658,3 +658,5 @@ Bundled development runs use `AppPaths` to isolate settings, library, Keychain s
 Capture, Shared, Database and Processing jointly carry geometry-only, front-to-back application-window bounds in `FrameMetadata.ocrRegions` from image acquisition to historical OCR. No new shared type is introduced: the optional rectangles use existing CoreGraphics types. The database protocol exposes saved geometry without changing existing metadata JSON used by browser links. Each meaningfully visible normal application window creates one masked OCR crop; fully covered windows, tiny slivers, system layers and desktop fragments create no requests. Versioned saved geometry rejects the superseded fragment layout. Recognition operates solely on privacy-filtered screenshots; tests use CoreGraphics/CoreText pixels, real Vision and SQLite.
 
 Shared/Processing ledger coordination: fire-and-forget telemetry is capped at 256 pending writes. `MemoryLedger.remove` is async and waits for capacity and completion rather than dropping cleanup; `removeOrdered` uses the same bounded admission. OCR crop cleanup awaits removal on success, failure and cancellation before releasing its two-request limiter. Ordered non-removal writes remain lossless and their callers must await them. This is maintenance instrumentation, with no new user action or daily metric.
+
+CLI and app searches share uppercase AND/OR parsing (implicit AND, AND precedence) and independently select hybrid, FTS-only, or semantic-only retrieval. Boolean requirements apply to FTS; semantic results retain meaning-based matching. Legacy SearchQuery/deeplink payloads default to hybrid.

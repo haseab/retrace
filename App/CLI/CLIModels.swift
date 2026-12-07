@@ -101,6 +101,7 @@ public enum CLISearchSort: String, Codable, Sendable, CaseIterable, Equatable {
 
 public struct CLISearchRequest: Sendable, Equatable {
     public let queryText: String
+    public let retrievalMode: SearchRetrievalMode
     public let exact: Bool
     public let includeApps: [String]
     public let excludeApps: [String]
@@ -119,6 +120,7 @@ public struct CLISearchRequest: Sendable, Equatable {
 
     public init(
         queryText: String,
+        retrievalMode: SearchRetrievalMode = .hybrid,
         exact: Bool = false,
         includeApps: [String] = [],
         excludeApps: [String] = [],
@@ -136,6 +138,7 @@ public struct CLISearchRequest: Sendable, Equatable {
         rerank: Bool = true
     ) {
         self.queryText = queryText
+        self.retrievalMode = retrievalMode
         self.exact = exact
         self.includeApps = includeApps
         self.excludeApps = excludeApps
@@ -201,6 +204,7 @@ public struct CLIDeeplinkTimelineState: Codable, Sendable, Equatable {
 }
 
 public struct CLIDeeplinkSearchState: Codable, Sendable, Equatable {
+    public let retrievalMode: SearchRetrievalMode?
     public let queryText: String?
     public let appBundleIDs: [String]
     public let appFilterMode: AppFilterMode
@@ -218,6 +222,7 @@ public struct CLIDeeplinkSearchState: Codable, Sendable, Equatable {
 
     public init(
         queryText: String?,
+        retrievalMode: SearchRetrievalMode = .hybrid,
         appBundleIDs: [String] = [],
         appFilterMode: AppFilterMode = .include,
         tagIDs: [Int64] = [],
@@ -232,6 +237,7 @@ public struct CLIDeeplinkSearchState: Codable, Sendable, Equatable {
         sort: CLISearchSort = .relevance,
         timestamp: Date? = nil
     ) {
+        self.retrievalMode = retrievalMode
         self.queryText = queryText
         self.appBundleIDs = appBundleIDs
         self.appFilterMode = appFilterMode
@@ -269,6 +275,7 @@ public struct CLIAroundRequest: Sendable, Equatable {
 
 public struct CLIOpenSearchRequest: Sendable, Equatable {
     public let queryText: String
+    public let retrievalMode: SearchRetrievalMode
     public let exact: Bool
     public let includeApps: [String]
     public let excludeApps: [String]
@@ -286,6 +293,7 @@ public struct CLIOpenSearchRequest: Sendable, Equatable {
 
     public init(
         queryText: String,
+        retrievalMode: SearchRetrievalMode = .hybrid,
         exact: Bool = false,
         includeApps: [String] = [],
         excludeApps: [String] = [],
@@ -302,6 +310,7 @@ public struct CLIOpenSearchRequest: Sendable, Equatable {
         timestamp: CLITimeReference? = nil
     ) {
         self.queryText = queryText
+        self.retrievalMode = retrievalMode
         self.exact = exact
         self.includeApps = includeApps
         self.excludeApps = excludeApps
@@ -2145,6 +2154,7 @@ public struct CLIUsageSwitchesOutput: Codable, Sendable, Equatable {
 
 public struct CLISearchQueryOutput: Codable, Sendable, Equatable {
     public let text: String
+    public let retrievalMode: SearchRetrievalMode
     public let exact: Bool
     public let limit: Int
     /// Requested text reranking; disabled or unavailable models still fall back to retrieval order.
@@ -2154,6 +2164,7 @@ public struct CLISearchQueryOutput: Codable, Sendable, Equatable {
 
     public init(
         text: String,
+        retrievalMode: SearchRetrievalMode = .hybrid,
         exact: Bool,
         limit: Int,
         rerank: Bool = true,
@@ -2161,6 +2172,7 @@ public struct CLISearchQueryOutput: Codable, Sendable, Equatable {
         filters: CLISearchFiltersOutput
     ) {
         self.text = text
+        self.retrievalMode = retrievalMode
         self.exact = exact
         self.limit = limit
         self.rerank = rerank

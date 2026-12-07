@@ -290,6 +290,7 @@ public class SearchViewModel: ObservableObject {
     @Published public var availableTags: [Tag] = []  // Available tags for filter dropdown
 
     // Search mode (tabs)
+    @Published public var retrievalMode: SearchRetrievalMode = .hybrid
     @Published public var searchMode: SearchMode = SearchViewModel.defaultSearchMode
 
     /// The order a search starts in. With semantic search on and able to run (helper in this build, model
@@ -527,6 +528,7 @@ public class SearchViewModel: ObservableObject {
     /// Key for storing the cached comment filter
     private static let cachedCommentFilterKey = "search.cachedCommentFilter"
     /// Key for storing the cached search mode
+    private static let cachedRetrievalModeKey = "search.cachedRetrievalMode"
     private static let cachedSearchModeKey = "search.cachedSearchMode"
     /// Key for storing the cached sort order
     private static let cachedSearchSortOrderKey = "search.cachedSearchSortOrder"
@@ -1614,7 +1616,8 @@ public class SearchViewModel: ObservableObject {
             offset: offset,
             cursor: cursor,
             mode: searchMode,
-            sortOrder: sortOrder
+            sortOrder: sortOrder,
+            retrievalMode: retrievalMode
         )
     }
 
@@ -1721,6 +1724,17 @@ public class SearchViewModel: ObservableObject {
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return collapsed.isEmpty ? nil : collapsed
+    }
+
+    /// Candidate selection is separate from date/relevance ordering and text reranking.
+    public func setRetrievalMode(_ mode: SearchRetrievalMode) {
+        guard mode != retrievalMode else { return }
+        retrievalMode = mode
+        markSearchInteraction()
+        UIMetricsRecorder.record(coordinator: coordinator, type: .searchRetrievalModeChanged, metadata: mode.rawValue)
+        if !searchQuery.isEmpty && hasSubmittedSearch {
+            startFreshSearchTask(query: searchQuery, trigger: "retrieval-mode-change")
+        }
     }
 
     /// Switch search mode and re-run search
@@ -2154,6 +2168,7 @@ public class SearchViewModel: ObservableObject {
     }
 
     public func resetSearchOrderToDefault() {
+        retrievalMode = .hybrid
         searchMode = Self.defaultSearchMode
         sortOrder = .newestFirst
     }
@@ -2490,6 +2505,7 @@ public class SearchViewModel: ObservableObject {
             UserDefaults.standard.removeObject(forKey: Self.cachedCommentFilterKey)
         }
         UserDefaults.standard.set(contentType.rawValue, forKey: Self.cachedContentTypeKey)
+        UserDefaults.standard.set(retrievalMode.rawValue, forKey: Self.cachedRetrievalModeKey)
         UserDefaults.standard.set(searchMode.rawValue, forKey: Self.cachedSearchModeKey)
         UserDefaults.standard.set(sortOrder.rawValue, forKey: Self.cachedSearchSortOrderKey)
         UserDefaults.standard.set(isResultCheckComplete, forKey: Self.cachedResultCheckCompleteKey)
@@ -2568,6 +2584,7 @@ public class SearchViewModel: ObservableObject {
         let cachedExcludedSearchTerms = UserDefaults.standard.stringArray(forKey: Self.cachedExcludedSearchTermsKey) ?? []
         let cachedCommentFilterRaw = UserDefaults.standard.string(forKey: Self.cachedCommentFilterKey)
         let cachedContentTypeRaw = UserDefaults.standard.string(forKey: Self.cachedContentTypeKey)
+        let cachedRetrievalModeRaw = UserDefaults.standard.string(forKey: Self.cachedRetrievalModeKey)
         let cachedSearchModeRaw = UserDefaults.standard.string(forKey: Self.cachedSearchModeKey)
         let cachedSearchSortOrderRaw = UserDefaults.standard.string(forKey: Self.cachedSearchSortOrderKey)
 
@@ -2672,6 +2689,7 @@ public class SearchViewModel: ObservableObject {
             if let rawValue = cachedContentTypeRaw, let type = ContentType(rawValue: rawValue) {
                 contentType = type
             }
+            retrievalMode = cachedRetrievalModeRaw.flatMap(SearchRetrievalMode.init(rawValue:)) ?? .hybrid
             if let rawValue = cachedSearchModeRaw, let mode = SearchMode(rawValue: rawValue) {
                 searchMode = mode
             }
@@ -2722,6 +2740,7 @@ public class SearchViewModel: ObservableObject {
         UserDefaults.standard.removeObject(forKey: cachedExcludedSearchTermsKey)
         UserDefaults.standard.removeObject(forKey: cachedCommentFilterKey)
         UserDefaults.standard.removeObject(forKey: cachedContentTypeKey)
+        UserDefaults.standard.removeObject(forKey: cachedRetrievalModeKey)
         UserDefaults.standard.removeObject(forKey: cachedSearchModeKey)
         UserDefaults.standard.removeObject(forKey: cachedSearchSortOrderKey)
         UserDefaults.standard.removeObject(forKey: cachedResultCheckCompleteKey)

@@ -5,6 +5,19 @@ import Shared
 final class QueryParserTests: XCTestCase {
     private let parser = QueryParser()
 
+    func testBooleanOperatorsPreserveGroupsAndQuotedOperatorsStayLiteral() throws {
+        let parsed = try parser.parse(rawQuery: #"cobalt amber OR "violet notes" -draft"#)
+        XCTAssertEqual(parsed.searchTerms, ["cobalt", "amber"])
+        XCTAssertEqual(parsed.phrases, ["violet notes"])
+        XCTAssertEqual(parsed.toFTSQuery(), #"((cobalt* amber*) OR ("violet notes")) NOT draft"#)
+        let explicit = try parser.parse(rawQuery: "cobalt AND amber")
+        XCTAssertEqual(explicit.toFTSQuery(), "cobalt* amber*")
+        XCTAssertEqual(try parser.parse(rawQuery: #""AND" OR "OR""#).phrases, ["AND", "OR"])
+        for query in ["OR cobalt", "cobalt AND", "cobalt OR OR amber"] {
+            XCTAssertThrowsError(try parser.parse(rawQuery: query))
+        }
+    }
+
     func testParseExcludedPhraseAndTerm() throws {
         let parsed = try parser.parse(rawQuery: #"swift -"machine learning" -java"#)
 
@@ -33,11 +46,11 @@ final class QueryParserTests: XCTestCase {
     }
 
     func testScopedQueryAppliesExclusionAcrossBothColumns() throws {
-        let parsed = try parser.parse(rawQuery: #"haseab -wave"#)
+        let parsed = try parser.parse(rawQuery: #"cobalt -wave"#)
         let scoped = SearchManager.buildScopedFTSQuery(for: parsed)
 
-        XCTAssertTrue(scoped.contains("(text:(haseab*))"))
-        XCTAssertTrue(scoped.contains("(otherText:(haseab*))"))
+        XCTAssertTrue(scoped.contains("(text:(\"cobalt\"*))"))
+        XCTAssertTrue(scoped.contains("(otherText:(\"cobalt\"*))"))
         XCTAssertTrue(scoped.contains("NOT ((text:(wave)) OR (otherText:(wave)))"))
     }
 

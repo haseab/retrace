@@ -163,6 +163,8 @@ enum FeedbackRecentMetricSupport {
             return "Semantic matches added to search"
         case .semanticSearchCheck:
             return "Semantic results checked"
+        case .searchRetrievalModeChanged:
+            return "Search retrieval mode changed"
         case .semanticSearchToggled:
             return "Semantic search toggled"
         case .semanticModelDownload:

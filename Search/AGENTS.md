@@ -12,7 +12,7 @@ Search/
 ├── IngestionManager.swift         # Search index ingestion
 ├── QueryParser/
 │   ├── QueryParser.swift          # QueryParserProtocol implementation
-│   └── QueryTokenizer.swift       # Shared query tokenization + shell-option classification
+│   └── QueryTokenizer.swift       # Shared query tokenization, shell-option classification, BooleanSearchQuery AND/OR groups
 ├── Ranking/
 │   └── ResultRanker.swift         # Rank and sort results
 ├── Semantic/                      # Semantic search over OCR text and screenshots (off by default)
@@ -475,3 +475,5 @@ The bundled Ettin request deadline is ten seconds, matching the developer helper
 EttinRerankerTests includes an opt-in bundled-runtime cold/warm scoring check using RETRACE_ETTIN_BUNDLED_EXECUTABLE and RETRACE_ETTIN_MODEL. It executes the actual local Metal helper against generic test text.
 
 Run bundled-runtime integration tests only against a stable signed package, never concurrently with signing that package. UI refinement covers the helper startup and scoring deadlines; initial retrieval remains separate.
+
+BooleanSearchQuery treats separate terms as AND and uppercase unquoted OR as union; AND binds more tightly. Quoted operators stay literal and exclusions apply globally. QueryParser preserves validated token order in ParsedQuery.rawQuery. Semantic query prompts omit operator tokens.

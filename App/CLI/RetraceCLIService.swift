@@ -293,12 +293,18 @@ public actor RetraceCLIService {
             limit: request.limit,
             offset: 0,
             mode: sortConfiguration.mode,
-            sortOrder: sortConfiguration.sortOrder
+            sortOrder: sortConfiguration.sortOrder,
+            retrievalMode: request.retrievalMode
         )
 
         // Unlike the UI, a terminal command has no search-open event to warm the model.
         // Await preparation so the first command can include meaning matches.
-        await coordinator.prepareSemanticSearchForCLI()
+        if request.retrievalMode != .fts {
+            guard request.retrievalMode != .semantic || coordinator.isSemanticSearchEnabled else {
+                throw CLIError.usage("Semantic retrieval requires Smarter Search enabled in Settings; it will not fall back to FTS.")
+            }
+            await coordinator.prepareSemanticSearchForCLI()
+        }
         let searchResults = try await coordinator.search(query: searchQuery, rerank: request.rerank)
 
         try? await coordinator.recordMetricEvent(
@@ -325,6 +331,7 @@ public actor RetraceCLIService {
                 "source": "cli",
                 "resultCount": searchResults.results.count,
                 "hasFilters": request.filterCount > 0,
+                "retrievalMode": request.retrievalMode.rawValue,
                 "rerankRequested": request.rerank
             ]
         )
@@ -347,6 +354,7 @@ public actor RetraceCLIService {
         return CLISearchOutput(
             query: CLISearchQueryOutput(
                 text: request.queryText,
+                retrievalMode: request.retrievalMode,
                 exact: request.exact,
                 limit: request.limit,
                 rerank: request.rerank,
@@ -567,6 +575,7 @@ public actor RetraceCLIService {
                 usage: "retrace <command> [options]",
                 notes: [
                     "All commands emit JSON.",
+                    "Search candidate sources: --retrieval hybrid|fts|semantic. Hybrid is the default; FTS enforces keyword AND/OR and semantic matches meaning.",
                     "Start with `retrace help guide` for task routing, search strategy, and recovery when results miss.",
                     "Use `retrace <command> --help` or `retrace help <command>` for command-specific details."
                 ],
@@ -617,7 +626,7 @@ public actor RetraceCLIService {
                 usage: "retrace search <query...> [filters]",
                 notes: [
                     "Start with distinctive remembered words, a topic, or a short description. Try shorter queries and alternate wording before adding every remembered detail.",
-                    "Use --exact for remembered wording. Meaning-based retrieval depends on enabled Smarter Search and indexed coverage; --exact is useful for text, not as a visual-search strategy.",
+                    "Use --retrieval fts --exact for strict remembered wording. Separate terms use AND; uppercase OR requests alternatives. Meaning-based retrieval depends on enabled Smarter Search and indexed coverage; --exact is useful for text, not as a visual-search strategy.",
                     "Narrow with --range, --app, --url, and --window when those clues are known. Use apps list to discover app identifiers and search --help for available filters.",
                     "Ask for an approximate date/time, which app/site, a URL/domain, or part of the window/conversation title if initial results are weak. Add clues incrementally; remove uncertain filters if they eliminate results.",
                     "Read extract text or extract urls for a candidate, then inspect neighboring frames with around. A sidebar entry or background window can mention a topic while the active URL belongs to something else; verify the actual content before returning a link.",
@@ -637,6 +646,7 @@ public actor RetraceCLIService {
                 summary: "Retrieve a remembered scene without treating text ranking as visual verification.",
                 usage: "retrace search <scene-description> --rerank off [filters]",
                 notes: [
+                    "Select --retrieval semantic for meaning-only candidates or hybrid (default) to include FTS. Use --retrieval fts only when looking for visible words or phrases.",
                     "Describe visible objects, actions, setting, or colors. Try a few concise variants; visible captions or nearby text can provide a separate text-search route.",
                     "Compare --rerank off with the default order. Ettin reranks OCR and titles, not screenshot pixels, and may move useful image matches lower. --rerank off preserves hybrid retrieval order; it does not force an image-only search or enable Smarter Search.",
                     "Ask when the scene appeared and in which app, site, or window. A date/time clue can be more useful than increasingly elaborate descriptions. Use jump and around to inspect the known time neighborhood.",
@@ -690,8 +700,10 @@ public actor RetraceCLIService {
             return CLIHelpOutput(
                 topicPath: topic,
                 summary: "Content-first retrieval across OCR, titles, URLs, comments, and tags.",
-                usage: "retrace search <query...> [--rerank on|off] [filters]",
+                usage: "retrace search <query...> [--retrieval hybrid|fts|semantic] [--rerank on|off] [filters]",
                 notes: [
+                    "FTS uses AND between separate terms. Unquoted uppercase AND and OR are operators; AND binds more tightly than OR. Quoted operators are literal. Exclusions apply to every OR branch. Parentheses are not supported.",
+                    "Use --retrieval fts for strict words/phrases, semantic for meaning alone, or hybrid (default) for both. Boolean operators constrain only FTS; semantic matches need not contain the words or phrase. --exact quotes the whole query; use it with --retrieval fts for strict phrase-only results.",
                     "Text reranking defaults to on for Relevance order, using the configured, enabled Ettin 68M model. Unavailable models keep retrieval order.",
                     "Ettin scores OCR and titles, not screenshot pixels. Text reranking can deprioritize strong image matches; compare --rerank off for visual descriptions.",
                     "--rerank changes only this command, not app settings or Smarter Search opt-in. query.rerank reports the requested setting, not proof that inference ran.",
@@ -701,7 +713,9 @@ public actor RetraceCLIService {
                 examples: [
                     "retrace search \"form 5472\" --range 2024-01-01..2024-12-31",
                     "retrace search 'verification code' --url openai.com --window login",
-                    "retrace search 'blue bicycle' --rerank off"
+                    "retrace search 'blue bicycle' --retrieval semantic --rerank off",
+                    "retrace search 'cobalt amber OR violet' --retrieval fts",
+                    "retrace search 'exact phrase' --exact --retrieval fts"
                 ]
             )
         case ["jump"]:
@@ -2922,6 +2936,7 @@ public actor RetraceCLIService {
 
         return CLIDeeplinkSearchState(
             queryText: normalizedSearchText(request.queryText, exact: request.exact),
+            retrievalMode: request.retrievalMode,
             appBundleIDs: appBundleIDs,
             appFilterMode: appFilterMode,
             tagIDs: tagIDs,
@@ -3070,6 +3085,7 @@ public actor RetraceCLIService {
 
     private func searchOptionHelp(includeLimit: Bool) -> [CLIHelpOptionOutput] {
         var options: [CLIHelpOptionOutput] = [
+            CLIHelpOptionOutput(flag: "--retrieval", valueName: "hybrid|fts|semantic", description: "Candidate source (default: hybrid). FTS enforces keyword Boolean matching; semantic uses meaning only and requires enabled Smarter Search."),
             CLIHelpOptionOutput(flag: "--exact", description: "Treat the query as an exact phrase if it is not already quoted."),
             CLIHelpOptionOutput(flag: "--app", valueName: "bundle-or-name", repeatable: true, description: "Include matching apps."),
             CLIHelpOptionOutput(flag: "--not-app", valueName: "bundle-or-name", repeatable: true, description: "Exclude matching apps. `open --query` does not allow mixing this with `--app`."),
@@ -3267,7 +3283,7 @@ public actor RetraceCLIService {
     }
 
     private func recordCLICommandMetric(command: String, payload: [String: Any]) async throws {
-        let safeKeys: Set<String> = ["source", "key", "changed", "entryCount", "resultCount", "limit", "offset", "filterCount", "rerankRequested", "hasWebsiteFilter", "hasQueueStats", "hasEncodingStats", "frameID", "byteCount"]
+        let safeKeys: Set<String> = ["source", "key", "changed", "entryCount", "resultCount", "limit", "offset", "filterCount", "rerankRequested", "retrievalMode", "hasWebsiteFilter", "hasQueueStats", "hasEncodingStats", "frameID", "byteCount"]
         let safePayload = payload.filter { safeKeys.contains($0.key) }
         let metadata = Self.metricMetadata(safePayload.merging(["command": command]) { _, new in new })
         if isInitialized {

@@ -564,6 +564,7 @@ public actor SemanticSearchService: SemanticSearchProtocol {
                 case .phrase, .ignoredShellOption:
                     return token.text
                 case .term:
+                    if token.text == "AND" || token.text == "OR" { return nil }
                     let lowered = token.text.lowercased()
                     if ["app:", "after:", "before:"].contains(where: { lowered.hasPrefix($0) && lowered.count > $0.count }) {
                         return nil

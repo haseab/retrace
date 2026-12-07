@@ -849,3 +849,5 @@ Filter reloads coalesce and reject superseded results. URL/title actions use quo
 through the advanced metadata filter path and existing timeline-filter daily metrics.
 Quick-filter shortcuts defer to focused text editors and are consumed by the timeline
 panel before native key-equivalent handling.
+
+The search filter bar exposes Hybrid, Keywords (FTS), and Semantic candidate selection separately from order and text reranking. SearchViewModel caches the selection, propagates it through pagination/deeplinks, and records search_retrieval_mode_changed.

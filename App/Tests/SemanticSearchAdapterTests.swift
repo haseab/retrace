@@ -238,6 +238,69 @@ final class SemanticSearchAdapterTests: XCTestCase {
         XCTAssertEqual(reranker.seenDocuments.count, 2, "An empty semantic arm still reranks the keyword candidates")
     }
 
+    func testKeywordBooleanQueriesUseANDByDefaultAndExplicitOR() async throws {
+        let both = try await insertFrame(text: "cobalt amber notes")
+        let first = try await insertFrame(text: "cobalt notes")
+        let second = try await insertFrame(text: "amber notes")
+        let alternative = try await insertFrame(text: "violet notes")
+        let phrase = try await insertFrame(text: "cobalt amber draft")
+        for mode in [SearchMode.all, .relevant] {
+            for (query, expected) in [
+                ("cobalt amber", Set([both, phrase])),
+                ("cobalt AND amber", Set([both, phrase])),
+                ("cobalt OR amber", Set([both, first, second, phrase])),
+                ("cobalt amber OR violet", Set([both, phrase, alternative])),
+                ("cobalt OR amber violet", Set([both, first, phrase])),
+                (#""cobalt amber" OR violet -draft"#, Set([both, alternative])),
+                (#"cobalt AND "amber notes""#, Set([both]))
+            ] {
+                let result = try await search(query, mode: mode)
+                XCTAssertEqual(Set(result.results.map { $0.id.value }), expected, "\(query), \(mode)")
+            }
+        }
+    }
+
+    func testQuotedOperatorsAreLiteralAndMalformedOperatorsAreRejected() async throws {
+        let literal = try await insertFrame(text: "cobalt OR amber")
+        _ = try await insertFrame(text: "cobalt amber")
+        let result = try await search(#""cobalt OR amber""#, mode: .all)
+        XCTAssertEqual(result.results.map { $0.id.value }, [literal])
+        for query in ["OR cobalt", "cobalt OR", "cobalt AND", "cobalt OR OR amber", "cobalt AND OR amber"] {
+            do {
+                _ = try await search(query, mode: .all)
+                XCTFail("Expected invalid query: \(query)")
+            } catch SearchError.invalidQuery { }
+        }
+    }
+
+    func testRetrievalModesSeparateFTSFromMeaningAndHybridCombinesBoth() async throws {
+        let keyword = try await insertFrame(text: "cobalt amber notes")
+        let meaning = try await insertFrame(text: "A sunset painted warm colors over the ocean")
+        semantic.matches = [SemanticMatch(frameID: meaning, score: 10, cosine: 0.95)]
+        for mode in [SearchMode.all, .relevant] {
+            let fts = try await adapter.search(query: SearchQuery(text: "cobalt amber", mode: mode, retrievalMode: .fts))
+            XCTAssertEqual(fts.results.map { $0.id.value }, [keyword])
+            let meaningOnly = try await adapter.search(query: SearchQuery(text: "cobalt amber", mode: mode, retrievalMode: .semantic))
+            XCTAssertEqual(meaningOnly.results.map { $0.id.value }, [meaning])
+            let hybrid = try await adapter.search(query: SearchQuery(text: "cobalt amber", mode: mode, retrievalMode: .hybrid))
+            XCTAssertEqual(Set(hybrid.results.map { $0.id.value }), Set([keyword, meaning]))
+        }
+    }
+
+    func testFTSModeNeverCallsSemanticProviderAndPureSemanticNeverFallsBackToFTS() async throws {
+        _ = try await insertFrame(text: "cobalt amber")
+        let fts = try await adapter.search(query: SearchQuery(text: "cobalt", retrievalMode: .fts))
+        XCTAssertEqual(fts.results.count, 1)
+        XCTAssertEqual(semantic.callCount, 0)
+        let meaning = try await adapter.search(query: SearchQuery(text: "cobalt", retrievalMode: .semantic))
+        XCTAssertTrue(meaning.results.isEmpty)
+        await adapter.setSemanticSearch(nil)
+        do {
+            _ = try await adapter.search(query: SearchQuery(text: "cobalt", retrievalMode: .semantic))
+            XCTFail("Unavailable semantic provider must not fall back to FTS")
+        } catch SearchError.indexNotReady { }
+    }
+
     /// A frame in its own app segment, with indexed OCR text, an hour after the previous one.
     private func insertFrame(text: String, app: String = "com.test.browser", window: String? = nil) async throws -> Int64 {
         frameCount += 1

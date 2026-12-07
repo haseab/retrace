@@ -30,6 +30,12 @@ public struct QueryParser: QueryParserProtocol {
         // Tokenize preserving quotes
         let tokens = tokenizer.tokenize(rawQuery)
 
+        let contentTokens = tokens.filter { token in
+            guard token.kind == .term else { return true }
+            return !["app:", "after:", "before:"].contains { token.text.lowercased().hasPrefix($0) }
+        }
+        _ = try BooleanSearchQuery(tokens: contentTokens)
+
         for token in tokens {
             switch token.kind {
             case .ignoredShellOption:
@@ -44,6 +50,7 @@ public struct QueryParser: QueryParserProtocol {
                     phrases.append(phrase)
                 }
             case .term:
+                if token.text == "AND" || token.text == "OR" { continue }
                 let tokenText = token.text
                 if tokenText.lowercased().hasPrefix("app:") {
                     // App filter
@@ -80,6 +87,7 @@ public struct QueryParser: QueryParserProtocol {
 
         return ParsedQuery(
             searchTerms: searchTerms,
+            rawQuery: contentTokens.map(\.rawValue).joined(separator: " "),
             phrases: phrases,
             excludedTerms: excludedTerms,
             appFilter: appFilter,
@@ -177,6 +185,10 @@ extension ParsedQuery {
         for phrase in phrases {
             let escaped = QueryTokenizer.sanitizeFTSTerm(phrase)
             parts.append("\"\(escaped)\"")
+        }
+
+        if let rawQuery, let boolean = try? BooleanSearchQuery(rawQuery) {
+            parts = [boolean.includeFTSQuery { QueryTokenizer.sanitizeFTSTerm($0) + "*" }]
         }
 
         // Excluded terms

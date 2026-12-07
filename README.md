@@ -323,6 +323,26 @@ background indexing. Image export requires the app to be running. Relative expor
 paths resolve from your terminal's current directory; existing files require
 `--overwrite`.
 
+Select candidate sources with `--retrieval hybrid|fts|semantic` (default: hybrid).
+The search overlay offers the same Hybrid, Keywords, and Semantic choices.
+FTS requires all separate terms by default; unquoted uppercase `AND` is explicit
+intersection and `OR` is union. AND binds more tightly than OR. Quoted phrases,
+including quoted operator words, stay literal; exclusions apply to every branch.
+Parentheses are not supported. For example:
+
+```bash
+retrace search 'cobalt amber OR violet' --retrieval fts
+retrace search 'exact phrase' --exact --retrieval fts
+retrace search 'red umbrella in a park' --retrieval semantic --rerank off
+```
+
+Boolean requirements apply to FTS, while semantic candidates match meaning and
+need not contain the query words or phrase. Semantic-only mode never falls back
+to FTS and requires Smarter Search enabled and an available index/model. Retrieval
+choices do not enable Smarter Search or download a model. FTS-only commands skip
+semantic model preparation. Hybrid retains the existing FTS fallback when Smarter
+Search is disabled. Reranking is independent of candidate selection.
+
 Use `retrace search "blue bicycle" --rerank off` to keep hybrid retrieval order,
 or `--rerank on` (the default) to request the configured, enabled Ettin text reranker.
 Ettin scores OCR and window titles, not screenshot pixels. It can therefore move

@@ -3977,7 +3977,8 @@ public actor AppCoordinator {
     /// Records, for every first page searched with semantic search able to run, how many results came from
     /// meaning alone (zero included, so the share of searches it helped can be worked out).
     private nonisolated func recordSemanticSearchMetricIfNeeded(for results: SearchResults) {
-        guard results.query.cursor == nil, results.query.offset == 0,
+        guard results.query.retrievalMode != .fts,
+              results.query.cursor == nil, results.query.offset == 0,
               ServiceContainer.isSemanticSearchUsable else { return }
         let semanticOnly = results.results.filter(\.isSemanticOnly).count
         let fields: [String: Any] = [

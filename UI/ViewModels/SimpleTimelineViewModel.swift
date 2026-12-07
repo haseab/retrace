@@ -9497,6 +9497,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         searchViewModel.browserUrlFilterMode =
             (state.browserURLTerms.isEmpty && !state.browserURLExcludedTerms.isEmpty) ? .exclude : .include
 
+        searchViewModel.retrievalMode = state.retrievalMode ?? .hybrid
         switch state.sort {
         case .relevance:
             searchViewModel.searchMode = .relevant
