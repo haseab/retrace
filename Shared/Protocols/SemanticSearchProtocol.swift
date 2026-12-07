@@ -245,7 +245,7 @@ extension FrameImageProviding {
     public func discardCachedFrames() {}
 }
 
-/// A frame whose meaning stands out for a query.
+/// A frame scored by meaning. Retrieval may apply a cutoff; scoped ordering does not.
 public struct SemanticMatch: Sendable, Equatable {
     public let frameID: Int64
     /// How far this frame stands out among all frames for this query, in standard deviations.
@@ -268,6 +268,12 @@ public protocol SemanticSearchProtocol: Sendable {
     /// Frames whose meaning stands out for `query`, best first. Empty when semantic search is off,
     /// the model is missing, or nothing stands out. Never throws: keyword search must keep working.
     func matches(for query: String, limit: Int) async -> [SemanticMatch]
+}
+
+/// Orders an explicit set of eligible frames without a similarity cutoff or global top-K truncation.
+/// Missing or stale vectors are omitted from the scores; callers retain those frames as an unranked tail.
+public protocol ScopedSemanticRanking: SemanticSearchProtocol {
+    func rank(for query: String, frameIDs: Set<Int64>) async -> [SemanticMatch]
 }
 
 /// Progress of the embedding index, for Settings.

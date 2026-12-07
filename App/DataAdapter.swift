@@ -1708,6 +1708,9 @@ public actor DataAdapter {
     /// held back by more than `semanticDeadline` (longer only when there are none to show).
     /// Optional text reranking adds its bounded helper request after retrieval.
     public func search(query: SearchQuery, rerank: Bool = true) async throws -> SearchResults {
+        if let meaning = query.semanticRankQuery {
+            return try await semanticallyOrderedKeywordSearch(query: query, meaning: meaning)
+        }
         let results = try await hybridSearch(query: query)
         guard rerank else { return results }
         let began = Date()
@@ -1719,6 +1722,7 @@ public actor DataAdapter {
 
     /// UI refinement is separate from retrieval so first results never await the decision model.
     public func refineSearchResults(_ results: SearchResults, timeout: Duration = .seconds(135)) async -> SearchResults {
+        guard results.query.semanticRankQuery == nil else { return results }
         let began = Date()
         let task = Task { await self.rerankHybridResults(results.results, query: results.query) }
         // Initial results are already visible. The helper allows 120 seconds to start plus
@@ -1732,6 +1736,72 @@ public actor DataAdapter {
         }
         return SearchResults(query: results.query, results: ranked,
             searchTimeMs: results.searchTimeMs + Int(Date().timeIntervalSince(began) * 1000), nextCursor: results.nextCursor)
+    }
+
+    /// FTS determines membership across every page and source. Meaning only determines order.
+    /// Recomputing on pagination deliberately revalidates current FTS eligibility and vector revisions.
+    private func semanticallyOrderedKeywordSearch(query: SearchQuery, meaning: String) async throws -> SearchResults {
+        guard query.retrievalMode == .fts, query.mode == .relevant,
+              !meaning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw SearchError.invalidQuery(reason: "Semantic ranking requires FTS retrieval, relevance order, and a nonempty meaning query.")
+        }
+        guard let ranker = semanticSearch as? any ScopedSemanticRanking else { throw SearchError.indexNotReady }
+        let began = Date()
+        var outcome = "failed"
+        var candidateCount = 0
+        var scoredCount = 0
+        defer {
+            let ms = Int(Date().timeIntervalSince(began) * 1000)
+            Log.recordLatency("search.semantic.rank_fts_ms", valueMs: Double(ms), category: .search,
+                              summaryEvery: 10, warningThresholdMs: 1000)
+            let metadata = "{\"outcome\":\"\(Task.isCancelled ? "cancelled" : outcome)\",\"candidates\":\(candidateCount),\"scored\":\(scoredCount),\"ms\":\(ms)}"
+            Task { [database] in try? await database.recordMetricEvent(metricType: .searchSemanticRanking, metadata: metadata) }
+        }
+        var candidates: [SearchResult] = []
+        var seen: Set<String> = []
+        var cursor: SearchPageCursor?
+        repeat {
+            try Task.checkCancellation()
+            let page = try await keywordSearch(query: SearchQuery(
+                text: query.text, filters: query.filters, limit: 500, cursor: cursor,
+                mode: .all, sortOrder: .newestFirst, retrievalMode: .fts
+            ))
+            for result in page.results {
+                let key = "\(result.source.rawValue):\(result.id.value)"
+                if seen.insert(key).inserted { candidates.append(result) }
+            }
+            let next = page.nextCursor
+            if let next, next == cursor { throw SearchError.invalidQuery(reason: "FTS pagination did not advance.") }
+            cursor = next
+        } while cursor != nil
+        candidateCount = candidates.count
+        let frameIDs = Set(candidates.filter { $0.source == .native }.map(\.id.value))
+        let scores = await ranker.rank(for: meaning, frameIDs: frameIDs)
+        try Task.checkCancellation()
+        var positions: [Int64: Int] = [:]
+        var semanticScores: [Int64: Double] = [:]
+        for score in scores where frameIDs.contains(score.frameID) && positions[score.frameID] == nil {
+            positions[score.frameID] = positions.count
+            semanticScores[score.frameID] = score.score
+        }
+        scoredCount = positions.count
+        let ordered = candidates.enumerated().sorted { lhs, rhs in
+            let a = lhs.element.source == .native ? positions[lhs.element.id.value] : nil
+            let b = rhs.element.source == .native ? positions[rhs.element.id.value] : nil
+            if a != b { return (a ?? Int.max) < (b ?? Int.max) }
+            return lhs.offset < rhs.offset
+        }.map { row -> SearchResult in
+            let result = row.element
+            guard result.source == .native, let score = semanticScores[result.id.value] else { return result }
+            return result.withSemanticScore(score, relevanceScore: result.relevanceScore)
+        }
+        let offset = min(ordered.count, max(0, query.cursor?.semanticRankOffset ?? query.offset))
+        let page = Array(ordered.dropFirst(offset).prefix(max(0, query.limit)))
+        let end = offset + page.count
+        outcome = ordered.isEmpty ? "no_results" : (scoredCount == 0 ? "unranked" : "succeeded")
+        return SearchResults(query: query, results: page,
+            searchTimeMs: Int(Date().timeIntervalSince(began) * 1000),
+            nextCursor: end < ordered.count && !page.isEmpty ? SearchPageCursor(semanticRankOffset: end) : nil)
     }
 
     private func hybridSearch(query: SearchQuery) async throws -> SearchResults {
@@ -1960,6 +2030,7 @@ public actor DataAdapter {
     /// The model sees a screenshot only when its pixels are final, the rule the image embeddings follow: a frame
     /// whose redaction has not been burned into the video yet is not looked at, and stays as an unchecked result.
     private func semanticCheckPlan(for results: SearchResults) async -> SemanticCheckPlan? {
+        guard results.query.semanticRankQuery == nil else { return nil }
         let query = results.query.text
         let checkable = results.results.filter { SemanticCheckSettings.judges($0, in: query) }
             .prefix(SemanticCheckSettings.depth)

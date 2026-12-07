@@ -3,6 +3,20 @@ import XCTest
 import Shared
 
 final class CLIArgumentParserTests: XCTestCase {
+    func testSemanticRankingIsASeparateQueryOverFTSResults() throws {
+        let parser = CLIArgumentParser()
+        // This must become valid without changing the FTS query or its filters.
+        guard case .search(let request) = try parser.parse(arguments: ["search", "invoice subscription", "--retrieval", "fts", "--semantic-rank", "charged twice", "--window", "Billing"]) else { return XCTFail("Expected search") }
+        XCTAssertEqual(request.queryText, "invoice subscription")
+        XCTAssertEqual(request.semanticRankQuery, "charged twice")
+        XCTAssertEqual(request.includeWindowTerms, ["Billing"])
+        for extra in [["--retrieval", "hybrid"], ["--retrieval", "semantic"], ["--sort", "newest"], ["--sort", "oldest"], ["--semantic-rank", "again"]] {
+            XCTAssertThrowsError(try parser.parse(arguments: ["search", "invoice", "--retrieval", "fts", "--semantic-rank", "charged twice"] + extra))
+        }
+        XCTAssertThrowsError(try parser.parse(arguments: ["search", "invoice", "--retrieval", "fts", "--semantic-rank", " "]))
+        XCTAssertThrowsError(try parser.parse(arguments: ["search", "invoice", "--retrieval", "fts", "--semantic-rank"]))
+    }
+
     func testSearchRetrievalModeDefaultsAndExplicitChoices() throws {
         let parser = CLIArgumentParser()
         for (arguments, expected) in [

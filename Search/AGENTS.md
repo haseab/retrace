@@ -58,6 +58,7 @@ Search/
 
 ### 3. `SemanticSearchProtocol` (from `Shared/Protocols/SemanticSearchProtocol.swift`)
 - `matches(for:limit:)`: frames whose meaning stands out for a query, best first
+- `ScopedSemanticRanking.rank(for:frameIDs:)`: score only eligible frames without a cutoff; the caller retains frames without vectors
 - Never throws and returns nothing when semantic search is off or the model is missing, so keyword search keeps working
 - Implemented by `SemanticSearchService`
 

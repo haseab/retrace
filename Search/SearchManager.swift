@@ -53,6 +53,7 @@ public actor SearchManager: SearchProtocol {
             throw SearchError.indexNotReady
         }
 
+        guard query.semanticRankQuery == nil else { throw SearchError.indexNotReady }
         let startTime = Date()
 
         // Validate query

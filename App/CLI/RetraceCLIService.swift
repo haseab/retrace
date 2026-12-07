@@ -294,14 +294,15 @@ public actor RetraceCLIService {
             offset: 0,
             mode: sortConfiguration.mode,
             sortOrder: sortConfiguration.sortOrder,
-            retrievalMode: request.retrievalMode
+            retrievalMode: request.retrievalMode,
+            semanticRankQuery: request.semanticRankQuery
         )
 
         // Unlike the UI, a terminal command has no search-open event to warm the model.
         // Await preparation so the first command can include meaning matches.
-        if request.retrievalMode != .fts {
-            guard request.retrievalMode != .semantic || coordinator.isSemanticSearchEnabled else {
-                throw CLIError.usage("Semantic retrieval requires Smarter Search enabled in Settings; it will not fall back to FTS.")
+        if request.retrievalMode != .fts || request.semanticRankQuery != nil {
+            guard (request.retrievalMode != .semantic && request.semanticRankQuery == nil) || coordinator.isSemanticSearchEnabled else {
+                throw CLIError.usage("Semantic retrieval and ranking require Smarter Search enabled in Settings.")
             }
             await coordinator.prepareSemanticSearchForCLI()
         }
@@ -354,6 +355,7 @@ public actor RetraceCLIService {
         return CLISearchOutput(
             query: CLISearchQueryOutput(
                 text: request.queryText,
+                semanticRankQuery: request.semanticRankQuery,
                 retrievalMode: request.retrievalMode,
                 exact: request.exact,
                 limit: request.limit,
@@ -715,7 +717,8 @@ public actor RetraceCLIService {
                     "retrace search 'verification code' --url openai.com --window login",
                     "retrace search 'blue bicycle' --retrieval semantic --rerank off",
                     "retrace search 'cobalt amber OR violet' --retrieval fts",
-                    "retrace search 'exact phrase' --exact --retrieval fts"
+                    "retrace search 'exact phrase' --exact --retrieval fts",
+                    "retrace search 'invoice subscription' --retrieval fts --semantic-rank 'charged twice'"
                 ]
             )
         case ["jump"]:
@@ -1831,6 +1834,7 @@ public actor RetraceCLIService {
                 snippet: result.snippet,
                 matchedText: result.matchedText,
                 relevanceScore: result.relevanceScore,
+                semanticScore: result.semanticScore,
                 segmentID: result.segmentID.value,
                 videoID: result.videoID.value,
                 frameIndex: result.frameIndex,
@@ -3103,6 +3107,7 @@ public actor RetraceCLIService {
         ]
 
         if includeLimit {
+            options.append(CLIHelpOptionOutput(flag: "--semantic-rank", valueName: "description", description: "With --retrieval fts and relevance sort: order the complete filtered FTS set by this separate meaning query before --limit. No similarity cutoff. Frames without vectors (including Rewind history) stay at the end in date order. semanticScore identifies scored results; if inference is unavailable, the original date order is retained. Requires Smarter Search. Overrides Ettin reranking; a broad FTS set costs more time and memory."))
             options.append(CLIHelpOptionOutput(flag: "--rerank", valueName: "on|off", description: "Request Ettin text reranking (default: on). Text scores can deprioritize strong image matches; off preserves hybrid retrieval order."))
             options.append(CLIHelpOptionOutput(flag: "--limit", valueName: "n", description: "Limit returned results."))
         }

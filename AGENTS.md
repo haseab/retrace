@@ -114,7 +114,7 @@ retrace/
 │       ├── ProcessingProtocol.swift
 │       ├── SearchProtocol.swift
 │       ├── TextReranking.swift    # Local raw-score text reranking protocol and settings
-│       ├── SemanticSearchProtocol.swift # Semantic search settings, EmbeddingStoreProtocol, SemanticMatch, index status
+│       ├── SemanticSearchProtocol.swift # Semantic search settings, EmbeddingStoreProtocol, ScopedSemanticRanking, SemanticMatch, index status
 │       └── MigrationProtocol.swift
 │
 ├── Database/                    # SQLite + FTS5 storage

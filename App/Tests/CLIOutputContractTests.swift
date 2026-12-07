@@ -13,6 +13,21 @@ final class CLIOutputContractTests: XCTestCase {
         XCTAssertEqual(decoded.retrievalMode, .hybrid)
     }
 
+    func testLayeredQueryAndCursorSurviveJSONAndLegacyPayloadStillDecodes() throws {
+        let query = SearchQuery(text: "invoice subscription", cursor: SearchPageCursor(semanticRankOffset: 20),
+            mode: .relevant, retrievalMode: .fts, semanticRankQuery: "charged twice")
+        let encoded = try JSONEncoder().encode(query)
+        let decoded = try JSONDecoder().decode(SearchQuery.self, from: encoded)
+        XCTAssertEqual(decoded.semanticRankQuery, "charged twice")
+        XCTAssertEqual(decoded.cursor?.semanticRankOffset, 20)
+        var legacy = try jsonObject(from: encoded)
+        legacy.removeValue(forKey: "semanticRankQuery")
+        legacy["cursor"] = ["native": ["timestamp": 1, "frameID": 2]]
+        let old = try JSONDecoder().decode(SearchQuery.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(old.semanticRankQuery)
+        XCTAssertNil(old.cursor?.semanticRankOffset)
+    }
+
     func testSearchHandoffPreservesModeAndLegacyPayloadDefaultsToHybrid() throws {
         let state = CLIDeeplinkSearchState(queryText: "cobalt", retrievalMode: .fts)
         let url = try XCTUnwrap(CLIDeeplinkBuilder.searchURL(state: state))

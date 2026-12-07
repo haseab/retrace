@@ -80,6 +80,7 @@ public struct CLIArgumentParser {
     private func parseSearch(arguments: [String]) throws -> CLISearchRequest {
         var cursor = ArgumentCursor(arguments: arguments)
 
+        var semanticRankQuery: String?
         var rerank = true
         var exact = false
         var retrievalMode: SearchRetrievalMode = .hybrid
@@ -100,6 +101,13 @@ public struct CLIArgumentParser {
 
         while let argument = cursor.next() {
             switch argument {
+            case "--semantic-rank":
+                guard semanticRankQuery == nil else { throw CLIError.usage("Use --semantic-rank once.") }
+                let value = try cursor.requireValue(for: argument)
+                guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw CLIError.invalidValue(option: argument, value: value)
+                }
+                semanticRankQuery = value
             case "--rerank":
                 let value = try cursor.requireValue(for: argument)
                 switch value {
@@ -165,8 +173,12 @@ public struct CLIArgumentParser {
             throw CLIError.tooManyRanges(maximum: Self.maxSearchRanges)
         }
 
+        if semanticRankQuery != nil && (retrievalMode != .fts || sort != .relevance) {
+            throw CLIError.usage("--semantic-rank requires --retrieval fts and --sort relevance (the default).")
+        }
         return CLISearchRequest(
             queryText: queryTerms.joined(separator: " "),
+            semanticRankQuery: semanticRankQuery,
             retrievalMode: retrievalMode,
             exact: exact,
             includeApps: deduplicated(includeApps),

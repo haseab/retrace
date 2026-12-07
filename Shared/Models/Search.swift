@@ -36,10 +36,13 @@ public struct SearchSourceCursor: Codable, Sendable, Equatable {
 public struct SearchPageCursor: Codable, Sendable, Equatable {
     public let native: SearchSourceCursor?
     public let rewind: SearchSourceCursor?
+    /// Offset into the complete FTS set after semantic ordering.
+    public let semanticRankOffset: Int?
 
-    public init(native: SearchSourceCursor? = nil, rewind: SearchSourceCursor? = nil) {
+    public init(native: SearchSourceCursor? = nil, rewind: SearchSourceCursor? = nil, semanticRankOffset: Int? = nil) {
         self.native = native
         self.rewind = rewind
+        self.semanticRankOffset = semanticRankOffset
     }
 }
 
@@ -53,6 +56,8 @@ public struct SearchQuery: Codable, Sendable {
     public let mode: SearchMode
     public let sortOrder: SearchSortOrder
     public let retrievalMode: SearchRetrievalMode
+    /// A separate meaning query that orders the complete filtered FTS set without removing results.
+    public let semanticRankQuery: String?
 
     public init(
         text: String,
@@ -62,7 +67,8 @@ public struct SearchQuery: Codable, Sendable {
         cursor: SearchPageCursor? = nil,
         mode: SearchMode = .all,
         sortOrder: SearchSortOrder = .newestFirst,
-        retrievalMode: SearchRetrievalMode = .hybrid
+        retrievalMode: SearchRetrievalMode = .hybrid,
+        semanticRankQuery: String? = nil
     ) {
         self.text = text
         self.filters = filters
@@ -72,9 +78,10 @@ public struct SearchQuery: Codable, Sendable {
         self.mode = mode
         self.sortOrder = sortOrder
         self.retrievalMode = retrievalMode
+        self.semanticRankQuery = semanticRankQuery
     }
     private enum CodingKeys: String, CodingKey {
-        case text, filters, limit, offset, cursor, mode, sortOrder, retrievalMode
+        case text, filters, limit, offset, cursor, mode, sortOrder, retrievalMode, semanticRankQuery
     }
 
     public init(from decoder: Decoder) throws {
@@ -87,7 +94,8 @@ public struct SearchQuery: Codable, Sendable {
             cursor: try values.decodeIfPresent(SearchPageCursor.self, forKey: .cursor),
             mode: try values.decode(SearchMode.self, forKey: .mode),
             sortOrder: try values.decode(SearchSortOrder.self, forKey: .sortOrder),
-            retrievalMode: try values.decodeIfPresent(SearchRetrievalMode.self, forKey: .retrievalMode) ?? .hybrid
+            retrievalMode: try values.decodeIfPresent(SearchRetrievalMode.self, forKey: .retrievalMode) ?? .hybrid,
+            semanticRankQuery: try values.decodeIfPresent(String.self, forKey: .semanticRankQuery)
         )
     }
 }

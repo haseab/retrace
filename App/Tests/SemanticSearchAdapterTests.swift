@@ -24,12 +24,19 @@ final class SemanticSearchAdapterTests: XCTestCase {
     }
 
     /// Returns the matches it was given (after `delay`, if set) and counts how often it was asked.
-    private final class FixedSemanticSearch: SemanticSearchProtocol, @unchecked Sendable {
+    private final class FixedSemanticSearch: ScopedSemanticRanking, @unchecked Sendable {
         private let lock = NSLock()
         private var fixedMatches: [SemanticMatch] = []
         private var answerDelay: Duration?
         private var calls = 0
         private var limits: [Int] = []
+
+        private var scope: Set<Int64> = []
+        var lastScope: Set<Int64> { lock.withLock { scope } }
+        func rank(for query: String, frameIDs: Set<Int64>) async -> [SemanticMatch] {
+            lock.withLock { scope = frameIDs }
+            return matches.filter { frameIDs.contains($0.frameID) }
+        }
 
         var matches: [SemanticMatch] {
             get { lock.withLock { fixedMatches } }
@@ -271,6 +278,65 @@ final class SemanticSearchAdapterTests: XCTestCase {
                 XCTFail("Expected invalid query: \(query)")
             } catch SearchError.invalidQuery { }
         }
+    }
+
+    func testSemanticRankingPreservesFTSMembershipAndPagesTheCompleteOrderedSet() async throws {
+        let oldest = try await insertFrame(text: "invoice subscription charged twice")
+        let lowScore = try await insertFrame(text: "invoice subscription normal renewal")
+        let noVector = try await insertFrame(text: "invoice subscription refund receipt")
+        let outside = try await insertFrame(text: "charged twice without an invoice")
+        let wrongApp = try await insertFrame(text: "invoice subscription charged twice", app: "com.example.excluded")
+        semantic.matches = [
+            SemanticMatch(frameID: outside, score: 100, cosine: 0.99),
+            SemanticMatch(frameID: wrongApp, score: 90, cosine: 0.98),
+            SemanticMatch(frameID: oldest, score: 1, cosine: 0.4),
+            SemanticMatch(frameID: lowScore, score: -9, cosine: -0.5)
+        ]
+        let reranker = TestReranker()
+        await adapter.setTextReranker(reranker, isEnabled: { true })
+        let filters = SearchFilters(appBundleIDs: ["com.test.browser"])
+        let first = try await adapter.search(query: SearchQuery(text: "invoice subscription", filters: filters,
+            limit: 1, mode: .relevant, retrievalMode: .fts, semanticRankQuery: "charged twice"))
+        XCTAssertEqual(first.results.map(\.id.value), [oldest], "Rank before applying the requested limit")
+        XCTAssertEqual(semantic.lastScope, Set([oldest, lowScore, noVector]))
+        XCTAssertEqual(first.results.first?.semanticScore, 1)
+        XCTAssertEqual(RetraceCLIService.normalizedSearchResults(first.results, limit: 1).first?.semanticScore, 1)
+        let refined = await adapter.refineSearchResults(first)
+        XCTAssertEqual(refined.results.map(\.id), first.results.map(\.id))
+        XCTAssertTrue(reranker.seenDocuments.isEmpty)
+        let second = try await adapter.search(query: SearchQuery(text: "invoice subscription", filters: filters,
+            limit: 1, cursor: first.nextCursor, mode: .relevant, retrievalMode: .fts, semanticRankQuery: "charged twice"))
+        XCTAssertEqual(second.results.map(\.id.value), [lowScore], "No similarity cutoff")
+        let last = try await adapter.search(query: SearchQuery(text: "invoice subscription", filters: filters,
+            limit: 1, cursor: second.nextCursor, mode: .relevant, retrievalMode: .fts, semanticRankQuery: "charged twice"))
+        XCTAssertEqual(last.results.map(\.id.value), [noVector], "Missing vectors do not remove FTS results")
+        XCTAssertNil(last.nextCursor)
+        XCTAssertNil(last.results.first?.semanticScore)
+        XCTAssertNil(RetraceCLIService.normalizedSearchResults(last.results, limit: 1).first?.semanticScore)
+    }
+
+    func testSemanticRankingLooksBeyondTheFirstFTSBatch() async throws {
+        let oldest = try await insertFrame(text: "invoice subscription oldest target")
+        for i in 0..<501 { _ = try await insertFrame(text: "invoice subscription renewal number \(i)") }
+        semantic.matches = [SemanticMatch(frameID: oldest, score: -20, cosine: -0.8)]
+        let results = try await adapter.search(query: SearchQuery(text: "invoice subscription", limit: 1,
+            mode: .relevant, retrievalMode: .fts, semanticRankQuery: "charged twice"))
+        XCTAssertEqual(results.results.map(\.id.value), [oldest])
+        XCTAssertEqual(semantic.lastScope.count, 502)
+        XCTAssertNotNil(results.nextCursor)
+    }
+
+    func testSemanticRankingWithoutScoresKeepsAllFTSResultsInDateOrder() async throws {
+        let first = try await insertFrame(text: "invoice subscription first")
+        let last = try await insertFrame(text: "invoice subscription last")
+        let results = try await adapter.search(query: SearchQuery(text: "invoice subscription", mode: .relevant,
+            retrievalMode: .fts, semanticRankQuery: "charged twice"))
+        XCTAssertEqual(results.results.map(\.id.value), [last, first])
+        await adapter.setSemanticSearch(nil)
+        do {
+            _ = try await adapter.search(query: results.query)
+            XCTFail("A missing ranker must be reported")
+        } catch SearchError.indexNotReady { }
     }
 
     func testRetrievalModesSeparateFTSFromMeaningAndHybridCombinesBoth() async throws {

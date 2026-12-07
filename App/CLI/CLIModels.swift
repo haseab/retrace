@@ -100,6 +100,7 @@ public enum CLISearchSort: String, Codable, Sendable, CaseIterable, Equatable {
 }
 
 public struct CLISearchRequest: Sendable, Equatable {
+    public let semanticRankQuery: String?
     public let queryText: String
     public let retrievalMode: SearchRetrievalMode
     public let exact: Bool
@@ -120,6 +121,7 @@ public struct CLISearchRequest: Sendable, Equatable {
 
     public init(
         queryText: String,
+        semanticRankQuery: String? = nil,
         retrievalMode: SearchRetrievalMode = .hybrid,
         exact: Bool = false,
         includeApps: [String] = [],
@@ -137,6 +139,7 @@ public struct CLISearchRequest: Sendable, Equatable {
         limit: Int = 50,
         rerank: Bool = true
     ) {
+        self.semanticRankQuery = semanticRankQuery
         self.queryText = queryText
         self.retrievalMode = retrievalMode
         self.exact = exact
@@ -2153,6 +2156,7 @@ public struct CLIUsageSwitchesOutput: Codable, Sendable, Equatable {
 }
 
 public struct CLISearchQueryOutput: Codable, Sendable, Equatable {
+    public let semanticRankQuery: String?
     public let text: String
     public let retrievalMode: SearchRetrievalMode
     public let exact: Bool
@@ -2164,6 +2168,7 @@ public struct CLISearchQueryOutput: Codable, Sendable, Equatable {
 
     public init(
         text: String,
+        semanticRankQuery: String? = nil,
         retrievalMode: SearchRetrievalMode = .hybrid,
         exact: Bool,
         limit: Int,
@@ -2171,6 +2176,7 @@ public struct CLISearchQueryOutput: Codable, Sendable, Equatable {
         sort: CLISearchSort,
         filters: CLISearchFiltersOutput
     ) {
+        self.semanticRankQuery = semanticRankQuery
         self.text = text
         self.retrievalMode = retrievalMode
         self.exact = exact
@@ -2241,6 +2247,8 @@ public struct CLISearchResultOutput: Codable, Sendable, Equatable {
     public let browserURL: String?
     public let snippet: String
     public let matchedText: String
+    /// Embedding score for the meaning query, absent when this frame has no usable vector.
+    public let semanticScore: Double?
     public let relevanceScore: Double
     public let segmentID: Int64
     public let videoID: Int64
@@ -2258,6 +2266,7 @@ public struct CLISearchResultOutput: Codable, Sendable, Equatable {
         snippet: String,
         matchedText: String,
         relevanceScore: Double,
+        semanticScore: Double? = nil,
         segmentID: Int64,
         videoID: Int64,
         frameIndex: Int,
@@ -2272,6 +2281,7 @@ public struct CLISearchResultOutput: Codable, Sendable, Equatable {
         self.browserURL = browserURL
         self.snippet = snippet
         self.matchedText = matchedText
+        self.semanticScore = semanticScore
         self.relevanceScore = relevanceScore
         self.segmentID = segmentID
         self.videoID = videoID
