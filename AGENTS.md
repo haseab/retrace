@@ -666,3 +666,5 @@ The CLI search playbook is included in `retrace search --help`. Focused help top
 CLI review fixes coordinate App and UI: result selection carries FrameSource through lookup, timeline deeplinks and image-export IPC; ambiguous bare frame IDs fail rather than choosing a source. Usage session exports request overlapping segments and clip to the requested interval. CLI FTS reranking prepares only the ranking service, separately from semantic retrieval. These correct existing actions and retain their daily metrics.
 
 CLI launcher operations recognize complete current/legacy wrapper contents before replacing or removing a command. Unknown files, symlinks, and unreadable entries are conflicts; administrator commands repeat the ownership check after authorization. Existing launcher-operation metrics cover conflicts.
+
+CLI config writes reject non-finite numeric values and validate excluded-app JSON against the capture/Settings schema before changing defaults. Invalid input preserves existing settings; [] explicitly clears exclusions. The Xcode App framework declares SwiftyChrono directly, and the bundled CLI Release target enables hardened runtime.

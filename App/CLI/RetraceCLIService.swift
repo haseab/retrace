@@ -2189,7 +2189,7 @@ public actor RetraceCLIService {
             category: "privacy",
             valueType: .string,
             defaultValue: { .string("") },
-            note: "JSON-encoded excluded app list."
+            note: "JSON array of objects with nonempty bundleID and name strings and an optional string iconPath. Use [] to clear exclusions. Invalid input preserves the saved list."
         ),
         CLIConfigDescriptor(
             key: "privacy.excludePrivateWindows",
@@ -2433,11 +2433,11 @@ public actor RetraceCLIService {
             }
             return .int(value)
         case .double:
-            guard let value = Double(rawValue.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            guard let value = Double(rawValue.trimmingCharacters(in: .whitespacesAndNewlines)), value.isFinite else {
                 throw CLIError.invalidValue(
                     option: descriptor.key,
                     value: rawValue,
-                    details: ["expected": "number"]
+                    details: ["expected": "finite number"]
                 )
             }
             if let minimum = descriptor.minimumDouble, value < minimum {
@@ -2484,6 +2484,24 @@ public actor RetraceCLIService {
         _ value: CLIConfigValue,
         for descriptor: CLIConfigDescriptor
     ) throws {
+        if descriptor.defaultsKey == "excludedApps", case .string(let raw) = value {
+            // Match the capture and Settings consumers so malformed input cannot erase exclusions.
+            struct ExcludedAppEntry: Decodable {
+                let bundleID: String
+                let name: String
+                let iconPath: String?
+            }
+            guard let apps = try? JSONDecoder().decode([ExcludedAppEntry].self, from: Data(raw.utf8)),
+                  apps.allSatisfy({ app in
+                      !app.bundleID.isEmpty && app.bundleID.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
+                          && !app.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                  }) else {
+                throw CLIError.invalidValue(
+                    option: descriptor.key, value: raw,
+                    details: ["expected": "JSON array of objects with nonempty bundleID and name strings, and an optional string iconPath. Use [] to clear exclusions."]
+                )
+            }
+        }
         if descriptor.defaultsKey == "phraseLevelRedactionEnabled",
            value == .bool(true),
            !MasterKeyManager.hasMasterKey() {

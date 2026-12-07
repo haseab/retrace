@@ -3,6 +3,65 @@ import XCTest
 import Shared
 
 final class CLIArgumentParserTests: XCTestCase {
+    func testConfigRejectsNonFiniteNumbersWithoutChangingSavedValues() async throws {
+        let suite = "CLIConfigFiniteTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = RetraceCLIService(defaults: defaults, coordinatorFactory: {
+            XCTFail("Config must not initialize recording services")
+            throw CLIError.usage("Unexpected initialization")
+        })
+        defaults.set(2.5, forKey: "captureIntervalSeconds")
+        for raw in ["nan", "NaN", "inf", "-inf", "infinity", "1e999"] {
+            do {
+                _ = try await service.configSet(CLIConfigSetRequest(key: "capture.interval", value: raw))
+                XCTFail("Expected rejection for \(raw)")
+            } catch let error as CLIError {
+                guard case .invalidValue = error else { return XCTFail("Unexpected error: \(error)") }
+            }
+            XCTAssertEqual(defaults.double(forKey: "captureIntervalSeconds"), 2.5)
+        }
+        let valid = try await service.configSet(CLIConfigSetRequest(key: "capture.interval", value: "0.5"))
+        XCTAssertEqual(defaults.double(forKey: "captureIntervalSeconds"), 0.5)
+        XCTAssertNoThrow(try JSONEncoder().encode(valid))
+    }
+
+    func testConfigValidatesPrivacyExclusionJSONBeforeReplacingIt() async throws {
+        let suite = "CLIConfigPrivacyJSONTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = RetraceCLIService(defaults: defaults, coordinatorFactory: {
+            XCTFail("Config must not initialize recording services")
+            throw CLIError.usage("Unexpected initialization")
+        })
+        let original = #"[{"bundleID":"com.example.notes","name":"Example Notes"}]"#
+        defaults.set(original, forKey: "excludedApps")
+        let invalid = ["{not-json}", "{}", #"["com.example.browser"]"#, "[{}]",
+            #"[{"bundleID":"com.example.browser"}]"#,
+            #"[{"bundleID":"","name":"Example"}]"#,
+            #"[{"bundleID":"com.example. browser","name":"Example"}]"#,
+            #"[{"bundleID":"com.example.browser","name":" "}]"#,
+            #"[{"bundleID":"com.example.browser","name":7}]"#,
+            #"[{"bundleID":"com.example.browser","name":"Example","iconPath":7}]"#]
+        for key in ["privacy.excludedApps", "excludedApps"] {
+            for raw in invalid {
+                do {
+                    _ = try await service.configSet(CLIConfigSetRequest(key: key, value: raw))
+                    XCTFail("Expected invalid privacy JSON rejection")
+                } catch let error as CLIError {
+                    guard case .invalidValue = error else { return XCTFail("Unexpected error: \(error)") }
+                }
+                XCTAssertEqual(defaults.string(forKey: "excludedApps"), original)
+            }
+        }
+        let valid = #"[{"bundleID":"com.example.browser","name":"Example Browser","iconPath":null}]"#
+        let output = try await service.configSet(CLIConfigSetRequest(key: "privacy.excludedApps", value: valid))
+        XCTAssertEqual(defaults.string(forKey: "excludedApps"), valid)
+        XCTAssertNoThrow(try JSONEncoder().encode(output))
+        _ = try await service.configSet(CLIConfigSetRequest(key: "privacy.excludedApps", value: "[]"))
+        XCTAssertEqual(defaults.string(forKey: "excludedApps"), "[]", "An explicit empty array must still clear exclusions")
+    }
+
     func testHelpGuidanceIsDiscoverableUnderItsCommand() async throws {
         let suite = "CLIHelpNavigationTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -162,6 +162,7 @@ targets:
         DEVELOPMENT_TEAM: 5X5W7C3L9D
         CODE_SIGNING_REQUIRED: YES
         CODE_SIGNING_ALLOWED: YES
+        ENABLE_HARDENED_RUNTIME: YES
 
   CrashRecoverySupport:
     type: framework
@@ -332,6 +333,7 @@ targets:
       - target: Migration
       - package: swift-sqlcipher
         product: SQLCipher
+      - package: SwiftyChrono
     settings:
       base:
         CODE_SIGNING_REQUIRED: NO
