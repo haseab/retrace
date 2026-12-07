@@ -182,7 +182,7 @@ retrace/
 │   └── Importers/               # Source-specific importers (Rewind)
 │
 ├── App/                         # Main application coordinator
-│   ├── CLI/                     # App-layer CLI parsing, deeplink/result-store helpers, launcher install helpers, IPC transport, output models, and coordinator facade
+│   ├── CLI/                     # App-layer CLI parsing, task/search help guides, deeplink/result-store helpers, launcher install helpers, IPC transport, output models, and coordinator facade
 │   ├── AppCoordinator.swift     # Central coordinator (orchestrates all modules)
 │   ├── DataAdapter.swift        # Data layer adapter (DB queries, transformations)
 │   ├── FeedbackRecentMetricSupport.swift # Shared feedback-export metric models and sanitization helpers

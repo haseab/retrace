@@ -567,6 +567,7 @@ public actor RetraceCLIService {
                 usage: "retrace <command> [options]",
                 notes: [
                     "All commands emit JSON.",
+                    "Start with `retrace help guide` for task routing, search strategy, and recovery when results miss.",
                     "Use `retrace <command> --help` or `retrace help <command>` for command-specific details."
                 ],
                 subcommands: [
@@ -589,6 +590,102 @@ public actor RetraceCLIService {
                     "retrace completions zsh"
                 ]
             )
+        case ["guide"]:
+            return CLIHelpOutput(
+                topicPath: topic,
+                summary: "Choose a retrieval route, narrow the evidence, and verify the answer.",
+                usage: "retrace help guide [history|visual|analytics|troubleshooting]",
+                notes: [
+                    "Find something you saw or read: use search, then extract and around to verify the matched content.",
+                    "Find a picture or scene: use visual descriptions and compare --rerank off; see `retrace help guide visual` for coverage limits.",
+                    "Measure time spent or compare periods: use usage commands, not content search. Recent interaction events use inspect metrics.",
+                    "If evidence is missing or ambiguous, ask for a date/time, app, URL/domain, window title, or words visible on screen. Do not guess an identity or link from a weak match.",
+                    "All results describe recorded local history. A missing result does not establish that the activity never happened."
+                ],
+                subcommands: [
+                    CLIHelpSubcommandOutput(name: "history", summary: "Retrieve and verify past content."),
+                    CLIHelpSubcommandOutput(name: "visual", summary: "Search scenes and understand image retrieval limits."),
+                    CLIHelpSubcommandOutput(name: "analytics", summary: "Choose usage exports or recent metric events."),
+                    CLIHelpSubcommandOutput(name: "troubleshooting", summary: "Recover from missing, noisy, or misleading results.")
+                ],
+                examples: ["retrace help guide history", "retrace help guide analytics"]
+            )
+        case ["guide", "history"]:
+            return CLIHelpOutput(
+                topicPath: topic,
+                summary: "Search remembered content, then verify the actual frame and destination.",
+                usage: "retrace search <query...> [filters]",
+                notes: [
+                    "Start with distinctive remembered words, a topic, or a short description. Try shorter queries and alternate wording before adding every remembered detail.",
+                    "Use --exact for remembered wording. Meaning-based retrieval depends on enabled Smarter Search and indexed coverage; --exact is useful for text, not as a visual-search strategy.",
+                    "Narrow with --range, --app, --url, and --window when those clues are known. Use apps list to discover app identifiers and search --help for available filters.",
+                    "Ask for an approximate date/time, which app/site, a URL/domain, or part of the window/conversation title if initial results are weak. Add clues incrementally; remove uncertain filters if they eliminate results.",
+                    "Read extract text or extract urls for a candidate, then inspect neighboring frames with around. A sidebar entry or background window can mention a topic while the active URL belongs to something else; verify the actual content before returning a link.",
+                    "Use stable frame IDs for follow-up commands. --result IDs refer to the latest stored search and can be replaced by another invocation. Use open only when a GUI handoff is wanted."
+                ],
+                examples: [
+                    "retrace search 'registration fee' --range 2026-04-01..2026-04-07",
+                    "retrace search 'pricing' --app Chrome --url example.com --window registration",
+                    "retrace extract text --frame 123456",
+                    "retrace around --frame 123456 --before 4 --after 4",
+                    "retrace jump --at '2026-04-03 14:30'"
+                ]
+            )
+        case ["guide", "visual"]:
+            return CLIHelpOutput(
+                topicPath: topic,
+                summary: "Retrieve a remembered scene without treating text ranking as visual verification.",
+                usage: "retrace search <scene-description> --rerank off [filters]",
+                notes: [
+                    "Describe visible objects, actions, setting, or colors. Try a few concise variants; visible captions or nearby text can provide a separate text-search route.",
+                    "Compare --rerank off with the default order. Ettin reranks OCR and titles, not screenshot pixels, and may move useful image matches lower. --rerank off preserves hybrid retrieval order; it does not force an image-only search or enable Smarter Search.",
+                    "Ask when the scene appeared and in which app, site, or window. A date/time clue can be more useful than increasingly elaborate descriptions. Use jump and around to inspect the known time neighborhood.",
+                    "Meaning-based image retrieval depends on Smarter Search being enabled and the relevant frames being indexed. Use status to check the latest recorded frame and database statistics. It does not report per-frame semantic coverage; check Smarter Search in the app when needed. A zero-result query does not prove the scene is absent.",
+                    "Export candidate images for visual verification with extract image; exports require the app to be running. OCR alone cannot confirm the depicted action, a person's identity, or details absent from the text.",
+                    "The CLI has no dedicated image-only exhaustive scan. If normal search misses, report the limitation and request another clue rather than claiming an unverified match or silently treating an out-of-band database scan as CLI search."
+                ],
+                examples: [
+                    "retrace search 'red umbrella in a park' --rerank off --range 2026-04-03..2026-04-03",
+                    "retrace search 'red umbrella in a park' --rerank on --range 2026-04-03..2026-04-03",
+                    "retrace extract image --frame 123456 --output /tmp/candidate.jpg"
+                ]
+            )
+        case ["guide", "analytics"]:
+            return CLIHelpOutput(
+                topicPath: topic,
+                summary: "Use structured usage data for time analysis and recent metrics for interaction events.",
+                usage: "retrace usage <apps|websites|tabs|sessions|screen-time|switches> --from <time> --to <time>",
+                notes: [
+                    "App totals: usage apps. Site totals within a browser: usage websites. Individual tabs or windows: usage tabs. Daily totals: usage screen-time. Activity detail: usage sessions. App transitions: usage switches.",
+                    "Specify --from and --to with dates and optional times. Check the returned resolved time window before calculating; distinguish a single period from daily or hourly groups and use explicit dates for repeatable comparisons.",
+                    "Use usage sessions for custom calculations such as hourly groups or averages. Follow its limit/offset pagination and check returned counts before claiming a complete export. Do not treat a limited list of top apps or transitions as the entire dataset.",
+                    "Outputs are JSON for analysis in a separate script. The CLI provides predefined aggregates, not an arbitrary formula or SQL execution command. State the period, units, filters, and denominator used for averages or percentages.",
+                    "inspect metrics returns a bounded list of recent daily_metrics events, not every calculated dashboard statistic or a date-filtered usage series. Use inspect metrics --help for its supported limit.",
+                    "Usage measures recorded activity, not necessarily attention or productivity. Missing recording coverage and hidden/filter choices can affect totals; do not claim dashboard parity without comparing equivalent periods and filters."
+                ],
+                examples: [
+                    "retrace usage apps --from '2026-04-03 09:00' --to '2026-04-03 17:00'",
+                    "retrace usage websites --app Chrome --from 2026-04-01 --to 2026-04-08",
+                    "retrace usage screen-time --from 2026-04-01 --to 2026-04-08",
+                    "retrace usage sessions --from 2026-04-01 --to 2026-04-08 --limit 100 --offset 0",
+                    "retrace inspect metrics --recent 100"
+                ]
+            )
+        case ["guide", "troubleshooting"]:
+            return CLIHelpOutput(
+                topicPath: topic,
+                summary: "Recover from misses without mistaking weak evidence for a verified answer.",
+                usage: "retrace help guide troubleshooting",
+                notes: [
+                    "No useful hits: try shorter terms, synonyms, or remembered visible wording; compare --rerank off for a visual query. Inspect status for the latest recorded frame and database statistics; use the app to check Smarter Search indexing rather than assuming coverage.",
+                    "Too many hits: ask for an approximate date/time first, then app/site, URL/domain, window title, or nearby text. Apply only clues the user actually remembers; do not invent dates or identifiers.",
+                    "No hits after filtering: widen the date range and remove uncertain URL/window/app filters one at a time. Hidden frames are excluded by default; use search --help to inspect hidden-frame options when relevant.",
+                    "Known time but unknown words: use jump --at, then around, and extract text or an image from candidate frames.",
+                    "Plausible title, wrong page: inspect the frame content and neighboring frames. Sidebar text, browser tabs, and background windows can cause incidental matches. Never return the active URL solely because the desired title appears somewhere on screen.",
+                    "Still unresolved: report which clues and routes were tried, explain any recording/index or visual-search limitation, and ask for the next useful clue. Distinguish a candidate from a confirmed result."
+                ],
+                examples: ["retrace status", "retrace search --help", "retrace jump --at '2026-04-03 14:30'"]
+            )
         case ["search"]:
             return CLIHelpOutput(
                 topicPath: topic,
@@ -597,7 +694,8 @@ public actor RetraceCLIService {
                 notes: [
                     "Text reranking defaults to on for Relevance order, using the configured, enabled Ettin 68M model. Unavailable models keep retrieval order.",
                     "Ettin scores OCR and titles, not screenshot pixels. Text reranking can deprioritize strong image matches; compare --rerank off for visual descriptions.",
-                    "--rerank changes only this command, not app settings or Smarter Search opt-in. query.rerank reports the requested setting, not proof that inference ran."
+                    "--rerank changes only this command, not app settings or Smarter Search opt-in. query.rerank reports the requested setting, not proof that inference ran.",
+                    "See `retrace help guide history`, `retrace help guide visual`, and `retrace help guide troubleshooting` for retrieval strategy."
                 ],
                 options: searchOptionHelp(includeLimit: true),
                 examples: [
@@ -819,6 +917,15 @@ public actor RetraceCLIService {
                     "retrace inspect system",
                     "retrace inspect frame --result 1"
                 ]
+            )
+        case ["inspect", "metrics"]:
+            return CLIHelpOutput(
+                topicPath: topic,
+                summary: "Return a bounded list of recent daily_metrics events, not all dashboard calculations.",
+                usage: "retrace inspect metrics [--recent <n>]",
+                notes: ["For time spent by date, app, or website, use usage commands; see `retrace help guide analytics`."],
+                options: [CLIHelpOptionOutput(flag: "--recent", valueName: "n", description: "Maximum recent events to return (default: 100).")],
+                examples: ["retrace inspect metrics --recent 100"]
             )
         case ["config"]:
             return CLIHelpOutput(

@@ -311,7 +311,11 @@ controls and install `retrace`. Production uses `/Applications/Retrace.app`; Dev
 and a separate `retrace-dev` launcher;
 use Remove to uninstall the selected app’s launcher. Hiding the controls leaves an installed command usable.
 
-Run `retrace --help` for the JSON command interface. Search, usage, and extraction
+Run `retrace --help` for the JSON command interface. Start with `retrace help guide`
+for task routing and search strategy, or read its `history`, `visual`, `analytics`,
+and `troubleshooting` subtopics. The guide covers date/app/URL/window clues,
+verification of incidental sidebar matches, visual retrieval limits, and JSON
+usage exports for custom calculations. Search, usage, and extraction
 read local recordings. Relevance search uses the same opt-in Smarter Search index
 and text reranker as the app. Each command waits for cold model preparation,
 then returns the final bounded reranking order. It does not start recording or
