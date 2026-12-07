@@ -303,6 +303,66 @@ Created with ♥ by [@haseab](https://github.com/haseab)
 
 **Would appreciate a Github Star if the project is useful!** ⭐
 
+
+### Terminal CLI (development)
+
+The app bundles `RetraceCLI`. In Settings → Advanced, show the CLI installation
+controls and install `retrace`. Production uses `/Applications/Retrace.app`; Dev uses `/Applications/Retrace Dev.app`
+and a separate `retrace-dev` launcher;
+use Remove to uninstall the selected app’s launcher. Hiding the controls leaves an installed command usable.
+
+Run `retrace --help` for the JSON command interface. Start with `retrace help guide`
+for task routing and search strategy, or read its `history`, `visual`, `analytics`,
+and `troubleshooting` subtopics. The guide covers date/app/URL/window clues,
+verification of incidental sidebar matches, visual retrieval limits, and JSON
+usage exports for custom calculations. Search, usage, and extraction
+read local recordings. Relevance search uses the same opt-in Smarter Search index
+and text reranker as the app. Each command waits for cold model preparation,
+then returns the final bounded reranking order. It does not start recording or
+background indexing. Image export requires the app to be running. Relative export
+paths resolve from your terminal's current directory; existing files require
+`--overwrite`.
+
+Select candidate sources with `--retrieval hybrid|fts|semantic` (default: hybrid).
+The search overlay offers the same Hybrid, Keywords, and Semantic choices.
+FTS requires all separate terms by default; unquoted uppercase `AND` is explicit
+intersection and `OR` is union. AND binds more tightly than OR. Quoted phrases,
+including quoted operator words, stay literal; exclusions apply to every branch.
+Parentheses are not supported. For example:
+
+```bash
+retrace search 'cobalt amber OR violet' --retrieval fts
+retrace search 'exact phrase' --exact --retrieval fts
+retrace search 'red umbrella in a park' --retrieval semantic --rerank off
+```
+
+Boolean requirements apply to FTS, while semantic candidates match meaning and
+need not contain the query words or phrase. Semantic-only mode never falls back
+to FTS and requires Smarter Search enabled and an available index/model. Retrieval
+choices do not enable Smarter Search or download a model. FTS-only commands skip
+semantic model preparation. Hybrid retains the existing FTS fallback when Smarter
+Search is disabled. Reranking is independent of candidate selection.
+
+Use `retrace search "blue bicycle" --rerank off` to keep hybrid retrieval order,
+or `--rerank on` (the default) to request the configured, enabled Ettin text reranker.
+Ettin scores OCR and window titles, not screenshot pixels. It can therefore move
+strong image matches lower; agents should compare both orders for visual queries.
+This flag affects only the current command and does not change app settings or
+enable Smarter Search. The JSON `query.rerank` field records the request; models
+that are unavailable or disabled still fall back to retrieval order.
+
+`status` and `inspect` provide database information. Live app recording, OCR queue,
+and encoder state are currently unavailable and are explicitly marked that way.
+Process/memory information describes the CLI; power information describes the machine.
+`--result` refers to the last stored search, shared between invocations. Use stable
+frame IDs when running concurrent searches.
+
+Config commands edit shared preferences without opening the recording database.
+Storage locations and encryption must be changed in Settings. Runtime changes may
+need an app refresh or restart. Config/help metrics are buffered (up to 128 events)
+and saved to daily metrics when the app or a database command next initializes;
+command metrics exclude queries, URLs, and setting values.
+
 ### Optional local relevance reranking
 
 An optional Ettin 68M cross-encoder reranks the first twenty hybrid results in

@@ -28,6 +28,14 @@ public struct SearchFilterBar: View {
     /// Filter indices for Tab navigation: 1=Order, 2=Apps, 3=Date, 4=Tags, 5=Visibility, 6=Comments, 7=Advanced, 0=back to search
     private let filterCount = 7
 
+    private func retrievalLabel(_ mode: SearchRetrievalMode) -> String {
+        switch mode {
+        case .hybrid: return "Hybrid"
+        case .fts: return "Keywords"
+        case .semantic: return "Semantic"
+        }
+    }
+
     // MARK: - Body
 
     public var body: some View {
@@ -77,6 +85,30 @@ public struct SearchFilterBar: View {
                     }
                 )
             }
+
+            Menu {
+                ForEach(SearchRetrievalMode.allCases, id: \.self) { mode in
+                    Button {
+                        viewModel.closeDropdownsSignal += 1
+                        viewModel.setRetrievalMode(mode)
+                    } label: {
+                        if viewModel.retrievalMode == mode {
+                            Label(retrievalLabel(mode), systemImage: "checkmark")
+                        } else {
+                            Text(retrievalLabel(mode))
+                        }
+                    }
+                    .disabled(mode == .semantic && !viewModel.coordinator.isSemanticSearchEnabled)
+                }
+            } label: {
+                Text(retrievalLabel(viewModel.retrievalMode))
+                    .font(.system(size: 12, weight: .medium))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .accessibilityLabel("Search retrieval")
+            .accessibilityValue(retrievalLabel(viewModel.retrievalMode))
+            .help("Keywords matches recorded text using AND by default and explicit OR. Semantic matches meaning and requires Smarter Search enabled in Settings. Hybrid combines both.")
 
             Divider()
                 .frame(height: 21)

@@ -43,6 +43,7 @@ public enum DailyMetricsQueries {
         case timelineOpens = "timeline_opens"
         case searches = "searches"
         case textCopies = "text_copies"
+        case cliCommandInvoked = "cli_command_invoked"  // metadata: JSON {command, source, ...}
 
         // New metrics for Retrace Wrapped
         case imageCopies = "image_copies"
@@ -62,6 +63,8 @@ public enum DailyMetricsQueries {
         case semanticSearchRerankToggled = "semantic_search_rerank_toggled" // metadata: on|off
         case semanticSearchRerank = "semantic_search_rerank" // metadata: JSON {stage, outcome, reason?, model?, candidates?, ms?}; fixed diagnostics only, no query or OCR
         case semanticSearchCheck = "semantic_search_check"  // metadata: JSON {asked, answered, rejected, ms}
+        case searchSemanticRanking = "search_semantic_ranking" // metadata: JSON {outcome, candidates, scored, ms}; no query text
+        case searchRetrievalModeChanged = "search_retrieval_mode_changed" // metadata: hybrid|fts|semantic
         case semanticSearchToggled = "semantic_search_toggled"  // metadata: "on", "off", "images_on" or "images_off"
         case semanticIndexRemoved = "semantic_index_removed"  // metadata: "succeeded" or "failed"
         case semanticModelDownload = "semantic_model_download"  // metadata: "<text|imageEncoder>_<succeeded|failed|cancelled>"
@@ -155,6 +158,7 @@ public enum DailyMetricsQueries {
         case debugCrashTriggered = "debug_crash_triggered"
         case crashAutoRestart = "crash_auto_restart"  // metadata: JSON {source}
         case rewindCutoffDateUpdated = "rewind_cutoff_date_updated"  // metadata: JSON {cutoffTimestampMs}
+        case terminalCommandAction = "terminal_command_action"  // metadata: JSON {source, action, outcome, status, usedPrivileges?, error?}
 
         // Delete actions
         case frameDeleted = "frame_deleted"

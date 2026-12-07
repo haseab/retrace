@@ -45,6 +45,7 @@ final class SearchPaginationCancellationTests: XCTestCase {
             }
         )
 
+        viewModel.setRetrievalMode(.fts)
         viewModel.searchMode = .all
         viewModel.sortOrder = .newestFirst
         viewModel.searchQuery = queryText
@@ -71,6 +72,7 @@ final class SearchPaginationCancellationTests: XCTestCase {
 
         let recordedQueries = await executor.recordedQueries
         XCTAssertEqual(recordedQueries.count, 3)
+        XCTAssertTrue(recordedQueries.allSatisfy { $0.retrievalMode == .fts }, "Retrieval selection must survive pagination and a fresh search")
         XCTAssertNil(recordedQueries[0].cursor)
         XCTAssertEqual(recordedQueries[0].sortOrder, .newestFirst)
         XCTAssertEqual(recordedQueries[1].cursor, nextCursor)

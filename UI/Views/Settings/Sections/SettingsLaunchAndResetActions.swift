@@ -538,8 +538,10 @@ extension SettingsView {
         updateRecordAllDisplaysSetting(enabled: false)
         showFrameIDs = SettingsDefaults.showFrameIDs
         enableFrameIDSearch = SettingsDefaults.enableFrameIDSearch
+        enableRetraceCLI = SettingsDefaults.enableRetraceCLI
         showVideoControls = SettingsDefaults.showVideoControls
         showMenuBarCaptureFeedback = SettingsDefaults.showMenuBarCaptureFeedback
+        refreshRetraceCLIStatus()
 
         // Semantic search is off by default. The index and the downloaded models are kept; "Remove Index"
         // deletes the vectors. A download still running is stopped and turns nothing on. Only a switch that

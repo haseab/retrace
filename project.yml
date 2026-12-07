@@ -58,6 +58,12 @@ targets:
         copy:
           destination: wrapper
           subpath: Contents/Library/Helpers
+      - target: RetraceCLI
+        embed: true
+        codeSign: true
+        copy:
+          destination: wrapper
+          subpath: Contents/MacOS
       - target: CrashRecoverySupport
       - target: Shared
       - target: App
@@ -130,6 +136,27 @@ targets:
         SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Sources/CLlamaEmbedding"
         LIBRARY_SEARCH_PATHS: "$(SRCROOT)/Vendors/llamacpp/lib"
         OTHER_LDFLAGS: "-lllamacpp -lc++ -framework Accelerate -framework Metal -framework MetalKit"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "Developer ID Application"
+        DEVELOPMENT_TEAM: 5X5W7C3L9D
+        CODE_SIGNING_REQUIRED: YES
+        CODE_SIGNING_ALLOWED: YES
+        ENABLE_HARDENED_RUNTIME: YES
+
+  RetraceCLI:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Sources/RetraceCLI
+    dependencies:
+      - target: App
+      - target: Shared
+    settings:
+      base:
+        PRODUCT_NAME: RetraceCLI
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: io.retrace.app.cli
+        SKIP_INSTALL: YES
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "Developer ID Application"
         DEVELOPMENT_TEAM: 5X5W7C3L9D
@@ -306,6 +333,7 @@ targets:
       - target: Migration
       - package: swift-sqlcipher
         product: SQLCipher
+      - package: SwiftyChrono
     settings:
       base:
         CODE_SIGNING_REQUIRED: NO

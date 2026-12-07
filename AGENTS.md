@@ -81,6 +81,7 @@ retrace/
 │   ├── setup_ettin_reranker.py # Optional pinned Ettin 68M runtime/model preparation
 │   ├── build_llama_embedding.sh # Builds pinned llama.cpp (library + llama-server) into Vendors/llamacpp, then clears SwiftPM's manifest cache
 │   ├── check_no_nanoseconds_sleep.sh # Guardrail for Task.sleep(nanoseconds:)
+│   ├── benchmark_retrace_cli.sh # JSON benchmark helper for hot CLI commands
 │   ├── validate_sleep_wake_stability.sh # Sleep/wake soak validation workflow
 │   └── validate_darkwake_watchdog.sh # Automated darkwake watchdog regression validation
 │
@@ -96,7 +97,7 @@ retrace/
 │   │   ├── AccessibilitySnapshot.swift # Bounded saved capture-time OCR correction references
 │   │   ├── Text.swift           # ExtractedText, OCRTextRegion
 │   │   ├── TextRegion.swift     # OCR text region types
-│   │   ├── Search.swift         # SearchQuery, SearchResult
+│   │   ├── Search.swift         # SearchQuery, SearchRetrievalMode (hybrid/fts/semantic), SearchResult
 │   │   ├── Segment.swift        # Segment data model
 │   │   ├── ConferencePrivacy.swift # Shared call kinds and capture privacy outcome events
 │   │   ├── Config.swift         # Configuration types and per-node PhraseRedactionMode
@@ -113,7 +114,7 @@ retrace/
 │       ├── ProcessingProtocol.swift
 │       ├── SearchProtocol.swift
 │       ├── TextReranking.swift    # Local raw-score text reranking protocol and settings
-│       ├── SemanticSearchProtocol.swift # Semantic search settings, EmbeddingStoreProtocol, SemanticMatch, index status
+│       ├── SemanticSearchProtocol.swift # Semantic search settings, EmbeddingStoreProtocol, ScopedSemanticRanking, SemanticMatch, index status
 │       └── MigrationProtocol.swift
 │
 ├── Database/                    # SQLite + FTS5 storage
@@ -181,9 +182,11 @@ retrace/
 │   └── Importers/               # Source-specific importers (Rewind)
 │
 ├── App/                         # Main application coordinator
+│   ├── CLI/                     # App-layer CLI parsing, task/search help guides, deeplink/result-store helpers, launcher install helpers, IPC transport, output models, and coordinator facade
 │   ├── AppCoordinator.swift     # Central coordinator (orchestrates all modules)
 │   ├── DataAdapter.swift        # Data layer adapter (DB queries, transformations)
 │   ├── FeedbackRecentMetricSupport.swift # Shared feedback-export metric models and sanitization helpers
+│   ├── NaturalLanguageDateParser.swift # Shared natural-language date parsing for CLI + timeline date jumps
 │   ├── ServiceContainer.swift   # Dependency injection container
 │   ├── AppLifecycle.swift       # App lifecycle management
 │   ├── ModelManager.swift       # Model downloads (EmbeddingGemma 2 text model + image encoder, pinned checksums, progress)
@@ -191,6 +194,12 @@ retrace/
 │   ├── RetentionDeletionJournal.swift # Durable retries for database-first video deletion
 │   ├── RetentionManager.swift   # Data retention policies
 │   └── Tests/
+│       ├── CLIArgumentParserTests.swift # CLI argument parsing, help/usage parsing, isolated config and unsafe-setting guards
+│       ├── CLIImageExportIPCTests.swift # App-backed image export IPC round trips and traversal, identity, size, symlink, age guards
+│       ├── CLILauncherManagerTests.swift # Terminal command launcher install/repair/remove coverage
+│       ├── CLIOutputContractTests.swift # Stable JSON key/output contract coverage for CLI surfaces
+│       ├── CLIResultStoreTests.swift # Latest-search result-store, isolated SQLite search integration, opt-in private labeled-corpus evaluation, diagnostic scope coverage
+│       ├── CLITimeParserTests.swift # Shared natural-language time parser coverage for CLI + timeline
 │       ├── RetentionDeletionJournalTests.swift # Real-file deletion failure and retry coverage
 │       ├── FeedbackRecentMetricSupportTests.swift # Feedback-export metric sanitization coverage
 │       ├── InPageURLCaptureRoutingTests.swift
@@ -209,6 +218,11 @@ retrace/
 ├── Sources/
 │   ├── CLlamaEmbedding/         # Module map for the llama.cpp static library in Vendors/llamacpp
 │   └── RetraceEmbeddingHelper/  # Embedding model (text + image encoder) as a child process; built only when llama.cpp is (SwiftPM; the Xcode target always builds it)
+│
+├── Sources/                     # Swift executable entrypoints
+│   ├── RetraceCLI/              # JSON terminal executable; flushes diagnostics before exit
+│   ├── QueryRewindApps/         # Rewind database inspection helper
+│   └── TestMostRecentFrame/     # Latest-frame probe helper
 │
 └── UI/                          # SwiftUI interface
     ├── AGENTS.md
@@ -256,7 +270,7 @@ retrace/
 | **PROCESSING** | `Processing/` | `Processing/AGENTS.md` | Vision OCR, Accessibility API (no audio transcription yet)         |
 | **SEARCH**     | `Search/`     | `Search/AGENTS.md`     | Query parsing, FTS5 queries, result ranking, semantic search       |
 | **MIGRATION**  | `Migration/`  | `Migration/AGENTS.md`  | Import from Rewind AI (Rewind only, others planned)                |
-| **APP**        | `App/`        | —                      | Coordinator, DI container, data adapter, lifecycle management      |
+| **APP**        | `App/`        | —                      | Coordinator, DI container, data adapter, lifecycle management, CLI facade |
 | **UI**         | `UI/`         | `UI/AGENTS.md`         | SwiftUI interface (timeline, dashboard, settings, search)          |
 
 **Rule**: Each agent should **ONLY** modify files in their assigned module directory. Cross-module changes require explicit coordination.
@@ -611,7 +625,7 @@ App integration explicitly supplies the reranker enablement callback from its ap
 
 - Use one persistent development app: bundle ID `io.retrace.app.dev`, app name `Retrace Dev`, installed at `/Applications/Retrace Dev.app`. Reuse this identity and location across branches and rebuilds; do not create PR-specific or timestamped app identities.
 - Agent UI testing through Computer Use requires a bundled macOS app. Use `/Applications/Retrace Dev.app` for these tests, with its stable identity and development data namespace; a bare `.build/debug/Retrace` executable is not the supported Computer Use test target.
-- `./dev.sh` builds a complete app bundle, signs and verifies it, installs it at the fixed location, and launches it. Use `./dev.sh --build-only` when the native desktop helper will launch it for UI tests. `RETRACE_BUILD_PATH` reuses a scratch build and `RETRACE_DEV_SIGNING_IDENTITY` selects the certificate. It refuses to replace a running dev app.
+- `./dev.sh` builds a complete app bundle, signs and verifies it, installs it at the fixed location, and launches it. Use `./dev.sh --build-only` when the native desktop helper will launch it for UI tests. `./dev.sh --package-only` stages a signed bundle in the build cache for an authorized remote installation; it includes the CLI, embedding helper, crash helper and packaged reranker. Dev uses the separate `retrace-dev` launcher, preference suite, result cache and export/deeplink routes. `RETRACE_BUILD_PATH` reuses a scratch build and `RETRACE_DEV_SIGNING_IDENTITY` selects the certificate. It refuses to replace a running dev app.
 - Sign successive builds with the same certificate-backed signing identity and team, keeping the designated requirement stable. Ad-hoc signing ties identity to the binary hash and is unsuitable for preserving permissions across rebuilds. If the certificate and private key are unavailable, report the signing prerequisite instead of silently falling back to ad-hoc signing.
 - Keep a persistent development namespace for settings, library, caches, logs, Keychain items, and instance locks, separate from production. Preserve development data and permissions across normal rebuilds.
 - Build and sign on `hac-mini`. When using the authorized MacBook visual-testing fallback, transfer the prebuilt app; the fallback does not authorize builds or source edits on the MacBook.
@@ -644,3 +658,13 @@ Bundled development runs use `AppPaths` to isolate settings, library, Keychain s
 Capture, Shared, Database and Processing jointly carry geometry-only, front-to-back application-window bounds in `FrameMetadata.ocrRegions` from image acquisition to historical OCR. No new shared type is introduced: the optional rectangles use existing CoreGraphics types. The database protocol exposes saved geometry without changing existing metadata JSON used by browser links. Each meaningfully visible normal application window creates one masked OCR crop; fully covered windows, tiny slivers, system layers and desktop fragments create no requests. Versioned saved geometry rejects the superseded fragment layout. Recognition operates solely on privacy-filtered screenshots; tests use CoreGraphics/CoreText pixels, real Vision and SQLite.
 
 Shared/Processing ledger coordination: fire-and-forget telemetry is capped at 256 pending writes. `MemoryLedger.remove` is async and waits for capacity and completion rather than dropping cleanup; `removeOrdered` uses the same bounded admission. OCR crop cleanup awaits removal on success, failure and cancellation before releasing its two-request limiter. Ordered non-removal writes remain lossless and their callers must await them. This is maintenance instrumentation, with no new user action or daily metric.
+
+CLI and app searches share uppercase AND/OR parsing (implicit AND, AND precedence) and independently select hybrid, FTS-only, or semantic-only retrieval. Boolean requirements apply to FTS; semantic results retain meaning-based matching. Legacy SearchQuery/deeplink payloads default to hybrid.
+
+The CLI search playbook is included in `retrace search --help`. Focused help topics use `retrace help search <topic>`: strategy, syntax, filters, dates, limits, visual, and troubleshooting. Analytics and calculation guidance lives in `retrace usage --help`, alongside the usage command list. Help topics are documentation paths, not executable search subcommands. Keep examples aligned with the shared query tokenizer, DataAdapter retrieval/filter behavior, and CLITimeParser; search cursors are returned but are not accepted as CLI resume arguments.
+
+CLI review fixes coordinate App and UI: result selection carries FrameSource through lookup, timeline deeplinks and image-export IPC; ambiguous bare frame IDs fail rather than choosing a source. Usage session exports request overlapping segments and clip to the requested interval. CLI FTS reranking prepares only the ranking service, separately from semantic retrieval. These correct existing actions and retain their daily metrics.
+
+CLI launcher operations recognize complete current/legacy wrapper contents before replacing or removing a command. Unknown files, symlinks, and unreadable entries are conflicts; administrator commands repeat the ownership check after authorization. Existing launcher-operation metrics cover conflicts.
+
+CLI config writes reject non-finite numeric values and validate excluded-app JSON against the capture/Settings schema before changing defaults. Invalid input preserves existing settings; [] explicitly clears exclusions. The Xcode App framework declares SwiftyChrono directly, and the bundled CLI Release target enables hardened runtime.

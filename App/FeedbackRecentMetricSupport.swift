@@ -133,6 +133,8 @@ enum FeedbackRecentMetricSupport {
         for metricType: DailyMetricsQueries.MetricType
     ) -> String {
         switch metricType {
+        case .cliCommandInvoked:
+            return "CLI command invoked"
         case .searches:
             return "Search submitted"
         case .helpOpened:
@@ -161,6 +163,10 @@ enum FeedbackRecentMetricSupport {
             return "Semantic matches added to search"
         case .semanticSearchCheck:
             return "Semantic results checked"
+        case .searchSemanticRanking:
+            return "FTS results ordered by meaning"
+        case .searchRetrievalModeChanged:
+            return "Search retrieval mode changed"
         case .semanticSearchToggled:
             return "Semantic search toggled"
         case .semanticModelDownload:
@@ -220,6 +226,11 @@ enum FeedbackRecentMetricSupport {
         }
 
         switch metricType {
+        case .cliCommandInvoked:
+            return allowlistedDetails(
+                from: payload,
+                keys: ["command", "source", "resultCount", "hasFilters", "rerankRequested", "outcome"]
+            )
         case .conferencePrivacy:
             return allowlistedDetails(
                 from: payload,
@@ -274,6 +285,7 @@ enum FeedbackRecentMetricSupport {
                 keys: [
                     "source",
                     "action",
+                    "command",
                     "outcome",
                     "trigger",
                     "status",

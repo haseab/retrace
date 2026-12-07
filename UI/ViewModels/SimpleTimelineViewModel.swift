@@ -9455,21 +9455,16 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Apply deeplink search state from `retrace://search`.
     /// This resets stale query/filter state first, then applies deeplink values.
-    public func applySearchDeeplink(query: String?, appBundleID: String?, source: String = "unknown") {
+    public func applySearchDeeplink(state: CLIDeeplinkSearchState, source: String = "unknown") async {
         let deeplinkID = String(UUID().uuidString.prefix(8))
         let normalizedQuery: String? = {
-            guard let query else { return nil }
+            guard let query = state.queryText else { return nil }
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        }()
-        let normalizedAppBundleID: String? = {
-            guard let appBundleID else { return nil }
-            let trimmed = appBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }()
 
         Log.info(
-            "[SearchDeeplink][\(deeplinkID)] begin source=\(source), query=\(normalizedQuery ?? "nil"), app=\(normalizedAppBundleID ?? "nil")",
+            "[SearchDeeplink][\(deeplinkID)] begin source=\(source), query=\(normalizedQuery ?? "nil"), apps=\(state.appBundleIDs.joined(separator: ",")), tags=\(state.tagIDs.map(String.init).joined(separator: ",")) ranges=\(state.dateRanges.count)",
             category: .ui
         )
         openSearchOverlay()
@@ -9478,19 +9473,51 @@ public class SimpleTimelineViewModel: ObservableObject {
         searchViewModel.cancelSearch()
         searchViewModel.searchQuery = ""
         searchViewModel.clearAllFilters()
+        searchViewModel.resetSearchOrderToDefault()
 
-        if let normalizedAppBundleID {
-            searchViewModel.setAppFilter(normalizedAppBundleID)
+        if !state.appBundleIDs.isEmpty {
+            searchViewModel.selectedAppFilters = Set(state.appBundleIDs)
+            searchViewModel.appFilterMode = state.appFilterMode
+        }
+
+        if !state.tagIDs.isEmpty {
+            searchViewModel.selectedTags = Set(state.tagIDs)
+            searchViewModel.tagFilterMode = state.tagFilterMode
+        }
+
+        searchViewModel.hiddenFilter = state.hiddenFilter
+        searchViewModel.commentFilter = state.commentFilter
+        searchViewModel.setDateRanges(state.dateRanges)
+        searchViewModel.windowNameTerms = state.windowNameTerms
+        searchViewModel.windowNameExcludedTerms = state.windowNameExcludedTerms
+        searchViewModel.windowNameFilterMode =
+            (state.windowNameTerms.isEmpty && !state.windowNameExcludedTerms.isEmpty) ? .exclude : .include
+        searchViewModel.browserUrlTerms = state.browserURLTerms
+        searchViewModel.browserUrlExcludedTerms = state.browserURLExcludedTerms
+        searchViewModel.browserUrlFilterMode =
+            (state.browserURLTerms.isEmpty && !state.browserURLExcludedTerms.isEmpty) ? .exclude : .include
+
+        searchViewModel.retrievalMode = state.retrievalMode ?? .hybrid
+        switch state.sort {
+        case .relevance:
+            searchViewModel.searchMode = .relevant
+            searchViewModel.sortOrder = .newestFirst
+        case .newest:
+            searchViewModel.searchMode = .all
+            searchViewModel.sortOrder = .newestFirst
+        case .oldest:
+            searchViewModel.searchMode = .all
+            searchViewModel.sortOrder = .oldestFirst
         }
 
         guard let normalizedQuery else {
-            Log.info("[SearchDeeplink][\(deeplinkID)] completed with no query (app=\(normalizedAppBundleID ?? "nil"))", category: .ui)
+            Log.info("[SearchDeeplink][\(deeplinkID)] completed with no query", category: .ui)
             return
         }
 
         searchViewModel.searchQuery = normalizedQuery
         searchViewModel.submitSearch(trigger: "deeplink:\(source)")
-        Log.info("[SearchDeeplink][\(deeplinkID)] submitted query='\(normalizedQuery)' app=\(normalizedAppBundleID ?? "nil")", category: .ui)
+        Log.info("[SearchDeeplink][\(deeplinkID)] submitted query='\(normalizedQuery)'", category: .ui)
     }
 
     // MARK: - State Cache Methods
@@ -15887,10 +15914,27 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
     }
 
+    /// Search for a frame by its ID and navigate to it.
+    /// Returns true if frame was found and navigation succeeded.
+    public func navigateToFrameID(
+        _ frameID: Int64,
+        source: FrameSource? = nil,
+        includeHiddenSegments: Bool = false,
+        showFailureUI: Bool = true
+    ) async -> Bool {
+        await searchForFrameID(
+            frameID,
+            source: source,
+            includeHiddenSegments: includeHiddenSegments,
+            showFailureUI: showFailureUI
+        )
+    }
+
     /// Search for a frame by its ID and navigate to it
     /// Returns true if frame was found and navigation succeeded
     private func searchForFrameID(
         _ frameID: Int64,
+        source: FrameSource? = nil,
         includeHiddenSegments: Bool = false,
         showFailureUI: Bool = true
     ) async -> Bool {
@@ -15900,7 +15944,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         do {
             // Try to get the frame by ID
-            guard let frameWithVideo = try await fetchFrameWithVideoInfoByIDForLookup(id: FrameID(value: frameID)) else {
+            guard let frameWithVideo = try await fetchFrameWithVideoInfoByIDForLookup(id: FrameID(value: frameID), source: source) else {
                 if showFailureUI {
                     error = "Frame #\(frameID) not found"
                     setLoadingState(false, reason: "searchForFrameID.notFound")
@@ -15914,6 +15958,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             // Fetch all frames in the window.
             // Linked-comment jumps intentionally ignore hidden filtering so anchored frames remain reachable.
             var jumpFilters = filterCriteria
+            if let source { jumpFilters.selectedSources = [source] }
             if includeHiddenSegments {
                 jumpFilters.hiddenFilter = .showAll
             }
@@ -15964,13 +16009,13 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
     }
 
-    private func fetchFrameWithVideoInfoByIDForLookup(id: FrameID) async throws -> FrameWithVideoInfo? {
+    private func fetchFrameWithVideoInfoByIDForLookup(id: FrameID, source: FrameSource? = nil) async throws -> FrameWithVideoInfo? {
 #if DEBUG
-        if let override = test_frameLookupHooks.getFrameWithVideoInfoByID {
+        if source == nil, let override = test_frameLookupHooks.getFrameWithVideoInfoByID {
             return try await override(id)
         }
 #endif
-        return try await coordinator.getFrameWithVideoInfoByID(id: id)
+        return try await coordinator.getFrameWithVideoInfoByID(id: id, source: source)
     }
 
     /// Parse relative offsets like "3 hours later" / "10 minutes earlier" / "1 hour before"

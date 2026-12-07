@@ -220,6 +220,24 @@ final class SemanticSearchTests: XCTestCase {
         XCTAssertEqual(matches.count, 1, "nothing else stands out for this query")
     }
 
+    func testScopedRankingHasNoGateAndRetainsEveryEligibleStoredVector() async throws {
+        try await insertUnrelatedFrames()
+        let target = try await insertFrame(text: "airline flight booking confirmation departure gate")
+        let unrelated = try await insertFrame(text: "ceramic pottery glazing kiln temperature notebook")
+        let indexer = makeIndexer()
+        _ = await runUntilSettled(indexer)
+        let noVector = try await insertFrame(text: "A new invoice not indexed yet")
+        let eligible: Set<Int64> = [target, unrelated, noVector]
+        let ranked = await service.rank(for: "flight booking", frameIDs: eligible)
+        XCTAssertEqual(ranked.first?.frameID, target)
+        XCTAssertEqual(Set(ranked.map(\.frameID)), Set([target, unrelated]))
+        XCTAssertLessThan(try XCTUnwrap(ranked.first { $0.frameID == unrelated }?.score), SemanticSearchService.defaultGate)
+        let missing = await service.rank(for: "flight booking", frameIDs: [noVector])
+        XCTAssertTrue(missing.isEmpty)
+        let onlyWeak = await service.rank(for: "flight booking", frameIDs: [unrelated])
+        XCTAssertEqual(onlyWeak.map(\.frameID), [unrelated], "A weak scoped result cannot be lost to a global top-K or gate")
+    }
+
     func testNewestFramesAreEmbeddedFirst() async throws {
         try await insertUnrelatedFrames()
         let newest = try await insertFrame(text: "airline flight booking confirmation Lisbon departure gate")

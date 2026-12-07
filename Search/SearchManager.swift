@@ -53,6 +53,7 @@ public actor SearchManager: SearchProtocol {
             throw SearchError.indexNotReady
         }
 
+        guard query.semanticRankQuery == nil else { throw SearchError.indexNotReady }
         let startTime = Date()
 
         // Validate query
@@ -61,6 +62,8 @@ public actor SearchManager: SearchProtocol {
             throw SearchError.invalidQuery(reason: validationErrors.first?.message ?? "Invalid query")
         }
 
+        // This implementation owns only the FTS index; semantic retrieval is supplied by DataAdapter.
+        guard query.retrievalMode != .semantic else { throw SearchError.indexNotReady }
         // Parse query
         let parsed = try queryParser.parse(rawQuery: query.text)
 
@@ -318,6 +321,9 @@ public actor SearchManager: SearchProtocol {
     }
 
     private static func buildIncludeFTSQuery(for parsed: ParsedQuery) -> String {
+        if let rawQuery = parsed.rawQuery, let boolean = try? BooleanSearchQuery(rawQuery) {
+            return boolean.includeFTSQuery { "\"\($0)\"*" }
+        }
         var parts: [String] = []
 
         for term in parsed.searchTerms {

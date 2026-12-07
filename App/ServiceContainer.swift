@@ -377,6 +377,25 @@ public actor ServiceContainer {
         self.dataAdapter = adapter
         Log.info("✓ DataAdapter initialized", category: .app)
 
+        await configureSemanticSearch(adapter: adapter, startIndexer: true)
+
+        // 10. Start retention manager (runs periodic cleanup based on user settings)
+        await retentionManager.start()
+        Log.info("✓ Retention manager started", category: .app)
+
+        // Capture is initialized when startCapture() is called
+
+        isInitialized = true
+        Log.info("All services initialized successfully", category: .app)
+
+        // Start processing queue workers immediately after initialization
+        // Safe to run anytime since all DB operations go through DatabaseManager actor
+        await queue.startWorkers()
+        Log.info("✓ Processing queue workers started (\(ProcessingQueueConfig.default.workerCount) workers)", category: .app)
+    }
+
+    /// Shared retrieval setup. CLI queries reuse the index without starting preparation workers.
+    private func configureSemanticSearch(adapter: DataAdapter, startIndexer: Bool) async {
         // 9b. Semantic search: embeds OCR text in the background and adds meaning matches to search results.
         // Off until enabled in Settings; without the helper executable or the model it reports why and waits.
         let helperURL = EmbeddingHelperClient.locateHelper()
@@ -427,18 +446,7 @@ public actor ServiceContainer {
         self.semanticSearch = semanticService
         self.semanticIndexer = indexer
         await adapter.setSemanticSearch(semanticService)
-        // The result check (prototype): only when the defaults name a server binary and model files.
-        let rerankDefaults = UserDefaults(suiteName: AppPaths.settingsSuiteName)
-        if let python = rerankDefaults?.string(forKey: TextRerankSettings.pythonPathKey),
-           let model = rerankDefaults?.string(forKey: TextRerankSettings.modelPathKey),
-           FileManager.default.isExecutableFile(atPath: python),
-           FileManager.default.fileExists(atPath: model),
-           let reranker = try? EttinReranker(pythonURL: URL(fileURLWithPath: python), modelPath: model) {
-            self.textReranker = reranker
-            await adapter.setTextReranker(reranker, isEnabled: Self.rerankEnabledProvider(defaults: rerankDefaults ?? .standard))
-        }
-
-        if self.textReranker == nil { await configureBundledTextReranker() }
+        await configureTextReranker(defaults: UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard)
 
         if let server = SemanticCheckSettings.serverPath,
            let model = SemanticCheckSettings.modelPath,
@@ -453,22 +461,88 @@ public actor ServiceContainer {
             self.semanticChecker = checker
             await adapter.setSemanticChecker(checker)
         }
-        await indexer.start()
+        if startIndexer { await indexer.start() }
         Log.info("✓ Semantic search ready (helper: \(helperURL == nil ? "missing" : "found"))", category: .app)
+    }
 
-        // 10. Start retention manager (runs periodic cleanup based on user settings)
-        await retentionManager.start()
-        Log.info("✓ Retention manager started", category: .app)
+    /// Initialize the minimal read/query surface needed for CLI commands.
+    /// Skips processing workers, retention, and other background activity.
+    public func initializeForCLI(includeRewind: Bool? = nil) async throws {
+        guard !isInitialized else {
+            Log.warning("ServiceContainer already initialized", category: .app)
+            return
+        }
 
-        // Capture is initialized when startCapture() is called
+        Log.info("Initializing CLI services...", category: .app)
+
+        try await database.initialize()
+        Log.info("✓ Database initialized", category: .app)
+
+        try await ftsEngine.initialize()
+        Log.info("✓ FTS engine initialized", category: .app)
+
+        try await storage.initialize(config: storageConfig)
+        Log.info("✓ Storage initialized", category: .app)
+
+        try await search.initialize(config: searchConfig)
+        Log.info("✓ Search initialized", category: .app)
+
+        guard let dbPointer = await database.getConnection() else {
+            throw ServiceError.databaseNotReady
+        }
+
+        let retraceConnection = SQLiteConnection(db: dbPointer)
+        let retraceConfig = DatabaseConfig.retrace(storageRoot: storageConfig.expandedStorageRootPath)
+        let retraceImageExtractor = HEVCStorageExtractor(storageManager: storage)
+
+        let adapter = DataAdapter(
+            retraceConnection: retraceConnection,
+            retraceReadConnectionPool: database.readConnectionPool,
+            retraceConfig: retraceConfig,
+            retraceImageExtractor: retraceImageExtractor,
+            database: database
+        )
+
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        if includeRewind ?? defaults.bool(forKey: "useRewindData") {
+            await configureRewindSource(adapter: adapter)
+        }
+
+        try await adapter.initialize()
+        self.dataAdapter = adapter
+        Log.info("✓ DataAdapter initialized", category: .app)
 
         isInitialized = true
-        Log.info("All services initialized successfully", category: .app)
+        Log.info("CLI services initialized successfully", category: .app)
+    }
 
-        // Start processing queue workers immediately after initialization
-        // Safe to run anytime since all DB operations go through DatabaseManager actor
-        await queue.startWorkers()
-        Log.info("✓ Processing queue workers started (\(ProcessingQueueConfig.default.workerCount) workers)", category: .app)
+    /// Ranking setup is independent of semantic retrieval and never starts an indexer.
+    func prepareTextRerankerForCLI(defaults: UserDefaults) async {
+        await configureTextReranker(defaults: defaults)
+    }
+
+    private func configureTextReranker(defaults: UserDefaults) async {
+        guard textReranker == nil else { return }
+        // The result check (prototype): only when the defaults name a server binary and model files.
+        if let python = defaults.string(forKey: TextRerankSettings.pythonPathKey),
+           let model = defaults.string(forKey: TextRerankSettings.modelPathKey),
+           FileManager.default.isExecutableFile(atPath: python),
+           FileManager.default.fileExists(atPath: model),
+           let reranker = try? EttinReranker(pythonURL: URL(fileURLWithPath: python), modelPath: model) {
+            self.textReranker = reranker
+            await dataAdapter?.setTextReranker(reranker, isEnabled: Self.rerankEnabledProvider(defaults: defaults))
+        }
+
+        if self.textReranker == nil { await configureBundledTextReranker(defaults: defaults) }
+    }
+
+    /// CLI search initializes model services only when needed, without preparation workers.
+    public func prepareSemanticSearchForCLI() async {
+        guard let adapter = dataAdapter else { return }
+        if semanticSearch == nil {
+            await configureSemanticSearch(adapter: adapter, startIndexer: false)
+        }
+        await semanticSearch?.prepareForSearch()
     }
 
     /// Register Rewind data source if user has opted in
@@ -822,6 +896,10 @@ public actor ServiceContainer {
     }
 
     public func configureBundledTextReranker() async {
+        await configureBundledTextReranker(defaults: UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard)
+    }
+
+    private func configureBundledTextReranker(defaults: UserDefaults) async {
         guard textReranker == nil, let runtime = EttinReranker.bundledRuntimeURL,
               let assets = try? Self.rerankerAssets() else { return }
         for asset in assets {
@@ -829,7 +907,6 @@ public actor ServiceContainer {
         }
         let reranker = EttinReranker(executableURL: runtime, modelPath: Self.rerankerModelURL.path)
         textReranker = reranker
-        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         await dataAdapter?.setTextReranker(reranker, isEnabled: Self.rerankEnabledProvider(defaults: defaults))
     }
 

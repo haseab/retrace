@@ -145,6 +145,9 @@ public final class EmbeddingHelperClient: TextEmbedding, ImageEmbedding, @unchec
         var candidates: [URL] = []
         if let executable = Bundle.main.executableURL {
             candidates.append(executable.deletingLastPathComponent().appendingPathComponent(name))
+            // A bundled CLI executable may be Bundle.main rather than the containing application.
+            candidates.append(executable.deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("Library/Helpers/\(name)"))
         }
         let bundle = Bundle.main.bundleURL
         candidates.append(bundle.appendingPathComponent("Contents/Helpers/\(name)"))

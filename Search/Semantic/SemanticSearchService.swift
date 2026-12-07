@@ -17,7 +17,7 @@ import Shared
 /// Model: EmbeddingGemma 2, run by `RetraceEmbeddingHelper`. Prompts follow the model card: queries as
 /// `task: search result | query: …`, documents as `title: <window title> | text: <OCR text>`; images take no prompt.
 /// Owner: SEARCH agent
-public actor SemanticSearchService: SemanticSearchProtocol {
+public actor SemanticSearchService: ScopedSemanticRanking {
     /// Fewer characters of OCR text than this say too little to embed.
     static let minimumTextLength = 24
     /// OCR text past this is cut before embedding (the model reads about 2,000 tokens of one input).
@@ -93,7 +93,12 @@ public actor SemanticSearchService: SemanticSearchProtocol {
         await matches(for: query, limit: limit, gate: Self.defaultGate)
     }
 
-    func matches(for query: String, limit: Int, gate: Double) async -> [SemanticMatch] {
+    public func rank(for query: String, frameIDs: Set<Int64>) async -> [SemanticMatch] {
+        guard !frameIDs.isEmpty else { return [] }
+        return await matches(for: query, limit: frameIDs.count, gate: -.infinity, frameIDs: frameIDs)
+    }
+
+    func matches(for query: String, limit: Int, gate: Double, frameIDs: Set<Int64>? = nil) async -> [SemanticMatch] {
         guard isEnabled() else { return [] }
         let text = Self.queryText(query)
         guard !text.isEmpty, limit > 0 else { return [] }
@@ -119,7 +124,7 @@ public actor SemanticSearchService: SemanticSearchProtocol {
                 guard isEnabled() else { return [] }
                 try await loadIndexIfNeeded()
                 let generation = indexGeneration
-                let ranked = try await rankedMatches(for: queryVector, limit: limit, gate: gate)
+                let ranked = try await rankedMatches(for: queryVector, limit: limit, gate: gate, frameIDs: frameIDs)
                 matches = ranked.matches
                 if generation != indexGeneration {
                     continue   // the vectors were dropped under this ranking: rank again on the current ones
@@ -157,7 +162,8 @@ public actor SemanticSearchService: SemanticSearchProtocol {
     private func rankedMatches(
         for queryVector: [Float],
         limit: Int,
-        gate: Double
+        gate: Double,
+        frameIDs: Set<Int64>? = nil
     ) async throws -> (matches: [SemanticMatch], staleVectors: Int) {
         // Each kind is put on its own scale (image vectors sit at a different level than text vectors for
         // the same query). Everything from here to the fused list happens without suspending, so the scans
@@ -171,7 +177,10 @@ public actor SemanticSearchService: SemanticSearchProtocol {
             scans[kind] = scan
             // A frame is a match when either of its vectors stands out, so turning screenshots on never
             // hides a frame its text alone would have found. Where it ranks is decided below.
-            if kinds.count == 1 {
+            if let frameIDs {
+                // Scope before selecting any top results. Even low-scoring eligible vectors stay.
+                candidates.formUnion(frameIDs.filter { index.standing(of: $0, in: scan) != nil })
+            } else if kinds.count == 1 {
                 // One kind: its own order is the final order, so its best `limit` are all that can be returned.
                 candidates.formUnion(index.matches(in: scan, limit: limit, gate: gate, kind: kind).map(\.frameID))
             } else {
@@ -564,6 +573,7 @@ public actor SemanticSearchService: SemanticSearchProtocol {
                 case .phrase, .ignoredShellOption:
                     return token.text
                 case .term:
+                    if token.text == "AND" || token.text == "OR" { return nil }
                     let lowered = token.text.lowercased()
                     if ["app:", "after:", "before:"].contains(where: { lowered.hasPrefix($0) && lowered.count > $0.count }) {
                         return nil

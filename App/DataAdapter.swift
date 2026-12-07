@@ -55,6 +55,7 @@ public actor DataAdapter {
     private struct SegmentCacheKey: Hashable {
         let startDate: Date
         let endDate: Date
+        let overlapping: Bool
     }
 
     private struct SegmentCacheEntry {
@@ -897,13 +898,14 @@ public actor DataAdapter {
     }
 
     /// Get a single frame by ID with video info
-    public func getFrameWithVideoInfoByID(id: FrameID) async throws -> FrameWithVideoInfo? {
+    public func getFrameWithVideoInfoByID(id: FrameID, source: FrameSource? = nil) async throws -> FrameWithVideoInfo? {
         guard isInitialized else {
             throw DataAdapterError.notInitialized
         }
 
-        // Try Retrace first (more likely for recent frames)
-        if let frame = try await withNativeRead(
+        if let source, source != .native && source != .rewind { return nil }
+        // Preserve legacy native-first behavior only when no source was supplied.
+        if source != .rewind, let frame = try await withNativeRead(
             operation: "data_adapter.frame.by_id.native",
             { connection, config in
                 try Self.queryFrameWithVideoInfoByID(id: id, connection: connection, config: config)
@@ -913,7 +915,7 @@ public actor DataAdapter {
         }
 
         // Try Rewind if available
-        if hasRewindReadSource {
+        if source != .native, hasRewindReadSource {
             return try await withRewindRead(operation: "data_adapter.frame.by_id.rewind") { connection, config in
                 try Self.queryFrameWithVideoInfoByID(id: id, connection: connection, config: config)
             }
@@ -1104,12 +1106,12 @@ public actor DataAdapter {
     // MARK: - Segments
 
     /// Get segments in a time range
-    public func getSegments(from startDate: Date, to endDate: Date) async throws -> [Segment] {
+    public func getSegments(from startDate: Date, to endDate: Date, overlapping: Bool = false) async throws -> [Segment] {
         guard isInitialized else {
             throw DataAdapterError.notInitialized
         }
 
-        let cacheKey = SegmentCacheKey(startDate: startDate, endDate: endDate)
+        let cacheKey = SegmentCacheKey(startDate: startDate, endDate: endDate, overlapping: overlapping)
 
         // Check cache
         if let cached = segmentCache[cacheKey] {
@@ -1130,7 +1132,8 @@ public actor DataAdapter {
                     from: startDate,
                     to: effectiveEnd,
                     connection: connection,
-                    config: config
+                    config: config,
+                    overlapping: overlapping
                 )
             }
             allSegments.append(contentsOf: segments)
@@ -1148,7 +1151,8 @@ public actor DataAdapter {
                     from: queryStart,
                     to: endDate,
                     connection: connection,
-                    config: config
+                    config: config,
+                    overlapping: overlapping
                 )
             }
             allSegments.append(contentsOf: segments)
@@ -1708,6 +1712,9 @@ public actor DataAdapter {
     /// held back by more than `semanticDeadline` (longer only when there are none to show).
     /// Optional text reranking adds its bounded helper request after retrieval.
     public func search(query: SearchQuery, rerank: Bool = true) async throws -> SearchResults {
+        if let meaning = query.semanticRankQuery {
+            return try await semanticallyOrderedKeywordSearch(query: query, meaning: meaning)
+        }
         let results = try await hybridSearch(query: query)
         guard rerank else { return results }
         let began = Date()
@@ -1719,6 +1726,7 @@ public actor DataAdapter {
 
     /// UI refinement is separate from retrieval so first results never await the decision model.
     public func refineSearchResults(_ results: SearchResults, timeout: Duration = .seconds(135)) async -> SearchResults {
+        guard results.query.semanticRankQuery == nil else { return results }
         let began = Date()
         let task = Task { await self.rerankHybridResults(results.results, query: results.query) }
         // Initial results are already visible. The helper allows 120 seconds to start plus
@@ -1734,8 +1742,82 @@ public actor DataAdapter {
             searchTimeMs: results.searchTimeMs + Int(Date().timeIntervalSince(began) * 1000), nextCursor: results.nextCursor)
     }
 
+    /// FTS determines membership across every page and source. Meaning only determines order.
+    /// Recomputing on pagination deliberately revalidates current FTS eligibility and vector revisions.
+    private func semanticallyOrderedKeywordSearch(query: SearchQuery, meaning: String) async throws -> SearchResults {
+        guard query.retrievalMode == .fts, query.mode == .relevant,
+              !meaning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw SearchError.invalidQuery(reason: "Semantic ranking requires FTS retrieval, relevance order, and a nonempty meaning query.")
+        }
+        guard let ranker = semanticSearch as? any ScopedSemanticRanking else { throw SearchError.indexNotReady }
+        let began = Date()
+        var outcome = "failed"
+        var candidateCount = 0
+        var scoredCount = 0
+        defer {
+            let ms = Int(Date().timeIntervalSince(began) * 1000)
+            Log.recordLatency("search.semantic.rank_fts_ms", valueMs: Double(ms), category: .search,
+                              summaryEvery: 10, warningThresholdMs: 1000)
+            let metadata = "{\"outcome\":\"\(Task.isCancelled ? "cancelled" : outcome)\",\"candidates\":\(candidateCount),\"scored\":\(scoredCount),\"ms\":\(ms)}"
+            Task { [database] in try? await database.recordMetricEvent(metricType: .searchSemanticRanking, metadata: metadata) }
+        }
+        var candidates: [SearchResult] = []
+        var seen: Set<String> = []
+        var cursor: SearchPageCursor?
+        repeat {
+            try Task.checkCancellation()
+            let page = try await keywordSearch(query: SearchQuery(
+                text: query.text, filters: query.filters, limit: 500, cursor: cursor,
+                mode: .all, sortOrder: .newestFirst, retrievalMode: .fts
+            ))
+            for result in page.results {
+                let key = "\(result.source.rawValue):\(result.id.value)"
+                if seen.insert(key).inserted { candidates.append(result) }
+            }
+            let next = page.nextCursor
+            if let next, next == cursor { throw SearchError.invalidQuery(reason: "FTS pagination did not advance.") }
+            cursor = next
+        } while cursor != nil
+        candidateCount = candidates.count
+        let frameIDs = Set(candidates.filter { $0.source == .native }.map(\.id.value))
+        let scores = await ranker.rank(for: meaning, frameIDs: frameIDs)
+        try Task.checkCancellation()
+        var positions: [Int64: Int] = [:]
+        var semanticScores: [Int64: Double] = [:]
+        for score in scores where frameIDs.contains(score.frameID) && positions[score.frameID] == nil {
+            positions[score.frameID] = positions.count
+            semanticScores[score.frameID] = score.score
+        }
+        scoredCount = positions.count
+        let ordered = candidates.enumerated().sorted { lhs, rhs in
+            let a = lhs.element.source == .native ? positions[lhs.element.id.value] : nil
+            let b = rhs.element.source == .native ? positions[rhs.element.id.value] : nil
+            if a != b { return (a ?? Int.max) < (b ?? Int.max) }
+            return lhs.offset < rhs.offset
+        }.map { row -> SearchResult in
+            let result = row.element
+            guard result.source == .native, let score = semanticScores[result.id.value] else { return result }
+            return result.withSemanticScore(score, relevanceScore: result.relevanceScore)
+        }
+        let offset = min(ordered.count, max(0, query.cursor?.semanticRankOffset ?? query.offset))
+        let page = Array(ordered.dropFirst(offset).prefix(max(0, query.limit)))
+        let end = offset + page.count
+        outcome = ordered.isEmpty ? "no_results" : (scoredCount == 0 ? "unranked" : "succeeded")
+        return SearchResults(query: query, results: page,
+            searchTimeMs: Int(Date().timeIntervalSince(began) * 1000),
+            nextCursor: end < ordered.count && !page.isEmpty ? SearchPageCursor(semanticRankOffset: end) : nil)
+    }
+
     private func hybridSearch(query: SearchQuery) async throws -> SearchResults {
-        guard let semanticSearch, Self.couldAddSemanticMatches(for: query) else {
+        if query.retrievalMode == .fts { return try await keywordSearch(query: query) }
+        guard let semanticSearch else {
+            if query.retrievalMode == .semantic { throw SearchError.indexNotReady }
+            return try await keywordSearch(query: query)
+        }
+        guard Self.couldAddSemanticMatches(for: query) else {
+            if query.retrievalMode == .semantic {
+                return SearchResults(query: query, results: [], searchTimeMs: 0)
+            }
             return try await keywordSearch(query: query)
         }
 
@@ -1752,7 +1834,9 @@ public actor DataAdapter {
 
         let keywordResults: SearchResults
         do {
-            keywordResults = try await keywordSearch(query: query)
+            keywordResults = query.retrievalMode == .semantic
+                ? SearchResults(query: query, results: [], searchTimeMs: 0)
+                : try await keywordSearch(query: query)
         } catch {
             semanticTask?.cancel()
             throw error
@@ -1813,7 +1897,7 @@ public actor DataAdapter {
                 }
                 // A frame can contain every query word and still be missing from this page of keyword results
                 // (it ranked below the page). Such a frame was found by its words too: say so.
-                let containingQuery = try Self.framesMatchingKeywordQuery(
+                let containingQuery = query.retrievalMode == .semantic ? Set<Int64>() : try Self.framesMatchingKeywordQuery(
                     among: candidates.map(\.id.value),
                     query: query,
                     connection: connection
@@ -1827,13 +1911,19 @@ public actor DataAdapter {
             return keywordResults
         }
 
-        let merged = Self.mergeSemanticResults(
+        var merged = Self.mergeSemanticResults(
             keywordResults: keywordResults.results,
             matches: matches,
             semanticOnly: semanticOnly,
             mode: query.mode,
             isLookup: Self.isLookupQuery(query.text)
         )
+        if query.retrievalMode == .semantic {
+            if query.mode == .all {
+                merged.sort { query.sortOrder == .oldestFirst ? $0.timestamp < $1.timestamp : $0.timestamp > $1.timestamp }
+            }
+            merged = Array(merged.prefix(query.limit))
+        }
         let addedMs = Date().timeIntervalSince(keywordReady) * 1000
         Log.recordLatency(
             "search.semantic.added_ms",
@@ -1944,6 +2034,7 @@ public actor DataAdapter {
     /// The model sees a screenshot only when its pixels are final, the rule the image embeddings follow: a frame
     /// whose redaction has not been burned into the video yet is not looked at, and stays as an unchecked result.
     private func semanticCheckPlan(for results: SearchResults) async -> SemanticCheckPlan? {
+        guard results.query.semanticRankQuery == nil else { return nil }
         let query = results.query.text
         let checkable = results.results.filter { SemanticCheckSettings.judges($0, in: query) }
             .prefix(SemanticCheckSettings.depth)
@@ -3657,12 +3748,14 @@ public actor DataAdapter {
         from startDate: Date,
         to endDate: Date,
         connection: DatabaseConnection,
-        config: DatabaseConfig
+        config: DatabaseConfig,
+        overlapping: Bool = false
     ) throws -> [Segment] {
+        let predicate = overlapping ? "endDate > ? AND startDate < ?" : "startDate >= ? AND startDate <= ?"
         let sql = """
             SELECT id, bundleID, startDate, endDate, windowName, browserUrl, type
             FROM segment
-            WHERE startDate >= ? AND startDate <= ?
+            WHERE \(predicate)
             ORDER BY startDate ASC;
             """
 
@@ -3675,7 +3768,16 @@ public actor DataAdapter {
         var segments: [Segment] = []
         while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             if let segment = try? Self.parseSegment(statement: statement, config: config) {
-                segments.append(segment)
+                if overlapping {
+                    // Respect the handoff between sources before the CLI clips to its time window.
+                    let lower = max(segment.startDate, config.minimumDate ?? segment.startDate)
+                    let upper = min(segment.endDate, config.cutoffDate ?? segment.endDate)
+                    guard lower < upper else { continue }
+                    segments.append(Segment(id: segment.id, bundleID: segment.bundleID, startDate: lower, endDate: upper,
+                        windowName: segment.windowName, browserUrl: segment.browserUrl, type: segment.type))
+                } else {
+                    segments.append(segment)
+                }
             }
         }
 
@@ -4037,7 +4139,7 @@ public actor DataAdapter {
         hiddenTagId: Int64?
     ) throws -> SearchResults {
         let startTime = Date()
-        let ftsQueryComponents = parseFTSQueryComponents(query.text)
+        let ftsQueryComponents = try parseFTSQueryComponents(query.text)
         let ftsQuery = scopeToSearchableTextColumns(ftsQueryComponents)
         let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         let redactionReasonColumn = source == .rewind ? "NULL as redaction_reason" : "f.redactionReason as redaction_reason"
@@ -4550,7 +4652,7 @@ public actor DataAdapter {
     /// side can start alongside the keyword search). Only the first page does: keyword paging walks a BM25 or
     /// date cursor that meaning has no place in.
     static func couldAddSemanticMatches(for query: SearchQuery) -> Bool {
-        query.cursor == nil && query.offset == 0
+        query.retrievalMode != .fts && query.cursor == nil && query.offset == 0
             && !query.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -4576,7 +4678,9 @@ public actor DataAdapter {
     /// A short query, or one with a quoted phrase, is someone looking a name up: the frames that contain it
     /// come first.
     static func isLookupQuery(_ text: String) -> Bool {
-        let tokens = queryTokenizer.tokenize(text).filter { $0.kind == .term || $0.kind == .phrase }
+        let tokens = queryTokenizer.tokenize(text).filter {
+            $0.kind == .phrase || ($0.kind == .term && $0.text != "AND" && $0.text != "OR")
+        }
         return tokens.count <= 2 || tokens.contains { $0.kind == .phrase }
     }
 
@@ -4692,18 +4796,13 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         connection: DatabaseConnection
     ) throws -> Set<Int64> {
         guard !frameIDs.isEmpty else { return [] }
-        let required: [(words: [String], prefix: Bool)] = queryTokenizer.tokenize(query.text).compactMap { token in
-            let sanitized = token.sanitizedText
-            guard !sanitized.isEmpty else { return nil }
-            switch token.kind {
-            case .phrase:
-                return (keywordWords(in: sanitized), false)
-            case .term:
-                return (keywordWords(in: sanitized), !shouldUseExactMatch(sanitized))
-            case .excludedTerm, .excludedPhrase, .ignoredShellOption:
-                return nil
+        let boolean = try BooleanSearchQuery(query.text)
+        let required = boolean.groups.map { group in
+            group.map { token in
+                (words: keywordWords(in: token.sanitizedText),
+                 prefix: token.kind == .term && !shouldUseExactMatch(token.sanitizedText))
             }
-        }.filter { !$0.words.isEmpty }
+        }
         guard !required.isEmpty else { return [] }
 
         let placeholders = frameIDs.map { _ in "?" }.joined(separator: ", ")
@@ -4726,7 +4825,9 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
                 keywordWords(in: sqlite3_column_text(statement, Int32(column)).map { String(cString: $0) } ?? "")
             }
             let matches = columns.contains { words in
-                !words.isEmpty && required.allSatisfy { contains(words, $0.words, lastIsPrefix: $0.prefix) }
+                !words.isEmpty && required.contains { group in
+                    group.allSatisfy { contains(words, $0.words, lastIsPrefix: $0.prefix) }
+                }
             }
             if matches { found.insert(sqlite3_column_int64(statement, 0)) }
         }
@@ -4874,7 +4975,12 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         // The match is asked of each candidate's own document (by rowid), not of the whole index: an excluded
         // word can be in a large share of the history, and only these frames matter here. Excluded terms are
         // exact words or phrases, so each check is one small lookup.
-        let excludeTerms = parseFTSQueryComponents(query.text).excludeTerms
+        let excludeTerms = queryTokenizer.tokenize(query.text).compactMap { token -> String? in
+            switch token.kind {
+            case .excludedTerm, .excludedPhrase: return "\"\(token.sanitizedText)\""
+            default: return nil
+            }
+        }
         if !excludeTerms.isEmpty {
             let exclusionQuery = excludeTerms
                 .map { "(text:(\($0)) OR otherText:(\($0)))" }
@@ -4975,7 +5081,7 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         hiddenTagId: Int64?
     ) throws -> SearchResults {
         let startTime = Date()
-        let ftsQueryComponents = parseFTSQueryComponents(query.text)
+        let ftsQueryComponents = try parseFTSQueryComponents(query.text)
         let ftsQuery = scopeToSearchableTextColumns(ftsQueryComponents)
         let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         let redactionReasonColumn = source == .rewind ? "NULL as redaction_reason" : "f.redactionReason as redaction_reason"
@@ -5577,29 +5683,13 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         let excludeTerms: [String]
     }
 
-    private static func parseFTSQueryComponents(_ text: String) -> FTSQueryComponents {
-        var includeParts: [String] = []
-        var excludeTerms: [String] = []
-
-        for token in Self.queryTokenizer.tokenize(text) {
-            let sanitized = token.sanitizedText
-            guard !sanitized.isEmpty else {
-                continue
-            }
-
-            switch token.kind {
-            case .ignoredShellOption:
-                continue
-            case .excludedTerm, .excludedPhrase:
-                excludeTerms.append("\"\(sanitized)\"")
-            case .phrase:
-                includeParts.append("\"\(sanitized)\"")
-            case .term:
-                includeParts.append(formatUnquotedTerm(sanitized))
-            }
-        }
-
-        return FTSQueryComponents(includeParts: includeParts, excludeTerms: excludeTerms)
+    private static func parseFTSQueryComponents(_ text: String) throws -> FTSQueryComponents {
+        let boolean = try BooleanSearchQuery(text)
+        let include = boolean.includeFTSQuery(formatTerm: formatUnquotedTerm)
+        return FTSQueryComponents(
+            includeParts: include.isEmpty ? [] : [include],
+            excludeTerms: boolean.exclusions.map { "\"\($0.sanitizedText)\"" }
+        )
     }
 
     /// Restrict FTS MATCH to content columns only (exclude window title metadata).
@@ -5729,8 +5819,8 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
                 bindValues: [phrase]
             )
         case .tokens(let tokens):
-            // Exclusion must reject rows matching any token, so combine NOT LIKE terms with AND.
-            let tokenJoiner = negate ? " AND " : " OR "
+            // Require every included word. Exclusions reject any listed word via AND of NOT LIKE.
+            let tokenJoiner = " AND "
             let clause = tokens.map { _ in
                 "COALESCE(\(columnName), '') \(op) ?"
             }.joined(separator: tokenJoiner)
@@ -5846,7 +5936,6 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
 
     private static func parseSearchDedupeTokens(_ query: String) -> [SearchDedupeToken] {
         let normalizedQuery = query
-            .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedQuery.isEmpty else { return [] }
 
@@ -5860,7 +5949,8 @@ row.withSemanticScore(match.score, relevanceScore: max(match.score, 0) / (1 + ma
         }
 
         for token in Self.queryTokenizer.tokenize(normalizedQuery) {
-            let sanitized = token.sanitizedText
+            if token.kind == .term && (token.text == "AND" || token.text == "OR") { continue }
+            let sanitized = token.sanitizedText.lowercased()
             guard !sanitized.isEmpty else { continue }
 
             switch token.kind {

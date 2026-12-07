@@ -1105,6 +1105,7 @@ public actor AppCoordinator {
     public func initialize() async throws {
         Log.info("Initializing AppCoordinator...", category: .app)
         try await services.initialize()
+        await RetraceCLIService.flushPendingMetrics(coordinator: self)
 
         if await services.storage.isWALReady() {
             _ = scheduleCrashRecoveryIfNeeded(
@@ -1131,6 +1132,13 @@ public actor AppCoordinator {
         // Log auto-start state for debugging
         let shouldAutoStart = Self.shouldAutoStartRecording()
         Log.info("Auto-start recording check: shouldAutoStartRecording=\(shouldAutoStart)", category: .app)
+    }
+
+    /// Initialize the minimal read/query path needed for CLI commands.
+    public func initializeForCLI(includeRewind: Bool? = nil) async throws {
+        Log.info("Initializing AppCoordinator for CLI...", category: .app)
+        try await services.initializeForCLI(includeRewind: includeRewind)
+        Log.info("AppCoordinator CLI initialization complete", category: .app)
     }
 
     func runCrashRecoveryForTesting() async throws {
@@ -3969,7 +3977,8 @@ public actor AppCoordinator {
     /// Records, for every first page searched with semantic search able to run, how many results came from
     /// meaning alone (zero included, so the share of searches it helped can be worked out).
     private nonisolated func recordSemanticSearchMetricIfNeeded(for results: SearchResults) {
-        guard results.query.cursor == nil, results.query.offset == 0,
+        guard results.query.retrievalMode != .fts,
+              results.query.cursor == nil, results.query.offset == 0,
               ServiceContainer.isSemanticSearchUsable else { return }
         let semanticOnly = results.results.filter(\.isSemanticOnly).count
         let fields: [String: Any] = [
@@ -4292,7 +4301,16 @@ public actor AppCoordinator {
         }
     }
 
-    /// Loads the vectors and the model ahead of a search, so the first query doesn't wait for them.
+    nonisolated func prepareTextRerankerForCLI(defaults: UserDefaults) async {
+        await services.prepareTextRerankerForCLI(defaults: defaults)
+    }
+
+    /// CLI commands await cold preparation before entering the bounded hybrid retrieval path.
+    public nonisolated func prepareSemanticSearchForCLI() async {
+        await services.prepareSemanticSearchForCLI()
+    }
+
+    /// Loads the vectors and model ahead of UI search.
     public nonisolated func prepareSemanticSearch() {
         guard SemanticSearchSettings.isEnabled else { return }
         Task(priority: .userInitiated) {
@@ -4377,6 +4395,67 @@ public actor AppCoordinator {
             frameIndex: frameIndex,
             enforceTimestampMatch: shouldEnforceTimestampMatch
         )
+    }
+
+    /// Export a resolved frame image to disk from the app host.
+    /// This keeps the decode/write path inside the bundled app runtime.
+    public func exportFrameImage(
+        frameID: FrameID,
+        source: FrameSource? = nil,
+        outputPath: String,
+        overwrite: Bool
+    ) async throws -> Int {
+        guard let frameWithVideoInfo = try await getFrameWithVideoInfoByID(id: frameID, source: source) else {
+            throw NSError(
+                domain: "AppCoordinator",
+                code: 404,
+                userInfo: [NSLocalizedDescriptionKey: "Frame \(frameID.value) was not found."]
+            )
+        }
+
+        let frame = frameWithVideoInfo.frame
+        let imageData: Data
+
+        if let videoInfo = frameWithVideoInfo.videoInfo {
+            imageData = try await getFrameImageFromPath(
+                videoPath: videoInfo.videoPath,
+                frameIndex: videoInfo.frameIndex,
+                enforceTimestampMatch: false
+            )
+        } else if frame.videoID.value > 0 {
+            imageData = try await getFrameImageByIndex(
+                videoID: frame.videoID,
+                frameIndex: frame.frameIndexInSegment,
+                source: frame.source
+            )
+        } else {
+            throw NSError(
+                domain: "AppCoordinator",
+                code: 422,
+                userInfo: [NSLocalizedDescriptionKey: "Frame \(frameID.value) does not have exportable image data."]
+            )
+        }
+
+        let destinationURL = URL(fileURLWithPath: NSString(string: outputPath).expandingTildeInPath)
+        let parentDirectoryURL = destinationURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: parentDirectoryURL,
+            withIntermediateDirectories: true
+        )
+
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            guard overwrite else {
+                throw NSError(
+                    domain: "AppCoordinator",
+                    code: 409,
+                    userInfo: [NSLocalizedDescriptionKey: "Refusing to overwrite existing file at \(destinationURL.path)."]
+                )
+            }
+
+        }
+
+        try imageData.write(to: destinationURL, options: overwrite ? .atomic : .withoutOverwriting)
+        return imageData.count
     }
 
     /// Get frames in a time range
@@ -4568,13 +4647,14 @@ public actor AppCoordinator {
     }
 
     /// Get a single frame by ID with video info (optimized - single query with JOINs)
-    public func getFrameWithVideoInfoByID(id: FrameID) async throws -> FrameWithVideoInfo? {
+    public func getFrameWithVideoInfoByID(id: FrameID, source: FrameSource? = nil) async throws -> FrameWithVideoInfo? {
         guard let adapter = await services.dataAdapter else {
-            // Fallback to database
+            // The database fallback contains native frames only.
+            guard source == nil || source == .native else { return nil }
             return try await services.database.getFrameWithVideoInfoByID(id: id)
         }
 
-        return try await adapter.getFrameWithVideoInfoByID(id: id)
+        return try await adapter.getFrameWithVideoInfoByID(id: id, source: source)
     }
 
     public func getVisibleBlockBoundary(
@@ -4603,13 +4683,13 @@ public actor AppCoordinator {
 
     /// Get segments in a time range
     /// Seamlessly blends data from all sources via DataAdapter
-    public func getSegments(from startDate: Date, to endDate: Date) async throws -> [Segment] {
+    public func getSegments(from startDate: Date, to endDate: Date, overlapping: Bool = false) async throws -> [Segment] {
         guard let adapter = await services.dataAdapter else {
             // Fallback to database if adapter not available
             return try await services.database.getSegments(from: startDate, to: endDate)
         }
 
-        return try await adapter.getSegments(from: startDate, to: endDate)
+        return try await adapter.getSegments(from: startDate, to: endDate, overlapping: overlapping)
     }
 
     /// Get the most recent segment

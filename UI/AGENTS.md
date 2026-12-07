@@ -88,6 +88,7 @@ UI/
 │           ├── PrivateModeAutomationSettingsView.swift
 │           ├── PowerSettingsView.swift
 │           ├── TagManagementSettingsView.swift
+│           ├── AdvancedSettingsActions.swift # CLI installation controls and background launcher operations
 │           ├── AdvancedSettingsView.swift
 │           ├── SemanticSearchSettingsView.swift # Semantic Search card (Advanced tab + settings search); observes the shared SemanticSearchSettingsModel
 │           ├── SmarterSearchViews.swift # Consent sheet, model details, announcement and System Monitor card
@@ -848,3 +849,9 @@ Filter reloads coalesce and reject superseded results. URL/title actions use quo
 through the advanced metadata filter path and existing timeline-filter daily metrics.
 Quick-filter shortcuts defer to focused text editors and are consumed by the timeline
 panel before native key-equivalent handling.
+
+The search filter bar exposes Hybrid, Keywords (FTS), and Semantic candidate selection separately from order and text reranking. SearchViewModel caches the selection, propagates it through pagination/deeplinks, and records search_retrieval_mode_changed.
+
+CLI timeline links preserve an optional FrameSource through frame lookup and navigation filters; legacy links without a source retain their existing behavior. App-hosted CLI image exports carry the resolved source as well as the frame ID.
+
+CLI installation displays Command Conflict for unrelated command entries and disables Install, Repair, and Remove. The existing command location remains visible; users can move or rename that file themselves.
