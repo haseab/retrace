@@ -88,7 +88,8 @@ def main():
     destination = root/'Search/Reranker/Runtime'
     if destination.exists():
         raise SystemExit('Runtime already exists. Preserve or explicitly remove the previous generated runtime before replacing it.')
-    shutil.copytree(work/'dist/RetraceRerankerHelper', destination, symlinks=True)
+    shutil.copytree(work/'dist/RetraceRerankerHelper', destination, symlinks=True,
+                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     # SciPy's array-api compatibility modules use dynamic relative imports that
     # PyInstaller's current hook does not fully enumerate. Include their sources.
     scipy_root = subprocess.check_output([str(args.python), '-c',
