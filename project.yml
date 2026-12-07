@@ -162,6 +162,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: RetraceCLI
+        OTHER_SWIFT_FLAGS: "$(inherited) -parse-as-library"
         GENERATE_INFOPLIST_FILE: YES
         PRODUCT_BUNDLE_IDENTIFIER: io.retrace.app.cli
         SKIP_INSTALL: YES
