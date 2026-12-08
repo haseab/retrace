@@ -7,6 +7,10 @@ installing/downloading anything: --python <venv-python> --model-directory <model
 weights before --configure registers it. Restart Retrace after initial setup.
 """
 import argparse
+import os
+import shutil
+import tempfile
+import urllib.request
 import hashlib
 import json
 from pathlib import Path
@@ -37,11 +41,23 @@ def main():
     python = python.absolute()
     if model is None:
         model = args.runtime_root / 'model'
-        code = ('from huggingface_hub import snapshot_download;import sys;'
-                'snapshot_download(repo_id=sys.argv[1],revision=sys.argv[2],local_dir=sys.argv[3],'
-                'allow_patterns=sys.argv[4:])')
-        subprocess.run([str(python), '-c', code, identity['repo'], identity['revision'],
-                        str(model), *identity['files']], check=True)
+        for name, expected in identity['files'].items():
+            destination = model / name
+            if destination.is_file() and hashlib.sha256(destination.read_bytes()).hexdigest() == expected:
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=destination.parent, suffix='.download', delete=False) as file:
+                temporary = Path(file.name)
+            try:
+                url = 'https://cdn.retrace.to/models/ettin-68m/' + identity['revision'] + '/' + name
+                request = urllib.request.Request(url, headers={'User-Agent': 'Retrace-Model-Setup/1.0'})
+                with urllib.request.urlopen(request, timeout=120) as response, temporary.open('wb') as output:
+                    shutil.copyfileobj(response, output)
+                if hashlib.sha256(temporary.read_bytes()).hexdigest() != expected:
+                    raise SystemExit('Reranker asset checksum mismatch: ' + name)
+                os.replace(temporary, destination)
+            finally:
+                temporary.unlink(missing_ok=True)
     model = model.resolve()
     for name, expected in identity['files'].items():
         if hashlib.sha256((model / name).read_bytes()).hexdigest() != expected:

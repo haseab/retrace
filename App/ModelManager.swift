@@ -2,8 +2,8 @@ import CryptoKit
 import Foundation
 import Shared
 
-/// Manages runtime downloads of AI models (whisper.cpp + embeddings)
-/// Downloads models on first app launch with user consent
+/// Downloads pinned AI model weights from the Retrace CDN.
+/// Models are fetched on demand with user consent and reused for offline inference.
 /// Owner: APP integration
 public actor ModelManager {
 
@@ -32,9 +32,10 @@ public actor ModelManager {
     public static let whisperModel = ModelInfo(
         name: "Whisper Small",
         filename: "ggml-small.bin",
-        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
-        sizeBytes: 465_000_000, // ~465 MB
-        purpose: "Speech-to-text transcription"
+        url: "https://cdn.retrace.to/models/whisper-small/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.bin",
+        sizeBytes: 487_601_967, // ~488 MB
+        purpose: "Speech-to-text transcription",
+        sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"
     )
 
     /// EmbeddingGemma 2's text model (Google DeepMind, Apache 2.0), ggml-org's 8-bit GGUF at one pinned revision.
@@ -42,7 +43,7 @@ public actor ModelManager {
     public static let embeddingModel = ModelInfo(
         name: "EmbeddingGemma 2 (text)",
         filename: SemanticSearchSettings.modelFileName,
-        url: "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/bfcd298762cc34d0357ece5ebdd31791a3a374d8/embeddinggemma-2-Q8_0.gguf",
+        url: "https://cdn.retrace.to/models/embeddinggemma-2/bfcd298762cc34d0357ece5ebdd31791a3a374d8/embeddinggemma-2-Q8_0.gguf",
         sizeBytes: 309_855_456, // ~310 MB
         purpose: "Semantic search embeddings",
         sha256: "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135"
@@ -53,7 +54,7 @@ public actor ModelManager {
     public static let imageEncoderModel = ModelInfo(
         name: "EmbeddingGemma 2 (image encoder)",
         filename: SemanticSearchSettings.imageModelFileName,
-        url: "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/bfcd298762cc34d0357ece5ebdd31791a3a374d8/mmproj-embeddinggemma-2-Q8_0.gguf",
+        url: "https://cdn.retrace.to/models/embeddinggemma-2/bfcd298762cc34d0357ece5ebdd31791a3a374d8/mmproj-embeddinggemma-2-Q8_0.gguf",
         sizeBytes: 554_821_024, // ~555 MB
         purpose: "Semantic search over screenshots",
         sha256: "c4a8a52691ecef40618438928bdf9e68379b854e24166f292592353db0aab64f"

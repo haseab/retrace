@@ -408,3 +408,19 @@ The release script requires that helper and signs nested runtime code before
 archiving. End users do not install Python. Model weights are downloaded separately
 from the pinned manifest after confirmation. Verify the packaged helper with actual
 Metal inference and verify the signed/notarized app before publishing.
+
+### Model distribution
+
+AI model weights are downloaded only when their feature is enabled, from
+Retrace’s R2-backed CDN at `https://cdn.retrace.to/models/`. Downloads use immutable
+revision paths and pinned SHA-256 checksums. Valid existing models are reused;
+search and inference run locally after download, including while offline.
+The app bundle includes the inference runtime and attribution, but no model weights.
+
+Before changing a model URL or revision, mirror the upstream files unchanged into
+R2, retain their model cards and applicable licenses alongside them, and download
+every public CDN object to verify its exact size and SHA-256 against the pinned
+identity. Publish the objects before releasing an app that references them. Never
+overwrite a revision with different bytes or remove versions used by released apps.
+The release builder rejects bundled model weights. Run its filesystem checks with
+`python3 scripts/test_no_bundled_models.py`.

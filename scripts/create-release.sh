@@ -207,6 +207,8 @@ if [ ! -d "$APP_PATH" ]; then
     exit 1
 fi
 
+python3 scripts/check_no_bundled_models.py "$APP_PATH"
+
 echo -e "${GREEN}  Export successful!${NC}"
 
 # Summary
