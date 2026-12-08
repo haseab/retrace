@@ -6,13 +6,28 @@ import Database
 
 /// System monitor view showing background task status
 public struct SystemMonitorView: View {
-    @StateObject private var viewModel: SystemMonitorViewModel
-    private let coordinator: AppCoordinator
-    @StateObject private var scrollLatch = SystemMonitorScrollLatchState()
-    @State private var localScrollMonitor: Any?
+    @State private var migrationStatus = DatabaseMigrationStatus.inactive
 
-    public init(coordinator: AppCoordinator) {
+    @StateObject private var viewModel: SystemMonitorViewModel
+    @StateObject private var smarterSearchModel: SemanticSearchSettingsModel
+    private let coordinator: AppCoordinator
+    private let smarterSearchFocusRequest: UUID?
+    private static let smarterSearchProgressID = "smarter-search-progress"
+    @StateObject private var scrollLatch = HoverLatchedScrollMonitor<ScrollTarget>(
+        hoverPriority: [.cpu, .memory],
+        defaultTarget: .outer
+    )
+
+    private enum ScrollTarget {
+        case outer
+        case cpu
+        case memory
+    }
+
+    public init(coordinator: AppCoordinator, smarterSearchFocusRequest: UUID? = nil) {
+        self.smarterSearchFocusRequest = smarterSearchFocusRequest
         self.coordinator = coordinator
+        _smarterSearchModel = StateObject(wrappedValue: SemanticSearchSettingsModel.shared(for: coordinator))
         _viewModel = StateObject(wrappedValue: SystemMonitorViewModel(coordinator: coordinator))
     }
 
@@ -35,43 +50,62 @@ public struct SystemMonitorView: View {
                         .frame(maxWidth: monitorMaxWidth)
                         .frame(maxWidth: .infinity)
                         .padding(.horizontal, 32)
-                        .padding(.top, 28)
-                        .padding(.bottom, 24)
+                        .padding(.top, 16)
+                        .padding(.bottom, 12)
 
                     // Main content
-                    ScrollView(showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 16) {
-                            if viewModel.isMigrationMode {
-                                migrationModeBanner
-                                migrationProgressSection
-                            } else {
-                                ocrProcessingSection
-                                videoRewritingSection
-                                    .padding(.bottom, 40)
+                    ScrollViewReader { proxy in
+                        ScrollView(showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 20) {
+                                if migrationStatus.isActive {
+                                    VStack(alignment: .leading, spacing: 12) {
+                                        Text("Database Migration").font(.retraceTitle2)
+                                        Text(migrationStatus.message ?? "Preparing migration")
+                                        ProgressView(value: migrationStatus.progress)
+                                    }.padding()
+                                } else {
+                                    processingPipelinesSection(isCompactLayout: isCompactLayout)
+                                }
+
+                                processResourceSummarySection(isCompactLayout: isCompactLayout)
+
+                                // Future sections placeholder
+                                // - Data Transfers
+                                // - Migrations
                             }
-                            processResourceSummarySection(isCompactLayout: isCompactLayout)
+                            .frame(maxWidth: monitorMaxWidth)
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 32)
+                            .padding(.bottom, 32)
                         }
-                        .frame(maxWidth: monitorMaxWidth)
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 32)
-                        .padding(.bottom, 32)
+                        .scrollDisabled(isOuterScrollDisabled)
+                        .task(id: smarterSearchFocusRequest) {
+                            guard smarterSearchFocusRequest != nil else { return }
+                            await Task.yield()
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                proxy.scrollTo(Self.smarterSearchProgressID, anchor: .top)
+                            }
+                        }
                     }
-                    .scrollDisabled(isOuterScrollDisabled)
                 }
             }
         }
         .task {
-            await viewModel.startMonitoring()
+            viewModel.startMonitoring()
+        }
+        .task {
+            while !Task.isCancelled {
+                migrationStatus = coordinator.migrationStatusHolder.status
+                try? await Task.sleep(for: .milliseconds(250))
+            }
         }
         .onAppear {
             installScrollMonitorIfNeeded()
             ProcessCPUMonitor.shared.setConsumerVisible(.systemMonitor, isVisible: true)
-            if !coordinator.migrationStatusHolder.status.isActive {
-                DashboardViewModel.recordSystemMonitorOpened(
-                    coordinator: coordinator,
-                    source: "dashboard_window"
-                )
-            }
+            DashboardViewModel.recordSystemMonitorOpened(
+                coordinator: coordinator,
+                source: "dashboard_window"
+            )
         }
         .onDisappear {
             removeScrollMonitor()
@@ -79,8 +113,8 @@ public struct SystemMonitorView: View {
             viewModel.stopMonitoring()
         }
         .background(
+            // Cmd+[ to go back to dashboard
             Button("") {
-                guard !viewModel.isMigrationMode else { return }
                 NotificationCenter.default.post(name: .openDashboard, object: nil)
             }
             .keyboardShortcut("[", modifiers: .command)
@@ -123,40 +157,35 @@ public struct SystemMonitorView: View {
     // MARK: - Header
 
     @State private var isHoveringBack = false
+    @State private var isHoveringHelp = false
     @State private var isHoveringSettings = false
     @State private var settingsRotation: Double = 0
 
     private var header: some View {
         HStack(alignment: .center) {
-            Group {
-                if viewModel.isMigrationMode {
-                    Color.clear
-                        .frame(width: 92, height: 32)
+            // Back button
+            Button(action: {
+                NotificationCenter.default.post(name: .openDashboard, object: nil)
+            }) {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("Dashboard")
+                        .font(.retraceCaptionMedium)
+                }
+                .foregroundColor(.retraceSecondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.white.opacity(isHoveringBack ? 0.08 : 0.05))
+                .cornerRadius(8)
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                isHoveringBack = hovering
+                if hovering {
+                    NSCursor.pointingHand.push()
                 } else {
-                    Button(action: {
-                        NotificationCenter.default.post(name: .openDashboard, object: nil)
-                    }) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text("Dashboard")
-                                .font(.retraceCaptionMedium)
-                        }
-                        .foregroundColor(.retraceSecondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color.white.opacity(isHoveringBack ? 0.08 : 0.05))
-                        .cornerRadius(8)
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { hovering in
-                        isHoveringBack = hovering
-                        if hovering {
-                            NSCursor.pointingHand.push()
-                        } else {
-                            NSCursor.pop()
-                        }
-                    }
+                    NSCursor.pop()
                 }
             }
 
@@ -175,150 +204,95 @@ public struct SystemMonitorView: View {
 
             Spacer()
 
-            // Right side: Live indicator + Settings button
+            // Right side: Live indicator + Help + Settings button
             HStack(spacing: 12) {
                 // Live indicator
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(viewModel.isMigrationMode ? Color.orange : Color.green)
+                        .fill(Color.green)
                         .frame(width: 8, height: 8)
                         .overlay(
                             Circle()
-                                .stroke((viewModel.isMigrationMode ? Color.orange : Color.green).opacity(0.5), lineWidth: 2)
+                                .stroke(Color.green.opacity(0.5), lineWidth: 2)
                                 .scaleEffect(viewModel.pulseScale)
                                 .opacity(viewModel.pulseOpacity)
                         )
 
-                    Text(viewModel.isMigrationMode ? "Migration" : "Live")
+                    Text("Live")
                         .font(.retraceCaption2Medium)
                         .foregroundColor(.retraceSecondary)
                 }
 
-                if !viewModel.isMigrationMode {
-                    Button(action: {
-                        withAnimation(.easeInOut(duration: 0.3)) {
-                            settingsRotation += 90
-                        }
-                        DashboardViewModel.recordSystemMonitorSettingsOpened(
-                            coordinator: coordinator,
-                            source: "monitor_header_settings"
-                        )
-                        NotificationCenter.default.post(name: .openSettingsPower, object: nil)
-                    }) {
-                        Image(systemName: "gearshape")
-                            .font(.retraceCalloutMedium)
-                            .foregroundColor(.retraceSecondary)
-                            .rotationEffect(.degrees(settingsRotation + (isHoveringSettings ? 30 : 0)))
-                            .animation(.easeInOut(duration: 0.2), value: isHoveringSettings)
-                            .padding(10)
-                            .background(Color.white.opacity(0.05))
-                            .cornerRadius(8)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .contentShape(Rectangle())
-                    .onHover { hovering in
-                        isHoveringSettings = hovering
-                        if hovering {
-                            NSCursor.pointingHand.push()
-                        } else {
-                            NSCursor.pop()
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var migrationModeBanner: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.retraceCallout)
-                .foregroundColor(.orange)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Migration mode active")
-                    .font(.retraceCalloutBold)
-                    .foregroundColor(.retracePrimary)
-
-                Text("Other views are unavailable until the database migration finishes. OCR progress, timeline, search, dashboard, and settings are blocked during this operation.")
-                    .font(.retraceCaption)
-                    .foregroundColor(.retraceSecondary)
-            }
-
-            Spacer()
-        }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 14)
-                .fill(Color.orange.opacity(0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .stroke(Color.orange.opacity(0.25), lineWidth: 1)
-        )
-    }
-
-    private var migrationProgressSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Image(systemName: "externaldrive.badge.timemachine")
-                    .font(.retraceCallout)
-                    .foregroundColor(.retraceSecondary)
-                Text("Database Migration")
-                    .font(.retraceCalloutBold)
-                    .foregroundColor(.retracePrimary)
-                Spacer()
-                Text(viewModel.migrationPhaseLabel)
-                    .font(.retraceCaption2Bold)
-                    .foregroundColor(.orange)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.orange.opacity(0.12))
-                    .cornerRadius(999)
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                GeometryReader { geometry in
-                    ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 999)
-                            .fill(Color.white.opacity(0.06))
-                        RoundedRectangle(cornerRadius: 999)
-                            .fill(
-                                LinearGradient(
-                                    colors: [Color.orange.opacity(0.8), Color.retraceAccent.opacity(0.8)],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                            .frame(width: geometry.size.width * viewModel.migrationProgress)
-                    }
-                }
-                .frame(height: 10)
-
-                HStack {
-                    Text(viewModel.migrationMessage)
-                        .font(.retraceCaption)
+                Button(action: {
+                    DashboardViewModel.recordHelpOpened(
+                        coordinator: coordinator,
+                        source: "system_monitor_header"
+                    )
+                    NotificationCenter.default.post(name: .openFeedback, object: nil)
+                }) {
+                    Image(systemName: "questionmark.circle")
+                        .font(.retraceCalloutMedium)
                         .foregroundColor(.retraceSecondary)
-                    Spacer()
-                    Text(viewModel.migrationETA)
-                        .font(.retraceCaption2Bold)
-                        .foregroundColor(.retracePrimary)
+                        .padding(10)
+                        .background(Color.white.opacity(0.05))
+                        .cornerRadius(8)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .contentShape(Rectangle())
+                .keyboardShortcut("h", modifiers: [.command, .shift])
+                .help("Help")
+                .scaleEffect(isHoveringHelp ? 1.03 : 1.0)
+                .animation(.easeOut(duration: 0.12), value: isHoveringHelp)
+                .onHover { hovering in
+                    isHoveringHelp = hovering
+                    if hovering {
+                        NSCursor.pointingHand.push()
+                    } else {
+                        NSCursor.pop()
+                    }
+                }
+
+                // Settings button
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.3)) {
+                        settingsRotation += 90
+                    }
+                    DashboardViewModel.recordSystemMonitorSettingsOpened(
+                        coordinator: coordinator,
+                        source: "monitor_header_settings"
+                    )
+                    NotificationCenter.default.post(name: .openSettingsPower, object: nil)
+                }) {
+                    Image(systemName: "gearshape")
+                        .font(.retraceCalloutMedium)
+                        .foregroundColor(.retraceSecondary)
+                        .rotationEffect(.degrees(settingsRotation + (isHoveringSettings ? 30 : 0)))
+                        .animation(.easeInOut(duration: 0.2), value: isHoveringSettings)
+                        .padding(10)
+                        .background(Color.white.opacity(0.05))
+                        .cornerRadius(8)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .contentShape(Rectangle())
+                .help("Settings")
+                .onHover { hovering in
+                    isHoveringSettings = hovering
+                    if hovering {
+                        NSCursor.pointingHand.push()
+                    } else {
+                        NSCursor.pop()
+                    }
                 }
             }
         }
-        .padding(18)
-        .background(
-            RoundedRectangle(cornerRadius: 16)
-                .fill(Color.white.opacity(0.03))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(Color.white.opacity(0.08), lineWidth: 1)
-        )
     }
 
     // MARK: - OCR Processing Section
@@ -509,10 +483,19 @@ public struct SystemMonitorView: View {
         }
     }
 
+    private var frameEncodingSection: some View {
+        activityMonitorCard(
+            model: encodingCardModel,
+            hoveredIndex: $viewModel.hoveredEncodingBarIndex
+        ) {
+            EmptyView()
+        }
+    }
+
     private var ocrMonitorCardModel: ActivityMonitorCardModel {
         ActivityMonitorCardModel(
             icon: "text.viewfinder",
-            title: "OCR Processing",
+            title: "OCR Processing (Extracting Screenshot Text)",
             statusText: viewModel.ocrStatusBadgeText,
             statusColor: viewModel.ocrStatusColor,
             metricTitle: "Frames processed",
@@ -526,14 +509,39 @@ public struct SystemMonitorView: View {
             queueDepth: viewModel.ocrQueueDepth,
             etaText: viewModel.ocrEtaText,
             etaSuffixText: viewModel.ocrEtaSuffixText,
-            backlogAxisLabel: "backlog"
+            backlogAxisLabel: "backlog",
+            historyWindowMinutes: viewModel.ocrHistoryWindowMinutes,
+            maxVisibleBacklogBars: 10
+        )
+    }
+
+    private var encodingCardModel: ActivityMonitorCardModel {
+        ActivityMonitorCardModel(
+            icon: "video",
+            title: "Frame Encoding (Compression)",
+            statusText: viewModel.encodingBufferStatusBadgeText,
+            statusColor: viewModel.encodingBufferStatusColor,
+            metricTitle: "Frames encoded",
+            history: viewModel.encodingHistory,
+            completedLast30Minutes: viewModel.encodedLast30Min,
+            completedLabel: "encoded",
+            activeCount: nil,
+            activeLabel: nil,
+            pendingCount: viewModel.encodedPendingCount,
+            pendingLabel: "buffered",
+            queueDepth: viewModel.encodedQueueDepth,
+            etaText: viewModel.encodingEtaText,
+            etaSuffixText: viewModel.encodingEtaSuffixText,
+            backlogAxisLabel: "buffer",
+            historyWindowMinutes: viewModel.encodingHistoryWindowMinutes,
+            maxVisibleBacklogBars: 3
         )
     }
 
     private var videoRewritingCardModel: ActivityMonitorCardModel {
         ActivityMonitorCardModel(
             icon: "film.stack",
-            title: "Video Rewriting",
+            title: "Video Rewriting (Redaction)",
             statusText: viewModel.rewriteStatusBadgeText,
             statusColor: viewModel.rewriteStatusColor,
             metricTitle: "Frames rewritten",
@@ -547,7 +555,9 @@ public struct SystemMonitorView: View {
             queueDepth: viewModel.rewriteQueueDepth,
             etaText: viewModel.rewriteEtaText,
             etaSuffixText: viewModel.rewriteEtaSuffixText,
-            backlogAxisLabel: "queue"
+            backlogAxisLabel: "queue",
+            historyWindowMinutes: viewModel.rewriteHistoryWindowMinutes,
+            maxVisibleBacklogBars: 3
         )
     }
 
@@ -569,12 +579,12 @@ public struct SystemMonitorView: View {
                 statusBadge(text: model.statusText, color: model.statusColor)
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 14)
+                .padding(.vertical, 8)
 
             Divider()
                 .background(Color.white.opacity(0.06))
 
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Text(model.metricTitle)
                         .font(.retraceCaption)
@@ -582,7 +592,7 @@ public struct SystemMonitorView: View {
                     Text("·")
                         .font(.retraceCaption2)
                         .foregroundColor(.retraceSecondary.opacity(0.5))
-                    Text("Last 30 min")
+                    Text("Last \(model.historyWindowMinutes) min")
                         .font(.retraceCaption2)
                         .foregroundColor(.retraceSecondary.opacity(0.7))
                     Spacer()
@@ -591,28 +601,29 @@ public struct SystemMonitorView: View {
                 ActivityBarChart(
                     dataPoints: model.history,
                     pendingCount: model.pendingCount,
-                    processingCount: model.activeCount,
+                    processingCount: model.activeCount ?? 0,
                     completedTint: model.completedTint,
                     activeTint: model.activeTint,
                     pendingTint: model.pendingTint,
                     backlogLabel: model.backlogAxisLabel,
+                    maxVisibleBacklogBars: model.maxVisibleBacklogBars,
                     hoveredIndex: hoveredIndex
                 )
-                .frame(height: 140)
+                .frame(height: 88)
             }
-            .padding(.vertical, 16)
+            .padding(.vertical, 8)
             .padding(.horizontal, 20)
 
             Divider()
                 .background(Color.white.opacity(0.06))
 
-            HStack(spacing: 16) {
+            HStack(spacing: 10) {
                 HStack(spacing: 4) {
                     Text("\(model.completedLast30Minutes)")
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .foregroundColor(model.completedTint)
                     if model.isIdle {
-                        Text("\(model.completedLabel) in the last 30 minutes")
+                        Text("\(model.completedLabel) in the last \(model.historyWindowMinutes) minutes")
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary.opacity(0.7))
                     } else {
@@ -622,34 +633,42 @@ public struct SystemMonitorView: View {
                     }
                 }
 
-                if model.activeCount > 0 {
+                if let activeCount = model.activeCount,
+                   activeCount > 0,
+                   let activeLabel = model.activeLabel {
                     Circle()
                         .fill(Color.retraceSecondary.opacity(0.3))
                         .frame(width: 3, height: 3)
 
                     HStack(spacing: 4) {
-                        Text("\(model.activeCount)")
+                        Text("\(activeCount)")
                             .font(.system(size: 14, weight: .semibold, design: .rounded))
                             .foregroundColor(model.activeTint)
-                        Text(model.activeLabel)
+                        Text(activeLabel)
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary.opacity(0.7))
                     }
                 }
 
                 if model.pendingCount > 0 {
-                    Circle()
-                        .fill(Color.retraceSecondary.opacity(0.3))
-                        .frame(width: 3, height: 3)
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(Color.retraceSecondary.opacity(0.3))
+                            .frame(width: 3, height: 3)
 
-                    HStack(spacing: 4) {
-                        Text("\(model.pendingCount)")
-                            .font(.system(size: 14, weight: .semibold, design: .rounded))
-                            .foregroundColor(model.pendingTint)
-                        Text(model.pendingLabel)
-                            .font(.retraceCaption2)
-                            .foregroundColor(.retraceSecondary.opacity(0.7))
+                        HStack(spacing: 4) {
+                            Text("\(model.pendingCount)")
+                                .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                .foregroundColor(model.pendingTint)
+                            Text(model.pendingLabel)
+                                .font(.retraceCaption2)
+                                .foregroundColor(.retraceSecondary.opacity(0.7))
+                        }
                     }
+                    .transition(.asymmetric(
+                        insertion: .move(edge: .trailing).combined(with: .opacity),
+                        removal: .opacity
+                    ))
                 }
 
                 Spacer()
@@ -665,10 +684,13 @@ public struct SystemMonitorView: View {
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary.opacity(0.7))
                     }
+                    .transition(.opacity.combined(with: .move(edge: .trailing)))
                 }
             }
-            .padding(.vertical, 12)
+            .padding(.vertical, 8)
             .padding(.horizontal, 16)
+            .animation(.spring(response: 0.28, dampingFraction: 0.84), value: model.pendingCount > 0)
+            .animation(.spring(response: 0.28, dampingFraction: 0.84), value: model.queueDepth > 0)
 
             footer()
         }
@@ -686,11 +708,11 @@ public struct SystemMonitorView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "gauge.with.needle")
-                    .font(.retraceCallout)
+                    .font(.retraceHeadline)
                     .foregroundColor(.retraceSecondary)
 
                 Text("Process Resource Logs (last 12h)")
-                    .font(.retraceCalloutBold)
+                    .font(.retraceHeadline)
                     .foregroundColor(.retracePrimary)
 
                 Spacer()
@@ -741,10 +763,59 @@ public struct SystemMonitorView: View {
         )
     }
 
+    private func processingPipelinesSection(isCompactLayout: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.retraceHeadline)
+                    .foregroundColor(.retraceSecondary)
+
+                Text("Processing Pipelines")
+                    .font(.retraceHeadline)
+                    .foregroundColor(.retracePrimary)
+
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 12)
+
+            Divider()
+                .background(Color.white.opacity(0.06))
+
+            VStack(alignment: .leading, spacing: 20) {
+                if isCompactLayout {
+                    frameEncodingSection
+                    videoRewritingSection
+                } else {
+                    HStack(alignment: .top, spacing: 18) {
+                        frameEncodingSection
+                            .frame(maxWidth: .infinity, alignment: .top)
+                        videoRewritingSection
+                            .frame(maxWidth: .infinity, alignment: .top)
+                    }
+                }
+
+                ocrProcessingSection
+                if smarterSearchModel.shouldShowProgressCard {
+                    SmarterSearchMonitorCard(model: smarterSearchModel)
+                        .id(Self.smarterSearchProgressID)
+                }
+            }
+            .padding(16)
+        }
+        .background(Color.white.opacity(0.02))
+        .cornerRadius(12)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.white.opacity(0.06), lineWidth: 1)
+        )
+    }
+
     private var processCPUSummarySection: some View {
         ProcessCPUSummaryCard(
             onRowsHoverChanged: { hovering in
-                scrollLatch.updateHover(cpu: hovering)
+                scrollLatch.updateHoveredTarget(.cpu, isHovering: hovering)
             },
             isRowsScrollEnabled: isCPUScrollEnabled,
             showsOCRBacklogAttribution: viewModel.shouldShowOCRBacklogAttribution
@@ -754,7 +825,14 @@ public struct SystemMonitorView: View {
     private var processMemorySummarySection: some View {
         ProcessMemorySummaryCard(
             onRowsHoverChanged: { hovering in
-                scrollLatch.updateHover(memory: hovering)
+                scrollLatch.updateHoveredTarget(.memory, isHovering: hovering)
+            },
+            onRetraceRowToggle: { expanded in
+                DashboardViewModel.recordSystemMonitorMemoryLogToggle(
+                    coordinator: coordinator,
+                    source: "monitor_memory_log_retrace_row",
+                    expanded: expanded
+                )
             },
             isRowsScrollEnabled: isMemoryScrollEnabled,
             showsOCRBacklogAttribution: viewModel.shouldShowOCRBacklogAttribution
@@ -804,100 +882,13 @@ public struct SystemMonitorView: View {
     }
 
     private func installScrollMonitorIfNeeded() {
-        guard localScrollMonitor == nil else { return }
-
-        localScrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
-            scrollLatch.handleScrollEvent(event)
-            return event
+        scrollLatch.installMonitorIfNeeded { event in
+            event.window?.title == "System Monitor"
         }
     }
 
     private func removeScrollMonitor() {
-        if let localScrollMonitor {
-            NSEvent.removeMonitor(localScrollMonitor)
-            self.localScrollMonitor = nil
-        }
-        scrollLatch.reset()
-    }
-}
-
-@MainActor
-private final class SystemMonitorScrollLatchState: ObservableObject {
-    enum ScrollTarget {
-        case outer
-        case cpu
-        case memory
-    }
-
-    @Published private(set) var latchedTarget: ScrollTarget?
-
-    private var isHoveringCPULogTable = false
-    private var isHoveringMemoryLogTable = false
-    private var lastScrollTimestamp: CFAbsoluteTime = 0
-    private var releaseWorkItem: DispatchWorkItem?
-
-    private let scrollSequenceGap: CFAbsoluteTime = 0.12
-    private let releaseDelay: TimeInterval = 0.16
-    private let systemMonitorWindowTitle = "System Monitor"
-
-    func updateHover(cpu: Bool? = nil, memory: Bool? = nil) {
-        if let cpu {
-            isHoveringCPULogTable = cpu
-        }
-        if let memory {
-            isHoveringMemoryLogTable = memory
-        }
-    }
-
-    func handleScrollEvent(_ event: NSEvent) {
-        guard event.window?.title == systemMonitorWindowTitle else { return }
-
-        let now = CFAbsoluteTimeGetCurrent()
-        let phase = event.phase
-        let momentumPhase = event.momentumPhase
-        let startedByPhase = phase.contains(.began) || phase.contains(.mayBegin)
-        let startedByGap = latchedTarget == nil || (now - lastScrollTimestamp) > scrollSequenceGap
-
-        if startedByPhase || startedByGap {
-            latchedTarget = hoveredTarget
-        }
-        lastScrollTimestamp = now
-
-        releaseWorkItem?.cancel()
-        let hasEnded = phase.contains(.ended) || phase.contains(.cancelled) ||
-            momentumPhase.contains(.ended) || momentumPhase.contains(.cancelled)
-        if hasEnded {
-            latchedTarget = nil
-            return
-        }
-
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.latchedTarget = nil
-        }
-        releaseWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + releaseDelay, execute: workItem)
-    }
-
-    func reset() {
-        releaseWorkItem?.cancel()
-        releaseWorkItem = nil
-        latchedTarget = nil
-        isHoveringCPULogTable = false
-        isHoveringMemoryLogTable = false
-    }
-
-    private var hoveredTarget: ScrollTarget {
-        if isHoveringCPULogTable {
-            return .cpu
-        }
-        if isHoveringMemoryLogTable {
-            return .memory
-        }
-        return .outer
-    }
-
-    deinit {
-        releaseWorkItem?.cancel()
+        scrollLatch.removeMonitor()
     }
 }
 
@@ -910,8 +901,8 @@ private struct ActivityMonitorCardModel {
     let history: [ProcessingDataPoint]
     let completedLast30Minutes: Int
     let completedLabel: String
-    let activeCount: Int
-    let activeLabel: String
+    let activeCount: Int?
+    let activeLabel: String?
     let pendingCount: Int
     let pendingLabel: String
     let queueDepth: Int
@@ -921,6 +912,8 @@ private struct ActivityMonitorCardModel {
     let activeTint: Color = .green
     let pendingTint: Color = .orange
     let backlogAxisLabel: String
+    let historyWindowMinutes: Int
+    let maxVisibleBacklogBars: Int
 
     var isIdle: Bool {
         queueDepth == 0
@@ -930,6 +923,16 @@ private struct ActivityMonitorCardModel {
 // MARK: - Processing Bar Chart
 
 struct ActivityBarChart: View {
+    struct LayoutMetrics {
+        let chartHeight: CGFloat
+        let chartWidth: CGFloat
+        let barWidth: CGFloat
+        let backlogWidth: CGFloat
+        let separatorWidth: CGFloat
+        let totalBacklogBarCount: Int
+        let visibleBacklogBarCount: Int
+    }
+
     let dataPoints: [ProcessingDataPoint]
     let pendingCount: Int
     let processingCount: Int
@@ -937,6 +940,7 @@ struct ActivityBarChart: View {
     let activeTint: Color
     let pendingTint: Color
     let backlogLabel: String
+    let maxVisibleBacklogBars: Int
     @Binding var hoveredIndex: Int?
 
     // Backlog hover state
@@ -944,43 +948,66 @@ struct ActivityBarChart: View {
 
     // Cap for each backlog bar and maximum number of visible backlog bars.
     private let backlogBarCap = 100
-    private let maxVisibleBacklogBars = 10
-    private let tooltipEstimatedHeight: CGFloat = 56
+    private let standardTooltipEstimatedHeight: CGFloat = 56
+    private let liveTooltipEstimatedHeight: CGFloat = 76
     private let tooltipGapAboveBar: CGFloat = 8
     private let tooltipTopOverflowAllowance: CGFloat = 14
+    private var tooltipBubbleWidth: CGFloat {
+        // Include chip padding and bubble padding so the entire count fits at its normal font size.
+        let countLength = max(
+            dataPoints.map { String($0.count).count }.max() ?? 1,
+            String(processingCount).count + 1
+        )
+        return max(76, CGFloat(countLength) * 8 + 40)
+    }
+    private let tooltipHorizontalOverflowAllowance: CGFloat = 20
+    private let tooltipPointerInset: CGFloat = 14
+    private let backlogTransitionAnimation = Animation.spring(response: 0.28, dampingFraction: 0.84)
 
     var body: some View {
         GeometryReader { geometry in
-            let totalWidth = geometry.size.width
             let xAxisHeight: CGFloat = 1  // x-axis line
             let labelPadding: CGFloat = 4  // space between axis and labels
             let labelHeight: CGFloat = 12  // actual label height
-            let bottomAreaHeight = xAxisHeight + labelPadding + labelHeight
-            let chartHeight = geometry.size.height - bottomAreaHeight
-
-            // Reserve space for backlog section if there's pending work
-            let hasBacklog = pendingCount > 0
-            // Total backlog bars represented by pending count (each bar shows up to backlogBarCap)
-            let totalBacklogBarCount = hasBacklog ? max(1, Int(ceil(Double(pendingCount) / Double(backlogBarCap)))) : 0
-            // Render only the most recent backlog bars to avoid overflow in the chart UI.
-            let visibleBacklogBarCount = min(totalBacklogBarCount, maxVisibleBacklogBars)
-            let singleBarWidth: CGFloat = 28
             let backlogSpacing: CGFloat = 2
-            let backlogWidth: CGFloat = hasBacklog ? CGFloat(visibleBacklogBarCount) * singleBarWidth + CGFloat(max(0, visibleBacklogBarCount - 1)) * backlogSpacing + 12 : 0
-            let separatorWidth: CGFloat = hasBacklog ? 12 : 0
-            let chartWidth = totalWidth - backlogWidth - separatorWidth
-
             let spacing: CGFloat = 1
-            let barWidth = max(3, (chartWidth - CGFloat(dataPoints.count - 1) * spacing) / CGFloat(dataPoints.count))
+            let singleBarWidth: CGFloat = 28
+            let metrics = Self.layoutMetrics(
+                totalWidth: geometry.size.width,
+                totalHeight: geometry.size.height,
+                dataPointCount: dataPoints.count,
+                pendingCount: pendingCount,
+                backlogBarCap: backlogBarCap,
+                maxVisibleBacklogBars: maxVisibleBacklogBars,
+                xAxisHeight: xAxisHeight,
+                labelPadding: labelPadding,
+                labelHeight: labelHeight,
+                singleBarWidth: singleBarWidth,
+                backlogSpacing: backlogSpacing,
+                spacing: spacing
+            )
+            let chartHeight = metrics.chartHeight
+            let chartWidth = metrics.chartWidth
+            let barWidth = metrics.barWidth
+            let backlogWidth = metrics.backlogWidth
+            let separatorWidth = metrics.separatorWidth
+            let totalBacklogBarCount = metrics.totalBacklogBarCount
+            let visibleBacklogBarCount = metrics.visibleBacklogBarCount
+            let hasBacklog = totalBacklogBarCount > 0
 
             // For live bar: total = processed this minute + currently processing
             let lastIndex = dataPoints.count - 1
             let liveProcessedCount = dataPoints.last?.count ?? 0
             let liveTotalForScaling = liveProcessedCount + processingCount
 
-            // Scale based on max of historical data, live total, or backlog cap
+            // Scale based on the observed chart data, then round up to a "nice" axis value.
             let historicalMax = dataPoints.map(\.count).max() ?? 1
-            let maxValue = max(historicalMax, liveTotalForScaling, backlogBarCap, 1)
+            let maxValue = Self.yAxisUpperBound(
+                historicalMax: historicalMax,
+                liveTotal: liveTotalForScaling,
+                pendingCount: pendingCount,
+                backlogBarCap: backlogBarCap
+            )
 
             VStack(spacing: 0) {
                 HStack(alignment: .bottom, spacing: 0) {
@@ -998,8 +1025,7 @@ struct ActivityBarChart: View {
                                     maxValue: maxValue,
                                     barWidth: barWidth,
                                     height: chartHeight,
-                                    isHovered: isHovered,
-                                    index: index
+                                    isHovered: isHovered
                                 )
                             } else {
                                 // Historical bar (blue)
@@ -1015,20 +1041,36 @@ struct ActivityBarChart: View {
                                 .fill(completedTint.opacity(isHovered ? 0.9 : 0.6))
                                 .frame(width: barWidth, height: max(barHeight, point.count > 0 ? 3 : 1))
                                 .animation(.easeOut(duration: 0.15), value: isHovered)
-                                .contentShape(Rectangle().size(width: barWidth, height: chartHeight))
-                                .onHover { hovering in
-                                    hoveredIndex = hovering ? index : nil
-                                }
                             }
                         }
                     }
                     .frame(width: chartWidth, height: chartHeight, alignment: .bottom)
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            hoveredIndex = Self.hoveredDataIndex(
+                                at: location.x,
+                                dataPointCount: dataPoints.count,
+                                barWidth: barWidth,
+                                spacing: spacing
+                            )
+                        case .ended:
+                            hoveredIndex = nil
+                        }
+                    }
                     .overlay(alignment: .top) {
                         // Tooltip for main chart (index >= 0 excludes backlog hover which uses -1)
                         if let index = hoveredIndex, index >= 0, index < dataPoints.count {
                             let point = dataPoints[index]
                             let isLive = index == lastIndex
                             let xPosition = CGFloat(index) * (barWidth + spacing) + barWidth / 2
+                            let tooltipCenterX = Self.clampedTooltipCenterX(
+                                anchorX: xPosition,
+                                containerWidth: chartWidth,
+                                tooltipWidth: tooltipBubbleWidth,
+                                horizontalOverflowAllowance: tooltipHorizontalOverflowAllowance
+                            )
                             let yPosition = mainTooltipYOffset(
                                 for: point,
                                 isLive: isLive,
@@ -1036,8 +1078,17 @@ struct ActivityBarChart: View {
                                 chartHeight: chartHeight
                             )
 
-                            tooltipView(for: point, isLive: isLive)
-                                .offset(x: clampTooltipOffset(xPosition, in: chartWidth), y: yPosition)
+                            tooltipView(
+                                for: point,
+                                isLive: isLive,
+                                pointerOffset: Self.tooltipPointerOffset(
+                                    bubbleCenterX: tooltipCenterX,
+                                    anchorX: xPosition,
+                                    tooltipWidth: tooltipBubbleWidth,
+                                    pointerInset: tooltipPointerInset
+                                )
+                            )
+                                .offset(x: tooltipCenterX - (chartWidth / 2), y: yPosition)
                                 .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .bottom)))
                                 .animation(.spring(response: 0.18, dampingFraction: 0.86), value: hoveredIndex)
                         }
@@ -1045,65 +1096,80 @@ struct ActivityBarChart: View {
 
                     // Separator and backlog section
                     if hasBacklog {
-                        // Dotted vertical line separator
-                        Path { path in
-                            let dashHeight: CGFloat = 4
-                            let gapHeight: CGFloat = 3
-                            var y: CGFloat = 0
-                            while y < chartHeight {
-                                path.move(to: CGPoint(x: separatorWidth / 2, y: y))
-                                path.addLine(to: CGPoint(x: separatorWidth / 2, y: min(y + dashHeight, chartHeight)))
-                                y += dashHeight + gapHeight
+                        HStack(alignment: .bottom, spacing: 0) {
+                            // Dotted vertical line separator
+                            Path { path in
+                                let dashHeight: CGFloat = 4
+                                let gapHeight: CGFloat = 3
+                                var y: CGFloat = 0
+                                while y < chartHeight {
+                                    path.move(to: CGPoint(x: separatorWidth / 2, y: y))
+                                    path.addLine(to: CGPoint(x: separatorWidth / 2, y: min(y + dashHeight, chartHeight)))
+                                    y += dashHeight + gapHeight
+                                }
                             }
-                        }
-                        .stroke(Color.retraceSecondary.opacity(0.3), lineWidth: 1)
-                        .frame(width: separatorWidth, height: chartHeight)
+                            .stroke(Color.retraceSecondary.opacity(0.3), lineWidth: 1)
+                            .frame(width: separatorWidth, height: chartHeight)
 
-                        // Backlog bars (orange) - multiple bars if count exceeds cap
-                        backlogBarsView(
-                            pendingCount: pendingCount,
-                            maxValue: maxValue,
-                            visibleBarCount: visibleBacklogBarCount,
-                            totalBarCount: totalBacklogBarCount,
-                            singleBarWidth: singleBarWidth,
-                            spacing: backlogSpacing,
-                            totalWidth: backlogWidth,
-                            height: chartHeight
-                        )
+                            // Backlog bars (orange) - multiple bars if count exceeds cap
+                            backlogBarsView(
+                                pendingCount: pendingCount,
+                                maxValue: maxValue,
+                                visibleBarCount: visibleBacklogBarCount,
+                                totalBarCount: totalBacklogBarCount,
+                                singleBarWidth: singleBarWidth,
+                                spacing: backlogSpacing,
+                                totalWidth: backlogWidth,
+                                height: chartHeight
+                            )
+                        }
+                        .transition(.asymmetric(
+                            insertion: .move(edge: .trailing).combined(with: .opacity),
+                            removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .trailing))
+                        ))
                     }
                 }
                 .frame(height: chartHeight)
+                .animation(backlogTransitionAnimation, value: hasBacklog)
+                .animation(backlogTransitionAnimation, value: visibleBacklogBarCount)
 
                 // X-axis line (spans full width including backlog)
                 Rectangle()
                     .fill(Color.retraceSecondary.opacity(0.2))
-                    .frame(height: -1)
+                    .frame(height: xAxisHeight)
 
                 // X-axis labels
                 HStack(spacing: 0) {
                     // Main chart labels
                     HStack {
-                        Text("-30m")
+                        Text("-\(max(dataPoints.count, 1))m")
                         Spacer()
                         Text("now")
                     }
                     .frame(width: chartWidth)
 
                     if hasBacklog {
-                        // Separator space
-                        Spacer()
-                            .frame(width: separatorWidth)
+                        HStack(spacing: 0) {
+                            // Separator space
+                            Spacer()
+                                .frame(width: separatorWidth)
 
-                        // Backlog label
-                        Text(backlogLabel)
-                            .foregroundColor(pendingTint.opacity(0.7))
-                            .frame(width: backlogWidth)
+                            // Backlog label
+                            Text(backlogLabel)
+                                .foregroundColor(pendingTint.opacity(0.7))
+                                .frame(width: backlogWidth)
+                        }
+                        .transition(.asymmetric(
+                            insertion: .move(edge: .trailing).combined(with: .opacity),
+                            removal: .opacity
+                        ))
                     }
                 }
                 .font(.system(size: 9, weight: .medium))
                 .foregroundColor(.retraceSecondary.opacity(0.5))
                 .padding(.top, labelPadding)
                 .frame(height: labelPadding + labelHeight)
+                .animation(backlogTransitionAnimation, value: hasBacklog)
             }
         }
     }
@@ -1116,8 +1182,7 @@ struct ActivityBarChart: View {
         maxValue: Int,
         barWidth: CGFloat,
         height: CGFloat,
-        isHovered: Bool,
-        index: Int
+        isHovered: Bool
     ) -> some View {
         let processedNormalized = CGFloat(processedCount) / CGFloat(maxValue)
         let processingNormalized = CGFloat(processingCount) / CGFloat(maxValue)
@@ -1153,10 +1218,6 @@ struct ActivityBarChart: View {
         }
         .frame(width: barWidth, height: height, alignment: .bottom)
         .animation(.easeOut(duration: 0.15), value: isHovered)
-        .contentShape(Rectangle().size(width: barWidth, height: height))
-        .onHover { hovering in
-            hoveredIndex = hovering ? index : nil
-        }
     }
 
     // MARK: - Backlog Bars (orange pending, multiple bars for overflow)
@@ -1202,6 +1263,8 @@ struct ActivityBarChart: View {
             isHoveringBacklog = hovering
             hoveredIndex = hovering ? -1 : nil // Use -1 for backlog
         }
+        .animation(backlogTransitionAnimation, value: visibleBarCount)
+        .animation(backlogTransitionAnimation, value: pendingCount > 0)
         .overlay(alignment: .top) {
             if isHoveringBacklog {
                 backlogTooltipView(pendingCount: pendingCount)
@@ -1214,15 +1277,21 @@ struct ActivityBarChart: View {
 
     // MARK: - Tooltips
 
-    private func tooltipView(for point: ProcessingDataPoint, isLive: Bool) -> some View {
-        floatingTooltip {
+    private func tooltipView(
+        for point: ProcessingDataPoint,
+        isLive: Bool,
+        pointerOffset: CGFloat
+    ) -> some View {
+        let shouldStackMetrics = isLive && processingCount > 0
+
+        return floatingTooltip(pointerOffset: pointerOffset, width: tooltipBubbleWidth) {
             VStack(spacing: 5) {
                 Text(isLive ? "LIVE NOW" : point.minute.formatted(date: .omitted, time: .shortened))
                     .font(.system(size: 9, weight: .semibold, design: .rounded))
                     .tracking(0.45)
                     .foregroundColor(.white.opacity(0.72))
 
-                HStack(spacing: 6) {
+                VStack(spacing: shouldStackMetrics ? 4 : 0) {
                     tooltipMetricChip(
                         text: "\(point.count)",
                         tint: completedTint
@@ -1242,6 +1311,9 @@ struct ActivityBarChart: View {
         VStack(spacing: 0) {
             Text("\(pendingCount)")
                 .font(.system(size: 11, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: true)
                 .foregroundColor(pendingTint)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
@@ -1287,9 +1359,14 @@ struct ActivityBarChart: View {
     }
 
     @ViewBuilder
-    private func floatingTooltip<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+    private func floatingTooltip<Content: View>(
+        pointerOffset: CGFloat = 0,
+        width: CGFloat,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
         VStack(spacing: 0) {
             content()
+                .frame(maxWidth: .infinity)
                 .padding(.horizontal, 10)
                 .padding(.top, 7)
                 .padding(.bottom, 8)
@@ -1311,6 +1388,7 @@ struct ActivityBarChart: View {
                         )
                         .shadow(color: Color.black.opacity(0.34), radius: 14, x: 0, y: 8)
                 )
+                .frame(width: width)
 
             TooltipPointer()
                 .fill(Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.98))
@@ -1319,13 +1397,17 @@ struct ActivityBarChart: View {
                     TooltipPointer()
                         .stroke(Color.white.opacity(0.14), lineWidth: 0.8)
                 )
-                .offset(y: -1)
+                .offset(x: pointerOffset, y: -1)
         }
+        .frame(width: width)
     }
 
     private func tooltipMetricChip(text: String, tint: Color) -> some View {
         Text(text)
             .font(.system(size: 11, weight: .bold, design: .rounded))
+            .monospacedDigit()
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: true)
             .foregroundColor(tint)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
@@ -1347,6 +1429,9 @@ struct ActivityBarChart: View {
     ) -> CGFloat {
         let barHeight = mainBarVisualHeight(for: point, isLive: isLive, maxValue: maxValue, chartHeight: chartHeight)
         let barTopY = chartHeight - barHeight
+        let tooltipEstimatedHeight = isLive && processingCount > 0
+            ? liveTooltipEstimatedHeight
+            : standardTooltipEstimatedHeight
         let desiredY = barTopY - tooltipEstimatedHeight - tooltipGapAboveBar
         return max(-tooltipTopOverflowAllowance, desiredY)
     }
@@ -1359,7 +1444,7 @@ struct ActivityBarChart: View {
         let normalizedHeight = CGFloat(min(max(pendingCount, 0), backlogBarCap)) / CGFloat(max(maxValue, 1))
         let barHeight = max(chartHeight * normalizedHeight, 6)
         let barTopY = chartHeight - barHeight
-        let desiredY = barTopY - tooltipEstimatedHeight - tooltipGapAboveBar
+        let desiredY = barTopY - standardTooltipEstimatedHeight - tooltipGapAboveBar
         return max(-tooltipTopOverflowAllowance, desiredY)
     }
 
@@ -1385,12 +1470,118 @@ struct ActivityBarChart: View {
         return max(barHeight, point.count > 0 ? 3 : 1)
     }
 
-    private func clampTooltipOffset(_ x: CGFloat, in width: CGFloat) -> CGFloat {
-        let center = width / 2
-        let offset = x - center
-        let tooltipHalfWidth: CGFloat = 66
-        let maxOffset = max(0, (width / 2) - tooltipHalfWidth)
-        return min(max(offset, -maxOffset), maxOffset)
+    static func hoveredDataIndex(
+        at x: CGFloat,
+        dataPointCount: Int,
+        barWidth: CGFloat,
+        spacing: CGFloat
+    ) -> Int? {
+        guard dataPointCount > 0 else { return nil }
+
+        let stride = barWidth + spacing
+        guard stride > 0 else { return 0 }
+
+        let index = Int(floor((max(0, x) + (spacing / 2)) / stride))
+        return min(max(index, 0), dataPointCount - 1)
+    }
+
+    static func layoutMetrics(
+        totalWidth: CGFloat,
+        totalHeight: CGFloat,
+        dataPointCount: Int,
+        pendingCount: Int,
+        backlogBarCap: Int,
+        maxVisibleBacklogBars: Int,
+        xAxisHeight: CGFloat,
+        labelPadding: CGFloat,
+        labelHeight: CGFloat,
+        singleBarWidth: CGFloat,
+        backlogSpacing: CGFloat,
+        spacing: CGFloat
+    ) -> LayoutMetrics {
+        let clampedTotalWidth = max(totalWidth, 0)
+        let clampedTotalHeight = max(totalHeight, 0)
+        let bottomAreaHeight = xAxisHeight + labelPadding + labelHeight
+        // Clamp chart dimensions so transient window/layout states never feed
+        // negative or non-finite frame sizes back into SwiftUI.
+        let chartHeight = max(clampedTotalHeight - bottomAreaHeight, 0)
+
+        let hasBacklog = pendingCount > 0
+        let totalBacklogBarCount = hasBacklog ? max(1, Int(ceil(Double(pendingCount) / Double(backlogBarCap)))) : 0
+        let visibleBacklogBarCount = min(totalBacklogBarCount, maxVisibleBacklogBars)
+        let separatorWidth: CGFloat = hasBacklog ? 12 : 0
+        let backlogWidth: CGFloat = hasBacklog
+            ? CGFloat(visibleBacklogBarCount) * singleBarWidth
+                + CGFloat(max(0, visibleBacklogBarCount - 1)) * backlogSpacing
+                + 12
+            : 0
+        let chartWidth = max(clampedTotalWidth - backlogWidth - separatorWidth, 0)
+        let safeDataPointCount = max(dataPointCount, 1)
+        let spacingWidth = CGFloat(max(dataPointCount - 1, 0)) * spacing
+        let barWidth = max(3, max(chartWidth - spacingWidth, 0) / CGFloat(safeDataPointCount))
+
+        return LayoutMetrics(
+            chartHeight: chartHeight,
+            chartWidth: chartWidth,
+            barWidth: barWidth,
+            backlogWidth: backlogWidth,
+            separatorWidth: separatorWidth,
+            totalBacklogBarCount: totalBacklogBarCount,
+            visibleBacklogBarCount: visibleBacklogBarCount
+        )
+    }
+
+    static func yAxisUpperBound(
+        historicalMax: Int,
+        liveTotal: Int,
+        pendingCount: Int,
+        backlogBarCap: Int
+    ) -> Int {
+        let visibleBacklogMax = min(max(pendingCount, 0), max(backlogBarCap, 1))
+        let rawMax = max(historicalMax, liveTotal, visibleBacklogMax, 1)
+
+        guard rawMax > 1 else { return 1 }
+
+        let magnitude = pow(10.0, floor(log10(Double(rawMax))))
+        let normalized = Double(rawMax) / magnitude
+        let niceMultiplier: Double
+
+        switch normalized {
+        case ...1:
+            niceMultiplier = 1
+        case ...2:
+            niceMultiplier = 2
+        case ...3:
+            niceMultiplier = 3
+        case ...5:
+            niceMultiplier = 5
+        default:
+            niceMultiplier = 10
+        }
+
+        return Int(niceMultiplier * magnitude)
+    }
+
+    static func clampedTooltipCenterX(
+        anchorX: CGFloat,
+        containerWidth: CGFloat,
+        tooltipWidth: CGFloat,
+        horizontalOverflowAllowance: CGFloat
+    ) -> CGFloat {
+        let halfWidth = tooltipWidth / 2
+        let minCenter = halfWidth - horizontalOverflowAllowance
+        let maxCenter = max(minCenter, containerWidth - halfWidth + horizontalOverflowAllowance)
+        return min(max(anchorX, minCenter), maxCenter)
+    }
+
+    static func tooltipPointerOffset(
+        bubbleCenterX: CGFloat,
+        anchorX: CGFloat,
+        tooltipWidth: CGFloat,
+        pointerInset: CGFloat
+    ) -> CGFloat {
+        let maxPointerOffset = max(0, (tooltipWidth / 2) - pointerInset)
+        return min(max(anchorX - bubbleCenterX, -maxPointerOffset), maxPointerOffset)
     }
 }
 
@@ -1420,10 +1611,100 @@ struct ProcessingDataPoint: Identifiable {
     }
 }
 
+/// Shared rolling history state for a pipeline card.
+/// Supports both delayed historical bucket snapshots and live cumulative-total deltas.
+private struct ActivityPipelineHistory {
+    let windowMinutes: Int
+    var history: [ProcessingDataPoint]
+
+    private var minuteCounts: [Int: Int] = [:]
+    private var previousTotal = 0
+
+    init(windowMinutes: Int, now: Date = Date()) {
+        self.windowMinutes = windowMinutes
+
+        let nowKey = Self.minuteKey(for: now)
+        self.history = (0..<windowMinutes).reversed().map { minutesAgo in
+            let key = nowKey - minutesAgo
+            return ProcessingDataPoint(minute: Self.date(fromMinuteKey: key), count: 0)
+        }
+    }
+
+    var completedInWindow: Int {
+        history.reduce(0) { $0 + $1.count }
+    }
+
+    mutating func mergeHistoricalCounts(_ counts: [Int: Int], now: Date = Date()) {
+        let nowKey = Self.minuteKey(for: now)
+        for (minuteOffset, count) in counts where minuteOffset >= 0 && minuteOffset < windowMinutes {
+            let minuteKey = nowKey - minuteOffset
+            if minuteOffset == 0 {
+                // Historical fetches can arrive after live observations have already recorded
+                // current-minute progress. Keep the higher count so the bar never moves backward.
+                minuteCounts[minuteKey] = max(minuteCounts[minuteKey] ?? 0, count)
+            } else {
+                minuteCounts[minuteKey] = count
+            }
+        }
+        rebuildHistory(nowKey: nowKey)
+    }
+
+    mutating func recordObservedTotal(_ total: Int, now: Date = Date()) {
+        let newlyCompleted = total - previousTotal
+        if previousTotal > 0 && newlyCompleted > 0 {
+            let currentKey = Self.minuteKey(for: now)
+            minuteCounts[currentKey, default: 0] += newlyCompleted
+        }
+        previousTotal = total
+        rebuildHistory(nowKey: Self.minuteKey(for: now))
+    }
+
+    private mutating func rebuildHistory(nowKey: Int) {
+        history = (0..<windowMinutes).reversed().map { minutesAgo in
+            let key = nowKey - minutesAgo
+            return ProcessingDataPoint(
+                minute: Self.date(fromMinuteKey: key),
+                count: minuteCounts[key] ?? 0
+            )
+        }
+
+        let cutoffKey = nowKey - (windowMinutes + 1)
+        minuteCounts = minuteCounts.filter { $0.key > cutoffKey }
+    }
+
+    private static func minuteKey(for date: Date) -> Int {
+        Int(date.timeIntervalSince1970 / 60)
+    }
+
+    private static func date(fromMinuteKey key: Int) -> Date {
+        Date(timeIntervalSince1970: Double(key) * 60)
+    }
+}
+
 // MARK: - ViewModel
+
+protocol SystemMonitorDataProviding: AnyObject {
+    func getQueueStatistics() async -> QueueStatistics?
+    func getFramesProcessedPerMinute(lastMinutes: Int) async throws -> [Int: Int]
+    func getFramesEncodedPerMinute(lastMinutes: Int) async throws -> [Int: Int]
+    func getFramesRewrittenPerMinute(lastMinutes: Int) async throws -> [Int: Int]
+    func getEncodingStatistics() async -> (
+        queueDepth: Int,
+        pendingCount: Int
+    )?
+    func getCurrentPowerState() -> (source: PowerStateMonitor.PowerSource, isPaused: Bool)
+    var isSystemMonitorRecordingActive: Bool { get }
+}
+
+extension AppCoordinator: SystemMonitorDataProviding {
+    nonisolated var isSystemMonitorRecordingActive: Bool {
+        statusHolder.status.isRunning
+    }
+}
 
 @MainActor
 class SystemMonitorViewModel: ObservableObject {
+    static let refreshInterval: Duration = .seconds(1)
     #if DEBUG
     private enum DebugDefaultsKey {
         static let ocrPendingCount = "debugSystemMonitorPendingCount"
@@ -1436,6 +1717,8 @@ class SystemMonitorViewModel: ObservableObject {
     @Published var ocrQueueDepth: Int = 0
     @Published var ocrPendingCount: Int = 0
     @Published var ocrProcessingCount: Int = 0
+    @Published var encodedQueueDepth: Int = 0
+    @Published var encodedPendingCount: Int = 0
     @Published var rewriteQueueDepth: Int = 0
     @Published var rewritePendingCount: Int = 0
     @Published var rewriteProcessingCount: Int = 0
@@ -1448,66 +1731,60 @@ class SystemMonitorViewModel: ObservableObject {
     @Published var pauseOnBatterySetting: Bool = false
     @Published var pauseOnLowPowerModeSetting: Bool = false
     @Published var isRecordingActive: Bool = false
-    @Published var migrationStatus: DatabaseMigrationStatus = .inactive
 
     // Chart data
-    @Published var ocrProcessingHistory: [ProcessingDataPoint] = []
-    @Published var rewriteHistory: [ProcessingDataPoint] = []
+    @Published private var ocrHistoryState = ActivityPipelineHistory(windowMinutes: 30)
+    @Published private var encodingHistoryState = ActivityPipelineHistory(windowMinutes: 15)
+    @Published private var rewriteHistoryState = ActivityPipelineHistory(windowMinutes: 15)
     @Published var hoveredOCRBarIndex: Int? = nil
+    @Published var hoveredEncodingBarIndex: Int? = nil
     @Published var hoveredRewriteBarIndex: Int? = nil
 
     // Animation
     @Published var pulseScale: CGFloat = 1.0
     @Published var pulseOpacity: Double = 1.0
 
-    private let coordinator: AppCoordinator
+    private let dataProvider: any SystemMonitorDataProviding
+    private let smarterSearchModel: SemanticSearchSettingsModel?
+    private var isDrivingSmarterSearch = false
     private var monitoringTask: Task<Void, Never>?
+    private var historicalLoadTask: Task<Void, Never>?
+    private var pulseAnimationTask: Task<Void, Never>?
 
-    // Track frames processed per minute using minute key (minutes since epoch)
-    // Using Int key instead of Date to avoid timezone/rounding issues at minute boundaries
-    private var ocrMinuteProcessingCounts: [Int: Int] = [:]
-    private var rewriteMinuteCounts: [Int: Int] = [:]
     private var ocrQueueDepthSamples: [(timestamp: Date, depth: Int)] = []
-    private var previousTotalProcessed: Int = 0
-    private var previousTotalRewritten: Int = 0
     private let backlogNudgeThreshold = 100
     private let queueDepthSampleWindowSeconds: TimeInterval = 45
     private let minimumQueueTrendWindowSeconds: TimeInterval = 12
     private let queueDepthGrowthEpsilonPerMinute: Double = 0.5
 
-    init(coordinator: AppCoordinator) {
-        self.coordinator = coordinator
-        initializeHistories()
+    convenience init(coordinator: AppCoordinator) {
+        self.init(dataProvider: coordinator, smarterSearchModel: .shared(for: coordinator))
     }
 
-    /// Convert a Date to a minute key (minutes since epoch)
-    private func minuteKey(for date: Date) -> Int {
-        Int(date.timeIntervalSince1970 / 60)
+    init(dataProvider: any SystemMonitorDataProviding, smarterSearchModel: SemanticSearchSettingsModel? = nil) {
+        self.dataProvider = dataProvider
+        self.smarterSearchModel = smarterSearchModel
     }
 
-    /// Convert a minute key back to a Date (start of that minute)
-    private func date(fromMinuteKey key: Int) -> Date {
-        Date(timeIntervalSince1970: Double(key) * 60)
-    }
+    var ocrHistoryWindowMinutes: Int { ocrHistoryState.windowMinutes }
+    var encodingHistoryWindowMinutes: Int { encodingHistoryState.windowMinutes }
+    var rewriteHistoryWindowMinutes: Int { rewriteHistoryState.windowMinutes }
 
-    private func initializeHistories() {
-        // Create 30 empty data points (one per minute)
-        let nowKey = minuteKey(for: Date())
-        let emptyHistory = (0..<30).reversed().map { minutesAgo in
-            let key = nowKey - minutesAgo
-            return ProcessingDataPoint(minute: date(fromMinuteKey: key), count: 0)
-        }
-        ocrProcessingHistory = emptyHistory
-        rewriteHistory = emptyHistory
-    }
+    var ocrProcessingHistory: [ProcessingDataPoint] { ocrHistoryState.history }
+    var encodingHistory: [ProcessingDataPoint] { encodingHistoryState.history }
+    var rewriteHistory: [ProcessingDataPoint] { rewriteHistoryState.history }
 
-    /// Total frames processed in the last 30 minutes (sum of history)
+    /// Total frames processed in the current OCR history window (sum of history)
     var ocrProcessedLast30Min: Int {
-        ocrProcessingHistory.reduce(0) { $0 + $1.count }
+        ocrHistoryState.completedInWindow
     }
 
     var rewrittenLast30Min: Int {
-        rewriteHistory.reduce(0) { $0 + $1.count }
+        rewriteHistoryState.completedInWindow
+    }
+
+    var encodedLast30Min: Int {
+        encodingHistoryState.completedInWindow
     }
 
     var ocrStatusColor: Color {
@@ -1535,11 +1812,19 @@ class SystemMonitorViewModel: ObservableObject {
     }
 
     var rewriteStatusColor: Color {
-        rewriteQueueDepth > 0 ? .green : .gray
+        rewriteProcessingCount > 0 ? .green : .gray
     }
 
     var rewriteStatusBadgeText: String {
-        rewriteQueueDepth > 0 ? "Rewriting" : "Idle"
+        rewriteProcessingCount > 0 ? "Rewriting" : "Idle"
+    }
+
+    var encodingBufferStatusColor: Color {
+        encodedQueueDepth > 0 ? .retraceAccent : .gray
+    }
+
+    var encodingBufferStatusBadgeText: String {
+        encodedQueueDepth > 0 ? "Encoding" : "Idle"
     }
 
     private func recentCompletionRateFramesPerMinute(for history: [ProcessingDataPoint]) -> Double? {
@@ -1603,6 +1888,13 @@ class SystemMonitorViewModel: ObservableObject {
         etaText(queueDepth: ocrQueueDepth, drainRate: effectiveOCRDrainRateFramesPerMinute)
     }
 
+    var encodingEtaText: String {
+        etaText(
+            queueDepth: encodedQueueDepth,
+            drainRate: recentCompletionRateFramesPerMinute(for: encodingHistory)
+        )
+    }
+
     var ocrEtaSuffixText: String {
         if isPausedForBattery || !ocrEnabled {
             return "processing time"
@@ -1611,6 +1903,10 @@ class SystemMonitorViewModel: ObservableObject {
             return "backlog growing"
         }
         return "remaining"
+    }
+
+    var encodingEtaSuffixText: String {
+        "remaining"
     }
 
     var rewriteEtaText: String {
@@ -1639,79 +1935,57 @@ class SystemMonitorViewModel: ObservableObject {
         ocrProcessingCount > 0
     }
 
-    var isMigrationMode: Bool {
-        migrationStatus.isActive
-    }
-
-    var migrationProgress: CGFloat {
-        CGFloat(migrationStatus.progress)
-    }
-
-    var migrationMessage: String {
-        migrationStatus.message ?? "Preparing database migration"
-    }
-
-    var migrationPhaseLabel: String {
-        guard let phase = migrationStatus.phase else {
-            return "Preparing"
+    func startMonitoring() {
+        if !isDrivingSmarterSearch, let smarterSearchModel {
+            smarterSearchModel.systemMonitorDidAppear()
+            isDrivingSmarterSearch = true
         }
-        switch phase {
-        case .preflight:
-            return "Preflight"
-        case .shadowA:
-            return "Shadow Copy"
-        case .shadowBTransform:
-            return "Transform"
-        case .verify:
-            return "Verify"
-        case .swap:
-            return "Swap"
-        case .cleanup:
-            return "Cleanup"
-        case .completed:
-            return "Completed"
-        case .failed:
-            return "Failed"
-        }
-    }
-
-    var migrationETA: String {
-        guard let remaining = migrationStatus.estimatedSecondsRemaining else {
-            return "Estimating..."
-        }
-
-        let minutes = max(Int(ceil(remaining / 60)), 0)
-        return minutes <= 1 ? "<1 min left" : "\(minutes) min left"
-    }
-
-    func startMonitoring() async {
-        // Start pulse animation
         startPulseAnimation()
 
-        // Load historical data on first load
-        await loadHistoricalData()
+        monitoringTask?.cancel()
+        historicalLoadTask?.cancel()
 
         monitoringTask = Task {
             while !Task.isCancelled {
-                await updateStats()
-                try? await Task.sleep(for: .nanoseconds(Int64(1_000_000_000)), clock: .continuous) // 1 second
+                async let stats: Void = updateStats()
+                async let search: Void = updateSmarterSearch()
+                _ = await (stats, search)
+                do { try await Task.sleep(for: Self.refreshInterval, clock: .continuous) }
+                catch { return }
             }
+        }
+
+        historicalLoadTask = Task {
+            await loadHistoricalData()
         }
     }
 
     func stopMonitoring() {
+        if isDrivingSmarterSearch {
+            smarterSearchModel?.systemMonitorDidDisappear()
+            isDrivingSmarterSearch = false
+        }
         monitoringTask?.cancel()
+        historicalLoadTask?.cancel()
+        pulseAnimationTask?.cancel()
         monitoringTask = nil
+        historicalLoadTask = nil
+        pulseAnimationTask = nil
+    }
+
+    private func updateSmarterSearch() async {
+        await smarterSearchModel?.refreshForSystemMonitor()
     }
 
     private func startPulseAnimation() {
-        Task { @MainActor in
+        pulseAnimationTask?.cancel()
+        pulseAnimationTask = Task { @MainActor in
             while !Task.isCancelled {
                 withAnimation(.easeOut(duration: 1.0)) {
                     pulseScale = 1.6
                     pulseOpacity = 0
                 }
-                try? await Task.sleep(for: .nanoseconds(Int64(1_000_000_000)), clock: .continuous)
+                try? await Task.sleep(for: .seconds(1), clock: .continuous)
                 pulseScale = 1.0
                 pulseOpacity = 1.0
             }
@@ -1719,52 +1993,24 @@ class SystemMonitorViewModel: ObservableObject {
     }
 
     private func loadHistoricalData() async {
-        let nowKey = minuteKey(for: Date())
-        if coordinator.migrationStatusHolder.status.isActive {
-            migrationStatus = coordinator.migrationStatusHolder.status
-            return
+        if let historicalCounts = try? await dataProvider.getFramesProcessedPerMinute(
+            lastMinutes: ocrHistoryWindowMinutes
+        ), !Task.isCancelled {
+            ocrHistoryState.mergeHistoricalCounts(historicalCounts)
         }
 
-        if let historicalCounts = try? await coordinator.getFramesProcessedPerMinute(lastMinutes: 30) {
-            for (minuteOffset, count) in historicalCounts {
-                let key = nowKey - minuteOffset
-                ocrMinuteProcessingCounts[key] = count
-            }
+        if let rewriteCounts = try? await dataProvider.getFramesRewrittenPerMinute(
+            lastMinutes: rewriteHistoryWindowMinutes
+        ), !Task.isCancelled {
+            rewriteHistoryState.mergeHistoricalCounts(rewriteCounts)
         }
-
-        if let rewriteCounts = try? await coordinator.getFramesRewrittenPerMinute(lastMinutes: 30) {
-            for (minuteOffset, count) in rewriteCounts {
-                let key = nowKey - minuteOffset
-                rewriteMinuteCounts[key] = count
-            }
-        }
-
-        updateOCRProcessingHistory()
-        updateRewriteHistory()
     }
 
     private func updateStats() async {
-        let currentMigrationStatus = coordinator.migrationStatusHolder.status
-        migrationStatus = currentMigrationStatus
-        if currentMigrationStatus.isActive {
-            ocrQueueDepth = 0
-            ocrPendingCount = 0
-            ocrProcessingCount = 0
-            rewriteQueueDepth = 0
-            rewritePendingCount = 0
-            rewriteProcessingCount = 0
-            ocrTotalProcessed = 0
-            totalRewritten = 0
-            ocrEnabled = false
-            isPausedForBattery = false
-            isRecordingActive = false
-            return
-        }
-
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
         // Get queue statistics
-        if let stats = await coordinator.getQueueStatistics() {
+        if let stats = await dataProvider.getQueueStatistics() {
             ocrQueueDepth = stats.ocrQueueDepth
             ocrPendingCount = stats.ocrPendingCount
             ocrProcessingCount = stats.ocrProcessingCount
@@ -1772,25 +2018,22 @@ class SystemMonitorViewModel: ObservableObject {
             rewritePendingCount = stats.rewritePendingCount
             rewriteProcessingCount = stats.rewriteProcessingCount
 
-            // Calculate frames processed since last update
-            let newlyProcessed = stats.totalProcessed - previousTotalProcessed
-            if previousTotalProcessed > 0 && newlyProcessed > 0 {
-                let currentKey = minuteKey(for: Date())
-                ocrMinuteProcessingCounts[currentKey, default: 0] += newlyProcessed
-            }
-            previousTotalProcessed = stats.totalProcessed
             ocrTotalProcessed = stats.totalProcessed
-
-            let newlyRewritten = stats.totalRewritten - previousTotalRewritten
-            if previousTotalRewritten > 0 && newlyRewritten > 0 {
-                let currentKey = minuteKey(for: Date())
-                rewriteMinuteCounts[currentKey, default: 0] += newlyRewritten
-            }
-            previousTotalRewritten = stats.totalRewritten
             totalRewritten = stats.totalRewritten
 
-            updateOCRProcessingHistory()
-            updateRewriteHistory()
+            ocrHistoryState.recordObservedTotal(stats.totalProcessed)
+            rewriteHistoryState.recordObservedTotal(stats.totalRewritten)
+        }
+
+        if let encodingStats = await dataProvider.getEncodingStatistics() {
+            encodedQueueDepth = encodingStats.queueDepth
+            encodedPendingCount = encodingStats.pendingCount
+        }
+
+        if let encodedCounts = try? await dataProvider.getFramesEncodedPerMinute(
+            lastMinutes: encodingHistoryWindowMinutes
+        ), !Task.isCancelled {
+            encodingHistoryState.mergeHistoricalCounts(encodedCounts)
         }
 
         #if DEBUG
@@ -1799,7 +2042,7 @@ class SystemMonitorViewModel: ObservableObject {
         recordQueueDepthSample(ocrQueueDepth)
 
         // Get power state
-        let powerState = coordinator.getCurrentPowerState()
+        let powerState = dataProvider.getCurrentPowerState()
         powerSource = powerState.source
         isPausedForBattery = powerState.isPaused
 
@@ -1807,7 +2050,7 @@ class SystemMonitorViewModel: ObservableObject {
         // with the power configuration shown in Settings.
         let powerSettings = OCRPowerSettingsSnapshot.fromDefaults(defaults)
         ocrEnabled = powerSettings.ocrEnabled
-        isRecordingActive = coordinator.statusHolder.status.isRunning
+        isRecordingActive = dataProvider.isSystemMonitorRecordingActive
         ocrProcessingLevel = min(max(powerSettings.processingLevel, 1), 5)
         pauseOnBatterySetting = powerSettings.pauseOnBattery
         pauseOnLowPowerModeSetting = powerSettings.pauseOnLowPowerMode
@@ -1834,40 +2077,6 @@ class SystemMonitorViewModel: ObservableObject {
         }
     }
     #endif
-
-    private func updateOCRProcessingHistory() {
-        let nowKey = minuteKey(for: Date())
-
-        var newHistory: [ProcessingDataPoint] = []
-
-        for minutesAgo in (0..<30).reversed() {
-            let key = nowKey - minutesAgo
-            let count = ocrMinuteProcessingCounts[key] ?? 0
-            newHistory.append(ProcessingDataPoint(minute: date(fromMinuteKey: key), count: count))
-        }
-
-        ocrProcessingHistory = newHistory
-
-        let cutoffKey = nowKey - 31
-        ocrMinuteProcessingCounts = ocrMinuteProcessingCounts.filter { $0.key > cutoffKey }
-    }
-
-    private func updateRewriteHistory() {
-        let nowKey = minuteKey(for: Date())
-
-        var newHistory: [ProcessingDataPoint] = []
-
-        for minutesAgo in (0..<30).reversed() {
-            let key = nowKey - minutesAgo
-            let count = rewriteMinuteCounts[key] ?? 0
-            newHistory.append(ProcessingDataPoint(minute: date(fromMinuteKey: key), count: count))
-        }
-
-        rewriteHistory = newHistory
-
-        let cutoffKey = nowKey - 31
-        rewriteMinuteCounts = rewriteMinuteCounts.filter { $0.key > cutoffKey }
-    }
 
     private func recordQueueDepthSample(_ depth: Int, at timestamp: Date = Date()) {
         ocrQueueDepthSamples.append((timestamp: timestamp, depth: max(depth, 0)))

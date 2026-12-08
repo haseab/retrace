@@ -1,8 +1,90 @@
+import CryptoKit
+import Darwin
 import Foundation
 import SQLCipher
 import Shared
 import CryptoKit
 import Security
+
+enum SQLiteRuntimeDiagnostics {
+    static func summary(db: OpaquePointer?) -> String {
+        let version = String(cString: sqlite3_libversion())
+        let sourceID = String(cString: sqlite3_sourceid())
+        let sourcePrefix = String(sourceID.prefix(18))
+        let fts5Enabled = compileOptionEnabled("ENABLE_FTS5")
+        let hasCodec = compileOptionEnabled("HAS_CODEC")
+        let omitLoadExtension = compileOptionEnabled("OMIT_LOAD_EXTENSION")
+        let threadsafe = sqlite3_threadsafe()
+        let mainDatabase = mainDatabaseFilename(db: db)
+        let openImage = imagePath(forSymbolNamed: "sqlite3_open_v2")
+        let prepareImage = imagePath(forSymbolNamed: "sqlite3_prepare_v2")
+        let errmsgImage = imagePath(forSymbolNamed: "sqlite3_errmsg")
+        let probeResult = fts5ProbeResult(db: db)
+
+        return """
+        version=\(version) source=\(sourcePrefix) \
+        compile(fts5=\(fts5Enabled),codec=\(hasCodec),omitLoadExtension=\(omitLoadExtension),threadsafe=\(threadsafe)) \
+        images(open=\(openImage),prepare=\(prepareImage),errmsg=\(errmsgImage)) \
+        mainDb=\(mainDatabase) probe=\(probeResult)
+        """
+    }
+
+    static func log(label: String, db: OpaquePointer?) {
+        Log.info("[\(label)] SQLite runtime: \(summary(db: db))", category: .database)
+    }
+
+    private static func compileOptionEnabled(_ option: String) -> Bool {
+        option.withCString { sqlite3_compileoption_used($0) == 1 }
+    }
+
+    private static func mainDatabaseFilename(db: OpaquePointer?) -> String {
+        guard let db else { return "nil" }
+        guard let filename = "main".withCString({ sqlite3_db_filename(db, $0) }) else {
+            return "unknown"
+        }
+        return String(cString: filename)
+    }
+
+    private static func imagePath(forSymbolNamed symbolName: String) -> String {
+        guard let handle = dlopen(nil, RTLD_NOW), let symbol = dlsym(handle, symbolName) else {
+            return "unresolved"
+        }
+
+        var info = Dl_info()
+        guard dladdr(symbol, &info) != 0, let filename = info.dli_fname else {
+            return "unresolved"
+        }
+
+        return String(cString: filename)
+    }
+
+    private static func fts5ProbeResult(db: OpaquePointer?) -> String {
+        guard let db else { return "no-db" }
+
+        let tableName = "__retrace_runtime_probe_\(UUID().uuidString.replacingOccurrences(of: "-", with: "_"))"
+        let createSQL = "CREATE VIRTUAL TABLE temp.\(tableName) USING fts5(content);"
+        var errorMessage: UnsafeMutablePointer<CChar>?
+
+        if sqlite3_exec(db, createSQL, nil, nil, &errorMessage) != SQLITE_OK {
+            let message = errorMessage.map { String(cString: $0) } ?? "Unknown error"
+            sqlite3_free(errorMessage)
+            return "failed(\(message))"
+        }
+
+        sqlite3_free(errorMessage)
+        errorMessage = nil
+
+        let dropSQL = "DROP TABLE IF EXISTS temp.\(tableName);"
+        if sqlite3_exec(db, dropSQL, nil, nil, &errorMessage) != SQLITE_OK {
+            let message = errorMessage.map { String(cString: $0) } ?? "Unknown error"
+            sqlite3_free(errorMessage)
+            return "ok/drop-failed(\(message))"
+        }
+
+        sqlite3_free(errorMessage)
+        return "ok"
+    }
+}
 
 public struct FrameInPageURLRow: Sendable, Equatable {
     public let order: Int
@@ -43,12 +125,144 @@ public struct PendingNodeRedactionJob: Sendable, Equatable {
     public let frameIndex: Int
     public let nodeID: Int
     public let normalizedRect: CGRect
+    public let mode: PhraseRedactionMode
 
-    public init(frameID: Int64, frameIndex: Int, nodeID: Int, normalizedRect: CGRect) {
+    public init(frameID: Int64, frameIndex: Int, nodeID: Int, normalizedRect: CGRect, mode: PhraseRedactionMode = .scramble) {
         self.frameID = frameID
         self.frameIndex = frameIndex
         self.nodeID = nodeID
         self.normalizedRect = normalizedRect
+        self.mode = mode
+    }
+}
+
+public struct PendingFrameDeletionJob: Sendable, Equatable {
+    public let frameID: Int64
+    public let videoID: Int64
+    public let frameIndex: Int
+
+    public init(frameID: Int64, videoID: Int64, frameIndex: Int) {
+        self.frameID = frameID
+        self.videoID = videoID
+        self.frameIndex = frameIndex
+    }
+}
+
+public struct NativeFrameDeletionResult: Sendable, Equatable {
+    public let immediatelyDeletedFrameIDs: [Int64]
+    public let scheduledJobs: [PendingFrameDeletionJob]
+
+    public init(
+        immediatelyDeletedFrameIDs: [Int64],
+        scheduledJobs: [PendingFrameDeletionJob]
+    ) {
+        self.immediatelyDeletedFrameIDs = immediatelyDeletedFrameIDs
+        self.scheduledJobs = scheduledJobs
+    }
+
+    public var affectedFrameIDs: [Int64] {
+        immediatelyDeletedFrameIDs + scheduledJobs.map(\.frameID)
+    }
+
+    public var affectedFrameCount: Int {
+        affectedFrameIDs.count
+    }
+}
+
+public struct VideoFrameDeletion: Sendable, Equatable {
+    public let frameID: Int64
+    public let frameIndex: Int
+
+    public init(frameID: Int64, frameIndex: Int) {
+        self.frameID = frameID
+        self.frameIndex = frameIndex
+    }
+}
+
+public struct VideoFrameRedaction: Sendable, Equatable {
+    public let frameID: Int64
+    public let frameIndex: Int
+    public let targets: [SegmentRedactionTarget]
+
+    public init(frameID: Int64, frameIndex: Int, targets: [SegmentRedactionTarget]) {
+        self.frameID = frameID
+        self.frameIndex = frameIndex
+        self.targets = targets
+    }
+}
+
+public struct VideoRewritePlan: Sendable, Equatable {
+    public let videoID: Int64
+    public let operation: SegmentRewriteOperation
+    public let deletions: [VideoFrameDeletion]
+    public let redactions: [VideoFrameRedaction]
+
+    public init(
+        videoID: Int64,
+        operation: SegmentRewriteOperation = .partialRewrite,
+        deletions: [VideoFrameDeletion] = [],
+        redactions: [VideoFrameRedaction] = []
+    ) {
+        self.videoID = videoID
+        self.operation = operation
+        self.deletions = deletions
+        self.redactions = redactions
+    }
+
+    public var hasDeletionTargets: Bool {
+        !deletions.isEmpty
+    }
+
+    public var hasRedactionTargets: Bool {
+        !redactions.isEmpty
+    }
+
+    public var deletesWholeVideo: Bool {
+        operation == .wholeVideoDelete
+    }
+
+    public var hasAnyRewrite: Bool {
+        deletesWholeVideo || hasDeletionTargets || hasRedactionTargets
+    }
+
+    public var deletionFrameIDs: [Int64] {
+        deletions.map(\.frameID)
+    }
+
+    public var redactionFrameIDs: [Int64] {
+        redactions.map(\.frameID)
+    }
+
+    public var blackFrameIndexes: Set<Int> {
+        Set(deletions.map(\.frameIndex))
+    }
+
+    public var segmentRewritePlan: SegmentRewritePlan {
+        SegmentRewritePlan(
+            operation: operation,
+            blackFrameIndexes: blackFrameIndexes,
+            redactions: redactions.map {
+                SegmentFrameRedaction(
+                    frameID: $0.frameID,
+                    frameIndex: $0.frameIndex,
+                    targets: $0.targets
+                )
+            }
+        )
+    }
+
+    public func droppingRedactions() -> Self {
+        Self(videoID: videoID, operation: operation, deletions: deletions, redactions: [])
+    }
+}
+
+public struct LinkedSegmentComment: Sendable, Equatable {
+    public let comment: SegmentComment
+    public let preferredSegmentID: SegmentID
+
+    public init(comment: SegmentComment, preferredSegmentID: SegmentID) {
+        self.comment = comment
+        self.preferredSegmentID = preferredSegmentID
     }
 }
 
@@ -105,9 +319,13 @@ public actor DatabaseManager: DatabaseProtocol {
     // MARK: - Properties
 
     private var db: OpaquePointer?
+    nonisolated public let readConnectionPool: SQLiteReadConnectionPool
     private let databasePath: String
     private let storageRootPath: String
     private let appSupportRootPath: String
+    private let inMemorySharedConnection: SharedSQLiteConnection?
+    private var createdMasterKeyDuringStartup = false
+    private var initializationTask: Task<Void, Error>?
     private var isInitialized = false
     private var dbActorOperationSequence: UInt64 = 0
     private var dbActorOperationStack: [(id: UInt64, name: String, startedAt: CFAbsoluteTime)] = []
@@ -203,6 +421,12 @@ public actor DatabaseManager: DatabaseProtocol {
         return try block(db)
     }
 
+    private func executeImmediateSQL(_ sql: String, db: OpaquePointer) throws {
+        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
     // MARK: - Initialization
 
     public init(
@@ -210,6 +434,23 @@ public actor DatabaseManager: DatabaseProtocol {
         storageRootPath: String = AppPaths.expandedStorageRoot,
         appSupportRootPath: String? = nil
     ) {
+        if Self.isInMemoryDatabasePath(databasePath) {
+            let sharedConnection = SharedSQLiteConnection()
+            self.readConnectionPool = SQLiteReadConnectionPool(
+                label: "retrace",
+                sharedConnection: sharedConnection
+            )
+            self.inMemorySharedConnection = sharedConnection
+        } else {
+            self.readConnectionPool = SQLiteReadConnectionPool(
+                label: "retrace",
+                connectionFactory: {
+                    try SQLiteReadOnlyConnectionFactory.makeRetraceConnection(databasePath: databasePath)
+                }
+            )
+            self.inMemorySharedConnection = nil
+        }
+
         self.databasePath = databasePath
         self.storageRootPath = NSString(string: storageRootPath).expandingTildeInPath
         self.appSupportRootPath = NSString(
@@ -219,15 +460,41 @@ public actor DatabaseManager: DatabaseProtocol {
 
     /// Convenience initializer for in-memory database (testing)
     public init() {
+        let sharedConnection = SharedSQLiteConnection()
+        self.readConnectionPool = SQLiteReadConnectionPool(
+            label: "retrace",
+            sharedConnection: sharedConnection
+        )
+        self.inMemorySharedConnection = sharedConnection
         self.databasePath = ":memory:"
         self.storageRootPath = AppPaths.expandedStorageRoot
         self.appSupportRootPath = AppPaths.expandedAppSupportRoot
     }
 
+    private nonisolated static func isInMemoryDatabasePath(_ databasePath: String) -> Bool {
+        databasePath == ":memory:" || databasePath.contains("mode=memory")
+    }
+
     // MARK: - Lifecycle
 
     public func initialize() async throws {
+        if let initializationTask { return try await initializationTask.value }
         guard !isInitialized else { return }
+        let task = Task { try await self.initializeDatabase() }
+        initializationTask = task
+        defer { initializationTask = nil }
+        try await task.value
+    }
+
+    private func initializeDatabase() async throws {
+        guard !isInitialized else { return }
+        defer {
+            if !isInitialized, let failedConnection = db {
+                sqlite3_close_v2(failedConnection)
+                db = nil
+                inMemorySharedConnection?.setConnection(nil)
+            }
+        }
         Log.debug("[DatabaseManager] initialize() started", category: .database)
 
         // Expand tilde in path if present
@@ -262,6 +529,7 @@ public actor DatabaseManager: DatabaseProtocol {
             Log.critical("[DatabaseManager] Failed to open database at: \(expandedPath) - \(errorMsg)", category: .database)
             throw DatabaseError.connectionFailed(underlying: errorMsg)
         }
+        inMemorySharedConnection?.setConnection(db)
         Log.debug("[DatabaseManager] Database opened successfully", category: .database)
 
         // Set encryption key (SQLCipher) if encryption is enabled and not in-memory
@@ -269,15 +537,23 @@ public actor DatabaseManager: DatabaseProtocol {
             try await setEncryptionKey()
         }
 
+        SQLiteRuntimeDiagnostics.log(label: "DatabaseManager/open", db: db)
+
         // Enable foreign keys and WAL mode
         Log.debug("[DatabaseManager] Executing pragmas...", category: .database)
         try executePragmas()
         Log.debug("[DatabaseManager] Pragmas executed", category: .database)
 
+        Log.debug("[DatabaseManager] Verifying FTS5 runtime support...", category: .database)
+        try verifyFTS5RuntimeSupport()
+        Log.debug("[DatabaseManager] FTS5 runtime support verified", category: .database)
+
         // Run migrations
         Log.debug("[DatabaseManager] Running migrations...", category: .database)
         let migrationRunner = MigrationRunner(db: db!)
         try await migrationRunner.runMigrations()
+        try AccessibilitySnapshotQueries.ensureSchema(db: db!)
+        try FrameOCRRegionQueries.ensureSchema(db: db!)
         Log.debug("[DatabaseManager] Migrations complete", category: .database)
 
         let databaseIdentity = try DatabaseIdentityStore.ensureIdentity(
@@ -299,12 +575,19 @@ public actor DatabaseManager: DatabaseProtocol {
         try await offsetAutoincrementFromRewind()
         Log.debug("[DatabaseManager] AUTOINCREMENT offset complete", category: .database)
 
+        try await readConnectionPool.reopen()
         isInitialized = true
+        if createdMasterKeyDuringStartup {
+            try? await recordMetricEvent(metricType: .masterKeyFlow, metadata: "action=created;source=default_database_encryption")
+            createdMasterKeyDuringStartup = false
+        }
         Log.info("[DatabaseManager] Database initialized at: \(expandedPath)", category: .database)
     }
 
     public func close() async throws {
         guard let db = db else { return }
+
+        await readConnectionPool.close()
 
         // Checkpoint WAL before closing (if not in-memory)
         let isInMemory = databasePath == ":memory:" || databasePath.contains("mode=memory")
@@ -325,6 +608,7 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         self.db = nil
+        inMemorySharedConnection?.setConnection(nil)
         isInitialized = false
         Log.info("[DatabaseManager] Database closed", category: .database)
     }
@@ -422,6 +706,46 @@ public actor DatabaseManager: DatabaseProtocol {
         }
     }
 
+    public func insertFrame(_ frame: FrameReference, accessibilitySnapshot: AccessibilitySnapshot?) async throws -> Int64 {
+        try withTracedDatabaseOperation("insert_frame_with_ax") { db in
+            try AccessibilitySnapshotQueries.execute(db, "BEGIN IMMEDIATE;")
+            do {
+                let id = try FrameQueries.insert(db: db, frame: frame)
+                try AccessibilitySnapshotQueries.insert(db: db, frameID: id, snapshot: accessibilitySnapshot)
+                try FrameOCRRegionQueries.insert(db: db, frameID: id, regions: frame.metadata.ocrRegions)
+                try AccessibilitySnapshotQueries.execute(db, "COMMIT;")
+                return id
+            } catch {
+                try? AccessibilitySnapshotQueries.execute(db, "ROLLBACK;")
+                throw error
+            }
+        }
+    }
+
+    public func hasFramesAwaitingOCR() async throws -> Bool {
+        try withTracedDatabaseOperation("has_pending_ocr") { db in
+            let sql = "SELECT 1 FROM frame WHERE processingStatus != 2 AND processingStatus IN (0,1) LIMIT 1;"
+            var statement: OpaquePointer?
+            defer { sqlite3_finalize(statement) }
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                throw DatabaseError.queryFailed(query: sql, underlying: "Pending OCR lookup failed")
+            }
+            return try SQLiteReadStep.next(statement) == SQLITE_ROW
+        }
+    }
+
+    public func getFrameOCRRegions(frameID: Int64) async throws -> [CGRect]? {
+        try withTracedDatabaseOperation("get_frame_ocr_regions") { db in
+            try FrameOCRRegionQueries.load(db: db, frameID: frameID)
+        }
+    }
+
+    public func getAccessibilitySnapshot(frameID: Int64) async throws -> AccessibilitySnapshot? {
+        try withTracedDatabaseOperation("get_frame_ax") { db in
+            try AccessibilitySnapshotQueries.load(db: db, frameID: frameID)
+        }
+    }
+
     public func getFrame(id: FrameID) async throws -> FrameReference? {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
@@ -451,6 +775,65 @@ public actor DatabaseManager: DatabaseProtocol {
         try withTracedDatabaseOperation("get_most_recent_frames") { db in
             try FrameQueries.getMostRecent(db: db, limit: limit)
         }
+    }
+
+    // MARK: - Display Metadata
+
+    public func upsertDisplayName(displayID: UInt32, name: String, seenAt: Date) async throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        try DisplayQueries.upsertName(db: db, displayID: displayID, name: name, seenAt: seenAt)
+    }
+
+    public func getDisplayNames(displayIDs: [UInt32]) async throws -> [UInt32: String] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try DisplayQueries.getNames(db: db, displayIDs: displayIDs)
+    }
+
+    /// Open a display session segment if one is not already open for this display.
+    /// - Returns: true when a new segment row is inserted.
+    public func openDisplaySegment(displayID: UInt32, connectedAt: Date) async throws -> Bool {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try DisplayQueries.openSegment(db: db, displayID: displayID, connectedAt: connectedAt)
+    }
+
+    /// Close any currently open display segment for a display.
+    /// - Returns: true when an open segment row is closed.
+    public func closeOpenDisplaySegment(displayID: UInt32, disconnectedAt: Date) async throws -> Bool {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try DisplayQueries.closeOpenSegment(db: db, displayID: displayID, disconnectedAt: disconnectedAt)
+    }
+
+    /// Close all currently open display segments.
+    /// - Returns: number of segments closed.
+    public func closeAllOpenDisplaySegments(disconnectedAt: Date) async throws -> Int {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try DisplayQueries.closeAllOpenSegments(db: db, disconnectedAt: disconnectedAt)
+    }
+
+    /// Get display IDs that are connected at a specific timestamp.
+    public func getConnectedDisplayIDs(at timestamp: Date) async throws -> [UInt32] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try DisplayQueries.getConnectedDisplayIDs(db: db, at: timestamp)
+    }
+
+    /// Get display IDs with currently open display segments.
+    public func getOpenDisplaySegmentIDs() async throws -> [UInt32] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try DisplayQueries.getOpenDisplaySegmentIDs(db: db)
     }
 
     // MARK: - Optimized Frame Queries with Video Info (Rewind-inspired)
@@ -653,11 +1036,7 @@ public actor DatabaseManager: DatabaseProtocol {
                 n.encryptedText,
                 n.frameId
             FROM node n
-            LEFT JOIN (
-                SELECT frameId, MAX(docid) AS docid
-                FROM doc_segment
-                GROUP BY frameId
-            ) ds ON n.frameId = ds.frameId
+            LEFT JOIN doc_segment ds ON n.frameId = ds.frameId
             LEFT JOIN searchRanking_content sc ON ds.docid = sc.id
             WHERE n.frameId = ?
             ORDER BY n.nodeOrder ASC
@@ -676,7 +1055,7 @@ public actor DatabaseManager: DatabaseProtocol {
         sqlite3_bind_int64(statement, 1, frameID.value)
 
         var results: [OCRNodeWithText] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             let id = Int(sqlite3_column_int64(statement, 0))
             let nodeOrder = Int(sqlite3_column_int(statement, 1))
             let leftX = sqlite3_column_double(statement, 4)
@@ -710,11 +1089,11 @@ public actor DatabaseManager: DatabaseProtocol {
 
     // MARK: - Video Segment Operations (Video Files)
 
-    public func insertVideoSegment(_ segment: VideoSegment) async throws -> Int64 {
+    public func insertVideoSegment(_ segment: VideoSegment, displayID: UInt32 = 0) async throws -> Int64 {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
-        return try SegmentQueries.insert(db: db, segment: segment)
+        return try SegmentQueries.insert(db: db, segment: segment, displayID: displayID)
     }
 
     public func updateVideoSegment(id: Int64, width: Int, height: Int, fileSize: Int64) async throws {
@@ -759,6 +1138,13 @@ public actor DatabaseManager: DatabaseProtocol {
         try SegmentQueries.delete(db: db, id: id)
     }
 
+    public func deleteUnreferencedVideoSegment(id: VideoSegmentID) async throws -> Bool {
+        guard let db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SegmentQueries.deleteUnreferenced(db: db, id: id)
+    }
+
     public func getTotalStorageBytes() async throws -> Int64 {
         try withTracedDatabaseOperation("get_total_storage_bytes") { db in
             try SegmentQueries.getTotalStorageBytes(db: db)
@@ -772,6 +1158,13 @@ public actor DatabaseManager: DatabaseProtocol {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
         return try SegmentQueries.getUnfinalisedByResolution(db: db, width: width, height: height)
+    }
+
+    public func getUnfinalisedVideoByDisplayAndResolution(displayID: UInt32, width: Int, height: Int) async throws -> UnfinalisedVideo? {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        return try SegmentQueries.getUnfinalisedByDisplayAndResolution(db: db, displayID: displayID, width: width, height: height)
     }
 
     public func getAllUnfinalisedVideos() async throws -> [UnfinalisedVideo] {
@@ -815,6 +1208,9 @@ public actor DatabaseManager: DatabaseProtocol {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
         try DocumentQueries.update(db: db, id: id, content: content)
+        // A semantic search vector made from the old text must not outlive it. Replacing a document deletes its
+        // vectors through a trigger; an update in place has to say so itself.
+        try EmbeddingQueries.requeue(db: db, docID: id)
     }
 
     public func deleteDocument(id: Int64) async throws {
@@ -953,44 +1349,47 @@ public actor DatabaseManager: DatabaseProtocol {
         )
     }
 
-    public func getAppUsageStats(
+    private nonisolated func withDashboardReadConnection<T>(
+        operation: String,
+        _ body: @escaping @Sendable (OpaquePointer) throws -> T
+    ) async throws -> T {
+        try await readConnectionPool.withConnection(operation: operation) { connection in
+            guard let db = connection.getConnection() else {
+                throw DatabaseError.connectionFailed(underlying: "Read connection unavailable")
+            }
+            return try body(db)
+        }
+    }
+
+    nonisolated public func getAppUsageStats(
         from startDate: Date,
         to endDate: Date
     ) async throws -> [(bundleID: String, duration: TimeInterval, uniqueItemCount: Int)] {
-        let startedAt = CFAbsoluteTimeGetCurrent()
-        do {
-            let results = try withTracedDatabaseOperation("get_app_usage_stats") { db in
-                try AppSegmentQueries.getAppUsageStats(db: db, from: startDate, to: endDate)
-            }
-            let elapsedMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000
-            Log.recordLatency(
-                "dashboard.path.database_manager.get_app_usage_stats_ms",
-                valueMs: elapsedMs,
-                category: .database,
-                summaryEvery: 10,
-                warningThresholdMs: 800,
-                criticalThresholdMs: 2500
+        try await withDashboardReadConnection(operation: "get_app_usage_stats") { db in
+            try AppSegmentQueries.getAppUsageStats(
+                db: db,
+                from: startDate,
+                to: endDate
             )
-            return results
-        } catch {
-            let elapsedMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000
-            Log.error(
-                "[DASHBOARD-PATH][DatabaseManager] getAppUsageStats failed range=[\(Log.timestamp(from: startDate)) -> \(Log.timestamp(from: endDate))] after \(String(format: "%.1f", elapsedMs))ms: \(error)",
-                category: .database
-            )
-            throw error
         }
     }
 
     public func getWindowUsageForApp(
         bundleID: String,
         from startDate: Date,
-        to endDate: Date
-    ) async throws -> [(windowName: String?, isWebsite: Bool, duration: TimeInterval, tabCount: Int?)] {
+        to endDate: Date,
+        limit: Int? = nil
+    ) async throws -> [(windowName: String?, isWebsite: Bool, duration: TimeInterval, tabCount: Int?, totalCount: Int, totalDuration: TimeInterval)] {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
-        return try AppSegmentQueries.getWindowUsageForApp(db: db, bundleID: bundleID, from: startDate, to: endDate)
+        return try AppSegmentQueries.getWindowUsageForApp(
+            db: db,
+            bundleID: bundleID,
+            from: startDate,
+            to: endDate,
+            limit: limit
+        )
     }
 
     public func getBrowserTabUsage(
@@ -1068,7 +1467,7 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         var tags: [Tag] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             let id = sqlite3_column_int64(statement, 0)
             guard let namePtr = sqlite3_column_text(statement, 1) else { continue }
             let name = String(cString: namePtr)
@@ -1129,7 +1528,7 @@ public actor DatabaseManager: DatabaseProtocol {
         let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         sqlite3_bind_text(statement, 1, name, -1, SQLITE_TRANSIENT)
 
-        guard sqlite3_step(statement) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else {
             return nil
         }
 
@@ -1244,7 +1643,7 @@ public actor DatabaseManager: DatabaseProtocol {
 
         sqlite3_bind_int64(statement, 1, tagId.value)
 
-        guard sqlite3_step(statement) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else {
             throw DatabaseError.queryFailed(
                 query: sql,
                 underlying: String(cString: sqlite3_errmsg(db))
@@ -1280,7 +1679,7 @@ public actor DatabaseManager: DatabaseProtocol {
         sqlite3_bind_int64(statement, 1, segmentId.value)
 
         var tags: [Tag] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             let id = sqlite3_column_int64(statement, 0)
             guard let namePtr = sqlite3_column_text(statement, 1) else { continue }
             let name = String(cString: namePtr)
@@ -1313,7 +1712,7 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         var segmentIds: Set<SegmentID> = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             let id = sqlite3_column_int64(statement, 0)
             segmentIds.insert(SegmentID(value: id))
         }
@@ -1339,7 +1738,7 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         var map: [Int64: Set<Int64>] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             let segmentId = sqlite3_column_int64(statement, 0)
             let tagId = sqlite3_column_int64(statement, 1)
 
@@ -1374,7 +1773,7 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         var map: [Int64: Int] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             let segmentId = sqlite3_column_int64(statement, 0)
             let count = Int(sqlite3_column_int64(statement, 1))
             map[segmentId] = count
@@ -1551,35 +1950,126 @@ public actor DatabaseManager: DatabaseProtocol {
 
     /// Get all comments linked to a segment
     public func getCommentsForSegment(segmentId: SegmentID) async throws -> [SegmentComment] {
-        guard let db = db else {
-            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        try withTracedDatabaseOperation(
+            "get_comments_for_segment",
+            warningMs: 120
+        ) { db in
+            let sql = """
+                SELECT c.id, c.body, c.author, c.attachmentsJson, c.frameId, c.createdAt, c.updatedAt
+                FROM segment_comment c
+                JOIN segment_comment_link scl ON c.id = scl.commentId
+                WHERE scl.segmentId = ?
+                ORDER BY c.createdAt ASC, c.id ASC;
+                """
+            var statement: OpaquePointer?
+            defer { sqlite3_finalize(statement) }
+
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                throw DatabaseError.queryFailed(
+                    query: sql,
+                    underlying: String(cString: sqlite3_errmsg(db))
+                )
+            }
+
+            sqlite3_bind_int64(statement, 1, segmentId.value)
+
+            var comments: [SegmentComment] = []
+            while try SQLiteReadStep.next(statement) == SQLITE_ROW {
+                comments.append(parseSegmentComment(statement: statement!))
+            }
+
+            return comments
         }
+    }
 
-        let sql = """
-            SELECT c.id, c.body, c.author, c.attachmentsJson, c.frameId, c.createdAt, c.updatedAt
-            FROM segment_comment c
-            JOIN segment_comment_link scl ON c.id = scl.commentId
-            WHERE scl.segmentId = ?
-            ORDER BY c.createdAt ASC, c.id ASC;
-            """
-        var statement: OpaquePointer?
-        defer { sqlite3_finalize(statement) }
+    /// Get all unique comments linked to any of the provided segments.
+    /// If a comment is linked to multiple requested segments, the earliest requested segment
+    /// becomes the preferred fallback segment for navigation.
+    public func getCommentsForSegments(segmentIds: [SegmentID]) async throws -> [LinkedSegmentComment] {
+        let orderedSegmentIDs = segmentIds.uniquePreservingOrder()
+        guard !orderedSegmentIDs.isEmpty else { return [] }
 
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-            throw DatabaseError.queryFailed(
-                query: sql,
-                underlying: String(cString: sqlite3_errmsg(db))
-            )
+        return try withTracedDatabaseOperation(
+            "get_comments_for_segments",
+            warningMs: 120
+        ) { db in
+            let valuesClause = orderedSegmentIDs
+                .enumerated()
+                .map { _ in "(?, ?)" }
+                .joined(separator: ", ")
+            let sql = """
+                WITH requested_segments(segmentId, ordinal) AS (
+                    VALUES \(valuesClause)
+                ),
+                matched_comments AS (
+                    SELECT
+                        c.id,
+                        c.body,
+                        c.author,
+                        c.attachmentsJson,
+                        c.frameId,
+                        c.createdAt,
+                        c.updatedAt,
+                        rs.segmentId AS preferredSegmentId,
+                        rs.ordinal AS preferredOrdinal
+                    FROM requested_segments rs
+                    JOIN segment_comment_link scl ON scl.segmentId = rs.segmentId
+                    JOIN segment_comment c ON c.id = scl.commentId
+                ),
+                preferred_segments AS (
+                    SELECT
+                        id AS commentId,
+                        MIN(preferredOrdinal) AS preferredOrdinal
+                    FROM matched_comments
+                    GROUP BY id
+                )
+                SELECT
+                    mc.id,
+                    mc.body,
+                    mc.author,
+                    mc.attachmentsJson,
+                    mc.frameId,
+                    mc.createdAt,
+                    mc.updatedAt,
+                    mc.preferredSegmentId
+                FROM matched_comments mc
+                JOIN preferred_segments ps
+                    ON ps.commentId = mc.id
+                    AND ps.preferredOrdinal = mc.preferredOrdinal
+                ORDER BY mc.createdAt ASC, mc.id ASC;
+                """
+            var statement: OpaquePointer?
+            defer { sqlite3_finalize(statement) }
+
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                throw DatabaseError.queryFailed(
+                    query: sql,
+                    underlying: String(cString: sqlite3_errmsg(db))
+                )
+            }
+
+            var bindIndex: Int32 = 1
+            for (ordinal, segmentID) in orderedSegmentIDs.enumerated() {
+                sqlite3_bind_int64(statement, bindIndex, segmentID.value)
+                bindIndex += 1
+                sqlite3_bind_int64(statement, bindIndex, Int64(ordinal))
+                bindIndex += 1
+            }
+
+            var linkedComments: [LinkedSegmentComment] = []
+            while try SQLiteReadStep.next(statement) == SQLITE_ROW {
+                let comment = parseSegmentComment(statement: statement!)
+                let preferredSegmentID = SegmentID(value: sqlite3_column_int64(statement, 7))
+                linkedComments.append(
+                    LinkedSegmentComment(
+                        comment: comment,
+                        preferredSegmentID: preferredSegmentID
+                    )
+                )
+            }
+
+            return linkedComments
         }
-
-        sqlite3_bind_int64(statement, 1, segmentId.value)
-
-        var comments: [SegmentComment] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            comments.append(parseSegmentComment(statement: statement!))
-        }
-
-        return comments
     }
 
     /// Get all linked comments with a representative segment context per comment.
@@ -1628,7 +2118,7 @@ public actor DatabaseManager: DatabaseProtocol {
             browserURL: String?,
             referenceTimestamp: Date
         )] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             let comment = parseSegmentComment(statement: statement!)
             let segmentIDValue = sqlite3_column_int64(statement, 7)
             let appBundleID = sqlite3_column_text(statement, 8).map { String(cString: $0) }
@@ -1691,7 +2181,7 @@ public actor DatabaseManager: DatabaseProtocol {
         sqlite3_bind_int64(statement, 3, Int64(cappedOffset))
 
         var comments: [SegmentComment] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             comments.append(parseSegmentComment(statement: statement!))
         }
 
@@ -1773,7 +2263,7 @@ public actor DatabaseManager: DatabaseProtocol {
             referenceTimestamp: Date
         )] = []
 
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             let comment = parseSegmentComment(statement: statement!)
             let segmentIDValue = sqlite3_column_int64(statement, 7)
             let appBundleID = sqlite3_column_text(statement, 8).map { String(cString: $0) }
@@ -1830,7 +2320,7 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         sqlite3_bind_int64(statement, 1, commentId.value)
-        guard sqlite3_step(statement) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else {
             return nil
         }
 
@@ -1861,7 +2351,7 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         sqlite3_bind_int64(statement, 1, segmentId.value)
-        guard sqlite3_step(statement) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else {
             return nil
         }
 
@@ -1887,7 +2377,7 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         sqlite3_bind_int64(statement, 1, commentID)
-        guard sqlite3_step(statement) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else {
             return nil
         }
 
@@ -1956,7 +2446,7 @@ public actor DatabaseManager: DatabaseProtocol {
 
         sqlite3_bind_int64(statement, 1, commentId)
 
-        guard sqlite3_step(statement) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else {
             return []
         }
 
@@ -1992,7 +2482,7 @@ public actor DatabaseManager: DatabaseProtocol {
         sqlite3_bind_int64(statement, 1, segmentId)
 
         var commentIDs: [Int64] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             commentIDs.append(sqlite3_column_int64(statement, 0))
         }
 
@@ -2009,7 +2499,7 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         sqlite3_bind_int64(statement, 1, commentId)
-        guard sqlite3_step(statement) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else {
             throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
         }
 
@@ -2041,13 +2531,7 @@ public actor DatabaseManager: DatabaseProtocol {
         guard !attachments.isEmpty else { return }
 
         for attachment in attachments {
-            let rawPath = attachment.filePath
-            let resolvedPath: String
-            if rawPath.hasPrefix("/") || rawPath.hasPrefix("~") {
-                resolvedPath = NSString(string: rawPath).expandingTildeInPath
-            } else {
-                resolvedPath = (storageRootPath as NSString).appendingPathComponent(rawPath)
-            }
+            let resolvedPath = resolveStoragePath(forStoredPath: attachment.filePath)
 
             guard FileManager.default.fileExists(atPath: resolvedPath) else {
                 continue
@@ -2058,6 +2542,33 @@ public actor DatabaseManager: DatabaseProtocol {
             } catch {
                 Log.warning("[DB] Failed to remove attachment file at \(resolvedPath): \(error.localizedDescription)", category: .database)
             }
+        }
+    }
+
+    private func resolveStoragePath(forStoredPath storedPath: String) -> String {
+        if storedPath.hasPrefix("/") || storedPath.hasPrefix("~") {
+            return NSString(string: storedPath).expandingTildeInPath
+        }
+
+        return (storageRootPath as NSString).appendingPathComponent(storedPath)
+    }
+
+    private func refreshedFileSizeOnDisk(forStoredPath storedPath: String) -> Int64? {
+        let resolvedPath = resolveStoragePath(forStoredPath: storedPath)
+
+        guard FileManager.default.fileExists(atPath: resolvedPath) else {
+            return nil
+        }
+
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: resolvedPath)
+            return (attributes[.size] as? NSNumber)?.int64Value
+        } catch {
+            Log.warning(
+                "[DB] Failed to read rewritten video size at \(resolvedPath): \(error.localizedDescription)",
+                category: .database
+            )
+            return nil
         }
     }
 
@@ -2174,6 +2685,495 @@ public actor DatabaseManager: DatabaseProtocol {
         try FTSQueries.deleteForFrame(db: db, frameId: frameId)
     }
 
+    public func getPendingFrameDeletionJobs(
+        videoID: Int64,
+        includeInProgressJobs: Bool = false,
+        includeRetryableFailures: Bool = false
+    ) async throws -> [PendingFrameDeletionJob] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+
+        let pendingStatuses = includeInProgressJobs ? [5, 6] : [5]
+        let includedStatuses = includeRetryableFailures
+            ? Array(Set(pendingStatuses + [8])).sorted()
+            : pendingStatuses
+        let statusFilter = includedStatuses.count == 1
+            ? "processingStatus = \(includedStatuses[0])"
+            : "processingStatus IN (\(includedStatuses.map(String.init).joined(separator: ", ")))"
+        let sql = """
+            SELECT id, videoId, videoFrameIndex
+            FROM frame
+            WHERE videoId = ?
+              AND processingStatus != 2
+              AND \(statusFilter)
+              AND rewritePurpose = 'deletion'
+            ORDER BY videoFrameIndex ASC, id ASC;
+            """
+
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(
+                query: sql,
+                underlying: String(cString: sqlite3_errmsg(db))
+            )
+        }
+
+        sqlite3_bind_int64(statement, 1, videoID)
+
+        var jobs: [PendingFrameDeletionJob] = []
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
+            jobs.append(
+                PendingFrameDeletionJob(
+                    frameID: sqlite3_column_int64(statement, 0),
+                    videoID: sqlite3_column_int64(statement, 1),
+                    frameIndex: Int(sqlite3_column_int(statement, 2))
+                )
+            )
+        }
+
+        return jobs
+    }
+
+    public func getVideoIDsWithPendingRewrites(
+        includeRetryableFailures: Bool = false
+    ) async throws -> [Int64] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+
+        let statuses = includeRetryableFailures ? [5, 6, 8] : [5, 6]
+        let sql = """
+            SELECT DISTINCT videoId
+            FROM frame
+            WHERE videoId IS NOT NULL
+              AND processingStatus != 2 AND processingStatus IN (\(statuses.map(String.init).joined(separator: ", ")))
+              AND rewritePurpose IN ('redaction', 'deletion')
+            ORDER BY videoId ASC;
+            """
+
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(
+                query: sql,
+                underlying: String(cString: sqlite3_errmsg(db))
+            )
+        }
+
+        var videoIDs: [Int64] = []
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
+            videoIDs.append(sqlite3_column_int64(statement, 0))
+        }
+
+        return videoIDs
+    }
+
+    public func buildVideoRewritePlan(
+        videoID: Int64,
+        includeInProgressJobs: Bool = false,
+        includeRetryableFailures: Bool = false
+    ) async throws -> VideoRewritePlan? {
+        let deletionJobs = try await getPendingFrameDeletionJobs(
+            videoID: videoID,
+            includeInProgressJobs: includeInProgressJobs,
+            includeRetryableFailures: includeRetryableFailures
+        )
+        let deletions = deletionJobs.map {
+            VideoFrameDeletion(frameID: $0.frameID, frameIndex: $0.frameIndex)
+        }
+        let deletionFrameIDs = Set(deletions.map(\.frameID))
+
+        let redactionJobs = try await getPendingNodeRedactionJobs(
+            videoID: videoID,
+            includeInProgressJobs: includeInProgressJobs,
+            includeRetryableFailures: includeRetryableFailures
+        )
+
+        var redactionTargetsByFrameID: [Int64: (frameIndex: Int, targets: [SegmentRedactionTarget])] = [:]
+        var seenTargets: Set<String> = []
+
+        for job in redactionJobs {
+            guard !deletionFrameIDs.contains(job.frameID) else { continue }
+            let targetKey = "\(job.frameID)|\(job.nodeID)"
+            guard seenTargets.insert(targetKey).inserted else { continue }
+            redactionTargetsByFrameID[job.frameID, default: (job.frameIndex, [])].targets.append(
+                SegmentRedactionTarget(
+                    frameID: job.frameID,
+                    nodeID: job.nodeID,
+                    normalizedRect: job.normalizedRect,
+                    mode: job.mode
+                )
+            )
+        }
+
+        let redactions = redactionTargetsByFrameID
+            .map { frameID, value in
+                VideoFrameRedaction(
+                    frameID: frameID,
+                    frameIndex: value.frameIndex,
+                    targets: value.targets
+                )
+            }
+            .sorted {
+                if $0.frameIndex == $1.frameIndex {
+                    return $0.frameID < $1.frameID
+                }
+                return $0.frameIndex < $1.frameIndex
+            }
+
+        guard !deletions.isEmpty || !redactions.isEmpty else {
+            return nil
+        }
+
+        let visibleFrameCount = try withTracedDatabaseOperation("get_visible_frame_count_for_video_rewrite") { db in
+            let sql = """
+                SELECT COUNT(*)
+                FROM frame
+                WHERE videoId = ?
+                  AND (rewritePurpose IS NULL OR rewritePurpose != 'deletion');
+                """
+            var statement: OpaquePointer?
+            defer { sqlite3_finalize(statement) }
+
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                throw DatabaseError.queryFailed(
+                    query: sql,
+                    underlying: String(cString: sqlite3_errmsg(db))
+                )
+            }
+
+            sqlite3_bind_int64(statement, 1, videoID)
+            guard try SQLiteReadStep.next(statement) == SQLITE_ROW else { return 0 }
+            return Int(sqlite3_column_int(statement, 0))
+        }
+
+        return VideoRewritePlan(
+            videoID: videoID,
+            operation: !deletions.isEmpty && visibleFrameCount == 0 ? .wholeVideoDelete : .partialRewrite,
+            deletions: deletions,
+            redactions: redactions
+        )
+    }
+
+    public func deleteOrScheduleNativeFramesForDeletion(
+        frameIDs: [Int64]
+    ) async throws -> NativeFrameDeletionResult {
+        let uniqueFrameIDs = Array(Set(frameIDs)).sorted()
+        guard !uniqueFrameIDs.isEmpty else {
+            return NativeFrameDeletionResult(
+                immediatelyDeletedFrameIDs: [],
+                scheduledJobs: []
+            )
+        }
+
+        return try withTracedDatabaseOperation("delete_or_schedule_native_frames_for_deletion_by_id") { db in
+            let placeholders = uniqueFrameIDs.map { _ in "?" }.joined(separator: ", ")
+            let selectSQL = """
+                SELECT id, videoId, videoFrameIndex
+                FROM frame
+                WHERE id IN (\(placeholders))
+                ORDER BY COALESCE(videoId, 0) ASC, videoFrameIndex ASC, id ASC;
+                """
+
+            return try executeNativeFrameDeletion(
+                db: db,
+                selectSQL: selectSQL
+            ) { statement in
+                for (index, frameID) in uniqueFrameIDs.enumerated() {
+                    sqlite3_bind_int64(statement, Int32(index + 1), frameID)
+                }
+            }
+        }
+    }
+
+    public func deleteOrScheduleNativeFramesForDeletion(
+        newerThan date: Date
+    ) async throws -> NativeFrameDeletionResult {
+        return try withTracedDatabaseOperation("delete_or_schedule_native_frames_for_deletion_by_date") { db in
+            let selectSQL = """
+                SELECT id, videoId, videoFrameIndex
+                FROM frame
+                WHERE createdAt > ?
+                  AND (rewritePurpose IS NULL OR rewritePurpose != 'deletion')
+                ORDER BY COALESCE(videoId, 0) ASC, createdAt ASC, videoFrameIndex ASC, id ASC;
+                """
+
+            return try executeNativeFrameDeletion(
+                db: db,
+                selectSQL: selectSQL
+            ) { statement in
+                sqlite3_bind_int64(statement, 1, Schema.dateToTimestamp(date))
+            }
+        }
+    }
+
+    private func executeNativeFrameDeletion(
+        db: OpaquePointer,
+        selectSQL: String,
+        bindSelection: (OpaquePointer) -> Void
+    ) throws -> NativeFrameDeletionResult {
+        var transactionOpen = false
+        do {
+            try executeImmediateSQL("BEGIN IMMEDIATE TRANSACTION;", db: db)
+            transactionOpen = true
+
+            var selectStatement: OpaquePointer?
+            defer { sqlite3_finalize(selectStatement) }
+            guard sqlite3_prepare_v2(db, selectSQL, -1, &selectStatement, nil) == SQLITE_OK else {
+                throw DatabaseError.queryFailed(query: selectSQL, underlying: String(cString: sqlite3_errmsg(db)))
+            }
+
+            bindSelection(selectStatement!)
+
+            var immediatelyDeletedFrameIDs: [Int64] = []
+            var scheduledJobs: [PendingFrameDeletionJob] = []
+            while try SQLiteReadStep.next(selectStatement) == SQLITE_ROW {
+                let frameID = sqlite3_column_int64(selectStatement, 0)
+                if sqlite3_column_type(selectStatement, 1) == SQLITE_NULL {
+                    immediatelyDeletedFrameIDs.append(frameID)
+                    continue
+                }
+
+                scheduledJobs.append(
+                    PendingFrameDeletionJob(
+                        frameID: frameID,
+                        videoID: sqlite3_column_int64(selectStatement, 1),
+                        frameIndex: Int(sqlite3_column_int(selectStatement, 2))
+                    )
+                )
+            }
+
+            if !immediatelyDeletedFrameIDs.isEmpty {
+                _ = try FrameQueries.delete(
+                    db: db,
+                    frameIDs: immediatelyDeletedFrameIDs.map { FrameID(value: $0) }
+                )
+            }
+
+            try markFramesPendingDeletion(
+                db: db,
+                frameIDs: scheduledJobs.map(\.frameID)
+            )
+
+            try executeImmediateSQL("COMMIT;", db: db)
+            transactionOpen = false
+            return NativeFrameDeletionResult(
+                immediatelyDeletedFrameIDs: immediatelyDeletedFrameIDs,
+                scheduledJobs: scheduledJobs
+            )
+        } catch {
+            if transactionOpen {
+                try? executeImmediateSQL("ROLLBACK;", db: db)
+            }
+            throw error
+        }
+    }
+
+    private func markFramesPendingDeletion(
+        db: OpaquePointer,
+        frameIDs: [Int64]
+    ) throws {
+        guard !frameIDs.isEmpty else { return }
+
+        let placeholders = frameIDs.map { _ in "?" }.joined(separator: ", ")
+        let deleteQueueSQL = "DELETE FROM processing_queue WHERE frameId IN (\(placeholders));"
+        let updateSQL = """
+            UPDATE frame
+            SET processingStatus = 5,
+                rewritePurpose = 'deletion'
+            WHERE id IN (\(placeholders));
+            """
+
+        var deleteQueueStatement: OpaquePointer?
+        defer { sqlite3_finalize(deleteQueueStatement) }
+        guard sqlite3_prepare_v2(db, deleteQueueSQL, -1, &deleteQueueStatement, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: deleteQueueSQL, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+        for (index, frameID) in frameIDs.enumerated() {
+            sqlite3_bind_int64(deleteQueueStatement, Int32(index + 1), frameID)
+        }
+        guard sqlite3_step(deleteQueueStatement) == SQLITE_DONE else {
+            throw DatabaseError.queryFailed(query: deleteQueueSQL, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+
+        var updateStatement: OpaquePointer?
+        defer { sqlite3_finalize(updateStatement) }
+        guard sqlite3_prepare_v2(db, updateSQL, -1, &updateStatement, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: updateSQL, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+        for (index, frameID) in frameIDs.enumerated() {
+            sqlite3_bind_int64(updateStatement, Int32(index + 1), frameID)
+        }
+        guard sqlite3_step(updateStatement) == SQLITE_DONE else {
+            throw DatabaseError.queryFailed(query: updateSQL, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    public func getVisibleNativeFrameIDsNewerThan(_ date: Date) async throws -> [Int64] {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+
+        let sql = """
+            SELECT id
+            FROM frame
+            WHERE createdAt > ?
+              AND (rewritePurpose IS NULL OR rewritePurpose != 'deletion')
+            ORDER BY createdAt ASC, id ASC;
+            """
+
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(
+                query: sql,
+                underlying: String(cString: sqlite3_errmsg(db))
+            )
+        }
+
+        sqlite3_bind_int64(statement, 1, Schema.dateToTimestamp(date))
+
+        var frameIDs: [Int64] = []
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
+            frameIDs.append(sqlite3_column_int64(statement, 0))
+        }
+
+        return frameIDs
+    }
+
+    public func finalizeVideoRewrite(_ plan: VideoRewritePlan) async throws {
+        try withTracedDatabaseOperation("finalize_video_mutation") { db in
+            var transactionOpen = false
+            do {
+                try executeImmediateSQL("BEGIN IMMEDIATE TRANSACTION;", db: db)
+                transactionOpen = true
+
+                let deletionFrameIDs: [Int64]
+                if plan.deletesWholeVideo {
+                    let sql = """
+                        SELECT id
+                        FROM frame
+                        WHERE videoId = ?
+                          AND rewritePurpose = 'deletion'
+                        ORDER BY id ASC;
+                        """
+                    var statement: OpaquePointer?
+                    defer { sqlite3_finalize(statement) }
+
+                    guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                        throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+                    }
+                    sqlite3_bind_int64(statement, 1, plan.videoID)
+
+                    var collectedIDs: [Int64] = []
+                    while try SQLiteReadStep.next(statement) == SQLITE_ROW {
+                        collectedIDs.append(sqlite3_column_int64(statement, 0))
+                    }
+                    deletionFrameIDs = collectedIDs
+                } else {
+                    deletionFrameIDs = plan.deletionFrameIDs
+                }
+
+                if !deletionFrameIDs.isEmpty {
+                    _ = try FrameQueries.delete(
+                        db: db,
+                        frameIDs: deletionFrameIDs.map { FrameID(value: $0) }
+                    )
+                }
+
+                if !plan.redactionFrameIDs.isEmpty {
+                    let placeholders = plan.redactionFrameIDs.map { _ in "?" }.joined(separator: ", ")
+                    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    let sql = """
+                        UPDATE frame
+                        SET processingStatus = 7,
+                            rewrittenAt = \(nowMs),
+                            rewritePurpose = 'redaction'
+                        WHERE id IN (\(placeholders))
+                          AND COALESCE(rewritePurpose, 'redaction') = 'redaction';
+                        """
+                    var statement: OpaquePointer?
+                    defer { sqlite3_finalize(statement) }
+                    guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                        throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+                    }
+                    for (index, frameID) in plan.redactionFrameIDs.enumerated() {
+                        sqlite3_bind_int64(statement, Int32(index + 1), frameID)
+                    }
+                    guard sqlite3_step(statement) == SQLITE_DONE else {
+                        throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+                    }
+                }
+
+                if plan.deletesWholeVideo {
+                    let sql = "DELETE FROM video WHERE id = ?;"
+                    var statement: OpaquePointer?
+                    defer { sqlite3_finalize(statement) }
+                    guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                        throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+                    }
+                    sqlite3_bind_int64(statement, 1, plan.videoID)
+                    guard sqlite3_step(statement) == SQLITE_DONE else {
+                        throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+                    }
+                } else if let segment = try SegmentQueries.getByID(db: db, id: VideoSegmentID(value: plan.videoID)),
+                          let refreshedFileSize = refreshedFileSizeOnDisk(forStoredPath: segment.relativePath) {
+                    try SegmentQueries.update(
+                        db: db,
+                        id: plan.videoID,
+                        width: segment.width,
+                        height: segment.height,
+                        fileSize: refreshedFileSize
+                    )
+                }
+
+                try executeImmediateSQL("COMMIT;", db: db)
+                transactionOpen = false
+            } catch {
+                if transactionOpen {
+                    try? executeImmediateSQL("ROLLBACK;", db: db)
+                }
+                throw error
+            }
+        }
+    }
+
+    public func resetVideoRewritePlanToPending(_ plan: VideoRewritePlan) async throws {
+        try withTracedDatabaseOperation("reset_video_mutation_plan_to_pending") { db in
+            func update(_ frameIDs: [Int64], purpose: String) throws {
+                guard !frameIDs.isEmpty else { return }
+                let placeholders = frameIDs.map { _ in "?" }.joined(separator: ", ")
+                let sql = """
+                    UPDATE frame
+                    SET processingStatus = 5,
+                        rewritePurpose = ?
+                    WHERE id IN (\(placeholders));
+                    """
+                var statement: OpaquePointer?
+                defer { sqlite3_finalize(statement) }
+                guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+                    throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+                }
+                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                sqlite3_bind_text(statement, 1, purpose, -1, transient)
+                for (index, frameID) in frameIDs.enumerated() {
+                    sqlite3_bind_int64(statement, Int32(index + 2), frameID)
+                }
+                guard sqlite3_step(statement) == SQLITE_DONE else {
+                    throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+                }
+            }
+
+            try update(plan.deletionFrameIDs, purpose: "deletion")
+            try update(plan.redactionFrameIDs, purpose: "redaction")
+        }
+    }
+
     public func getPendingNodeRedactionJobs(
         videoID: Int64,
         includeInProgressJobs: Bool = false,
@@ -2198,10 +3198,12 @@ public actor DatabaseManager: DatabaseProtocol {
                 n.leftX,
                 n.topY,
                 n.width,
-                n.height
+                n.height,
+                n.encryptedText
             FROM frame f
             JOIN node n ON n.frameId = f.id
             WHERE f.videoId = ?
+              AND f.processingStatus != 2
               AND \(statusFilter)
               AND COALESCE(f.rewritePurpose, 'redaction') = 'redaction'
               AND n.encryptedText IS NOT NULL
@@ -2221,7 +3223,7 @@ public actor DatabaseManager: DatabaseProtocol {
         sqlite3_bind_int64(statement, 1, videoID)
 
         var jobs: [PendingNodeRedactionJob] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             let frameID = sqlite3_column_int64(statement, 0)
             let frameIndex = Int(sqlite3_column_int(statement, 1))
             let nodeID = Int(sqlite3_column_int64(statement, 2))
@@ -2234,12 +3236,22 @@ public actor DatabaseManager: DatabaseProtocol {
                     frameID: frameID,
                     frameIndex: frameIndex,
                     nodeID: nodeID,
-                    normalizedRect: CGRect(x: leftX, y: topY, width: width, height: height)
+                    normalizedRect: CGRect(x: leftX, y: topY, width: width, height: height),
+                    mode: PhraseRedactionMode(storedText: sqlite3_column_text(statement, 7).map { String(cString: $0) })
                 )
             )
         }
 
         return jobs
+    }
+
+    public func hasPendingScrambleRedactions() async throws -> Bool {
+        let videos = try await getVideoIDsWithPendingNodeRedactions(includeRetryableFailures: true)
+        for video in videos {
+            if try await getPendingNodeRedactionJobs(videoID: video, includeInProgressJobs: true,
+                includeRetryableFailures: true).contains(where: { $0.mode == .scramble }) { return true }
+        }
+        return false
     }
 
     /// Return distinct video IDs that still have frame-level redaction work pending or in progress.
@@ -2255,7 +3267,7 @@ public actor DatabaseManager: DatabaseProtocol {
             SELECT DISTINCT f.videoId
             FROM frame f
             JOIN node n ON n.frameId = f.id
-            WHERE f.processingStatus IN (\(statuses.map(String.init).joined(separator: ", ")))
+            WHERE f.processingStatus != 2 AND f.processingStatus IN (\(statuses.map(String.init).joined(separator: ", ")))
               AND COALESCE(f.rewritePurpose, 'redaction') = 'redaction'
               AND n.encryptedText IS NOT NULL
             ORDER BY f.videoId ASC;
@@ -2272,7 +3284,7 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         var videoIDs: [Int64] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             videoIDs.append(sqlite3_column_int64(statement, 0))
         }
 
@@ -2289,6 +3301,7 @@ public actor DatabaseManager: DatabaseProtocol {
                 SELECT 1
                 FROM node
                 WHERE encryptedText IS NOT NULL
+                  AND encryptedText != 'rtx-permanent-v1'
                 LIMIT 1
             );
             """
@@ -2303,7 +3316,7 @@ public actor DatabaseManager: DatabaseProtocol {
             )
         }
 
-        guard sqlite3_step(statement) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else {
             throw DatabaseError.queryFailed(
                 query: sql,
                 underlying: String(cString: sqlite3_errmsg(db))
@@ -2322,7 +3335,7 @@ public actor DatabaseManager: DatabaseProtocol {
             UPDATE frame
             SET processingStatus = 8,
                 rewritePurpose = ?
-            WHERE processingStatus IN (5, 6, 8)
+            WHERE processingStatus != 2 AND processingStatus IN (5, 6, 8)
               AND COALESCE(rewritePurpose, 'redaction') = 'redaction'
               AND EXISTS (
                   SELECT 1
@@ -2366,7 +3379,7 @@ public actor DatabaseManager: DatabaseProtocol {
             SELECT 1
             FROM frame
             WHERE videoId = ?
-              AND processingStatus IN (0, 1, 4)
+              AND processingStatus != 2 AND processingStatus IN (0, 1, 4)
             LIMIT 1;
             """
 
@@ -2381,7 +3394,34 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         sqlite3_bind_int64(statement, 1, videoID)
-        return sqlite3_step(statement) == SQLITE_ROW
+        return try SQLiteReadStep.next(statement) == SQLITE_ROW
+    }
+
+    public func isVideoFinalized(videoID: Int64) async throws -> Bool {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+
+        let sql = """
+            SELECT processingState
+            FROM video
+            WHERE id = ?
+            LIMIT 1;
+            """
+
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(
+                query: sql,
+                underlying: String(cString: sqlite3_errmsg(db))
+            )
+        }
+
+        sqlite3_bind_int64(statement, 1, videoID)
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else { return false }
+        return sqlite3_column_int(statement, 0) == 0
     }
 
     // MARK: - Daily Metrics Operations
@@ -2408,14 +3448,16 @@ public actor DatabaseManager: DatabaseProtocol {
     public func getDailyMetrics(
         metricType: DailyMetricsQueries.MetricType,
         from startDate: Date,
-        to endDate: Date
+        to endDate: Date,
+        preserveTimeBounds: Bool = false
     ) async throws -> [(date: Date, value: Int64)] {
         try withTracedDatabaseOperation("get_daily_metrics") { db in
             try DailyMetricsQueries.getDailyCounts(
                 db: db,
                 metricType: metricType,
                 from: startDate,
-                to: endDate
+                to: endDate,
+                preserveTimeBounds: preserveTimeBounds
             )
         }
     }
@@ -2437,38 +3479,31 @@ public actor DatabaseManager: DatabaseProtocol {
         )
     }
 
+    public func getRecentMetricEvents(
+        limit: Int,
+        excluding metricTypes: Set<DailyMetricsQueries.MetricType> = []
+    ) async throws -> [DailyMetricsQueries.RecentEvent] {
+        try withTracedDatabaseOperation("get_recent_metric_events") { db in
+            try DailyMetricsQueries.getRecentEvents(
+                db: db,
+                limit: limit,
+                excluding: metricTypes
+            )
+        }
+    }
+
     /// Get daily screen time totals (for graphs)
     /// Returns array of (date, totalSeconds) tuples sorted by date ascending
-    public func getDailyScreenTime(
+    nonisolated public func getDailyScreenTime(
         from startDate: Date,
         to endDate: Date
     ) async throws -> [(date: Date, value: Int64)] {
-        let startedAt = CFAbsoluteTimeGetCurrent()
-        do {
-            let results = try withTracedDatabaseOperation("get_daily_screen_time") { db in
-                try AppSegmentQueries.getDailyScreenTime(
-                    db: db,
-                    from: startDate,
-                    to: endDate
-                )
-            }
-            let elapsedMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000
-            Log.recordLatency(
-                "dashboard.path.database_manager.get_daily_screen_time_ms",
-                valueMs: elapsedMs,
-                category: .database,
-                summaryEvery: 10,
-                warningThresholdMs: 1200,
-                criticalThresholdMs: 5000
+        try await withDashboardReadConnection(operation: "get_daily_screen_time") { db in
+            try AppSegmentQueries.getDailyScreenTime(
+                db: db,
+                from: startDate,
+                to: endDate
             )
-            return results
-        } catch {
-            let elapsedMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000
-            Log.error(
-                "[DASHBOARD-PATH][DatabaseManager] getDailyScreenTime failed range=[\(Log.timestamp(from: startDate)) -> \(Log.timestamp(from: endDate))] after \(String(format: "%.1f", elapsedMs))ms: \(error)",
-                category: .database
-            )
-            throw error
         }
     }
 
@@ -2528,15 +3563,11 @@ public actor DatabaseManager: DatabaseProtocol {
         }
     }
 
-    /// Read daily DB/WAL size snapshots for the requested local-date range.
-    public func getDBStorageSnapshots(
+    private static func readDBStorageSnapshots(
+        db: OpaquePointer,
         from startDate: Date,
         to endDate: Date
-    ) async throws -> [(date: Date, dbBytes: Int64, walBytes: Int64, sampledAt: Date)] {
-        guard let db = db else {
-            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
-        }
-
+    ) throws -> [(date: Date, dbBytes: Int64, walBytes: Int64, sampledAt: Date)] {
         let sql = """
             SELECT local_day, db_bytes, wal_bytes, sampled_at
             FROM db_storage_snapshot
@@ -2561,7 +3592,7 @@ public actor DatabaseManager: DatabaseProtocol {
 
         var snapshots: [(date: Date, dbBytes: Int64, walBytes: Int64, sampledAt: Date)] = []
 
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
             guard let localDayTextPointer = sqlite3_column_text(statement, 0),
                   let snapshotDate = Self.parseLocalDay(String(cString: localDayTextPointer)) else {
                 continue
@@ -2574,6 +3605,20 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         return snapshots
+    }
+
+    /// Read daily DB/WAL size snapshots for the requested local-date range.
+    nonisolated public func getDBStorageSnapshots(
+        from startDate: Date,
+        to endDate: Date
+    ) async throws -> [(date: Date, dbBytes: Int64, walBytes: Int64, sampledAt: Date)] {
+        try await withDashboardReadConnection(operation: "get_db_storage_snapshots") { db in
+            try Self.readDBStorageSnapshots(
+                db: db,
+                from: startDate,
+                to: endDate
+            )
+        }
     }
 
     // MARK: - Statistics
@@ -2643,7 +3688,7 @@ public actor DatabaseManager: DatabaseProtocol {
             )
         }
 
-        guard sqlite3_step(statement) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else {
             throw DatabaseError.queryFailed(query: sql, underlying: "No result row")
         }
 
@@ -2759,7 +3804,7 @@ public actor DatabaseManager: DatabaseProtocol {
         guard sqlite3_prepare_v2(db, checkSQL, -1, &checkStmt, nil) == SQLITE_OK else { return }
 
         // If we already have entries in sqlite_sequence, we've already inserted data - don't offset
-        if sqlite3_step(checkStmt) == SQLITE_ROW {
+        if try SQLiteReadStep.next(checkStmt) == SQLITE_ROW {
             let count = sqlite3_column_int(checkStmt, 0)
             if count > 0 {
                 Log.debug("[DatabaseManager] AUTOINCREMENT already initialized, skipping offset", category: .database)
@@ -2796,7 +3841,7 @@ public actor DatabaseManager: DatabaseProtocol {
 
         var maxFrameID: Int64 = 0
         if sqlite3_prepare_v2(rewindDB, maxFrameSQL, -1, &maxFrameStmt, nil) == SQLITE_OK,
-           sqlite3_step(maxFrameStmt) == SQLITE_ROW {
+           try SQLiteReadStep.next(maxFrameStmt) == SQLITE_ROW {
             maxFrameID = sqlite3_column_int64(maxFrameStmt, 0)
         }
 
@@ -2807,7 +3852,7 @@ public actor DatabaseManager: DatabaseProtocol {
 
         var maxVideoID: Int64 = 0
         if sqlite3_prepare_v2(rewindDB, maxVideoSQL, -1, &maxVideoStmt, nil) == SQLITE_OK,
-           sqlite3_step(maxVideoStmt) == SQLITE_ROW {
+           try SQLiteReadStep.next(maxVideoStmt) == SQLITE_ROW {
             maxVideoID = sqlite3_column_int64(maxVideoStmt, 0)
         }
 
@@ -2884,7 +3929,7 @@ public actor DatabaseManager: DatabaseProtocol {
             )
         }
 
-        guard sqlite3_step(statement) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(statement) == SQLITE_ROW else {
             return (nil, nil)
         }
 
@@ -2913,10 +3958,15 @@ public actor DatabaseManager: DatabaseProtocol {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
 
-        // Check if encryption is enabled in UserDefaults
-        // Default to false (disabled) - user must explicitly enable it during onboarding
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
-        let preferredEncrypted = defaults.object(forKey: "encryptionEnabled") as? Bool ?? false
+        // Fresh databases default to encryption. Existing plaintext libraries require migration.
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        let state = Self.databaseFileEncryptionState(at: databasePath)
+        let isNewDatabase = state == .missing || state == .empty
+        let preferredEncrypted = isNewDatabase || (defaults.object(forKey: "encryptionEnabled") as? Bool ?? true)
+        if preferredEncrypted && (state == .missing || state == .empty) {
+            let result = try await MasterKeyManager.createMasterKeyIfNeededAsync(defaults: defaults)
+            createdMasterKeyDuringStartup = createdMasterKeyDuringStartup || result.created
+        }
         let resolution = try Self.resolveDatabaseConnection(
             at: databasePath,
             preferredEncrypted: preferredEncrypted
@@ -2943,6 +3993,43 @@ public actor DatabaseManager: DatabaseProtocol {
             )
         case .plaintext:
             Log.debug("[DatabaseManager] Opened plaintext Retrace database", category: .database)
+        }
+    }
+
+    private func verifyFTS5RuntimeSupport() throws {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+
+        let failureGuidance = "This build's SQLite/SQLCipher runtime cannot support search indexing. Verify that Xcode is using the pinned Package.resolved versions for swift-sqlcipher."
+        var errorMessage: UnsafeMutablePointer<CChar>?
+        defer {
+            sqlite3_free(errorMessage)
+        }
+
+        let createProbeSQL = "CREATE VIRTUAL TABLE temp.__retrace_fts5_probe USING fts5(content);"
+        guard sqlite3_exec(db, createProbeSQL, nil, nil, &errorMessage) == SQLITE_OK else {
+            let message = errorMessage.map { String(cString: $0) } ?? "Unknown error"
+            let runtimeSummary = SQLiteRuntimeDiagnostics.summary(db: db)
+            Log.critical(
+                "[DatabaseManager] FTS5 runtime probe failed: \(message). \(failureGuidance) Runtime: \(runtimeSummary)",
+                category: .database
+            )
+            throw DatabaseError.connectionFailed(
+                underlying: "FTS5 runtime probe failed: \(message). \(failureGuidance) Runtime: \(runtimeSummary)"
+            )
+        }
+
+        sqlite3_free(errorMessage)
+        errorMessage = nil
+
+        let dropProbeSQL = "DROP TABLE temp.__retrace_fts5_probe;"
+        if sqlite3_exec(db, dropProbeSQL, nil, nil, &errorMessage) != SQLITE_OK {
+            let message = errorMessage.map { String(cString: $0) } ?? "Unknown error"
+            Log.warning(
+                "[DatabaseManager] Failed to drop temporary FTS5 probe table: \(message)",
+                category: .database
+            )
         }
     }
 
@@ -3177,7 +4264,7 @@ public actor DatabaseManager: DatabaseProtocol {
                 }
             }
 
-            return DatabaseConnectionResolution(mode: .plaintext)
+            throw DatabaseError.connectionFailed(underlying: "Encryption requires an available master key before a new database can be created")
 
         case .plaintext, .encrypted:
             let preferredMode: DatabaseConnectionMode = preferredEncrypted ? .encrypted : .plaintext
@@ -3299,93 +4386,165 @@ public actor DatabaseManager: DatabaseProtocol {
 
     // MARK: - Processing Queue Operations
 
-    /// Enqueue a frame for OCR processing
-    /// Only enqueues frames with processingStatus = 0 (pending)
+    /// Enqueue a frame for OCR processing. Only pending frames are eligible.
     public func enqueueFrameForProcessing(frameID: Int64, priority: Int = 0) async throws {
         guard let db = db else {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
+        try enqueueProcessingFrames(db: db, frameIDs: [frameID], priority: priority)
+    }
 
-        // Only enqueue if processingStatus = 0 (pending)
+    /// Enqueue a backlog atomically with one prepared insert. Duplicates retain
+    /// the single-frame API's behavior; any missing/ineligible frame fails the batch.
+    public func enqueueFramesForProcessing(frameIDs: [Int64], priority: Int = 0) async throws {
+        guard !frameIDs.isEmpty else { return }
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+        // SAVEPOINT/RELEASE is one transaction when standalone, and keeps a
+        // caller-owned transaction open while isolating a failed batch's writes.
+        try executeImmediateSQL("SAVEPOINT retrace_enqueue_batch;", db: db)
+        do {
+            try enqueueProcessingFrames(db: db, frameIDs: frameIDs, priority: priority)
+            try executeImmediateSQL("RELEASE retrace_enqueue_batch;", db: db)
+        } catch {
+            try? executeImmediateSQL("ROLLBACK TO retrace_enqueue_batch;", db: db)
+            try? executeImmediateSQL("RELEASE retrace_enqueue_batch;", db: db)
+            throw error
+        }
+    }
+
+    private func enqueueProcessingFrames(db: OpaquePointer, frameIDs: [Int64], priority: Int) throws {
         let sql = """
             INSERT INTO processing_queue (frameId, enqueuedAt, priority, retryCount)
             SELECT ?, ?, ?, 0
             FROM frame
             WHERE id = ? AND processingStatus = 0;
-        """
-
+            """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
-
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
         }
-
-        sqlite3_bind_int64(stmt, 1, frameID)
-        sqlite3_bind_double(stmt, 2, Date().timeIntervalSince1970)
-        sqlite3_bind_int(stmt, 3, Int32(priority))
-        sqlite3_bind_int64(stmt, 4, frameID)
-
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
-        }
-
-        // Check if any row was actually inserted
-        let changes = sqlite3_changes(db)
-        if changes == 0 {
-            throw DatabaseError.queryFailed(query: sql, underlying: "Frame \(frameID) not eligible for processing (processingStatus != 0)")
+        for frameID in frameIDs {
+            sqlite3_bind_int64(stmt, 1, frameID)
+            sqlite3_bind_double(stmt, 2, Date().timeIntervalSince1970)
+            sqlite3_bind_int(stmt, 3, Int32(priority))
+            sqlite3_bind_int64(stmt, 4, frameID)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+            }
+            guard sqlite3_changes(db) == 1 else {
+                throw DatabaseError.queryFailed(query: sql, underlying: "Frame \(frameID) not eligible for processing (processingStatus != 0)")
+            }
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
         }
     }
 
     /// Dequeue the next frame for processing (highest priority, oldest first)
-    /// Only dequeues frames with processingStatus = 0 (pending)
+    /// Atomically removes it from the queue and marks processingStatus = 1.
     /// Returns tuple of (queueID, frameID, retryCount) or nil if queue is empty
     public func dequeueFrameForProcessing() async throws -> (queueID: Int64, frameID: Int64, retryCount: Int)? {
-        guard let db = db else {
-            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        try withTracedDatabaseOperation("dequeue_frame_for_processing") { db in
+            var transactionOpen = false
+            do {
+                try executeImmediateSQL("BEGIN IMMEDIATE TRANSACTION;", db: db)
+                transactionOpen = true
+
+                // Get highest priority item where frame still has processingStatus = 0.
+                let selectSql = """
+                    SELECT pq.id, pq.frameId, pq.retryCount
+                    FROM processing_queue pq
+                    INNER JOIN frame f ON pq.frameId = f.id
+                    WHERE f.processingStatus != 2 AND f.processingStatus = 0
+                    ORDER BY pq.priority DESC, pq.enqueuedAt ASC
+                    LIMIT 1;
+                """
+
+                let selection: (queueID: Int64, frameID: Int64, retryCount: Int)?
+                do {
+                    var selectStmt: OpaquePointer?
+                    defer { sqlite3_finalize(selectStmt) }
+
+                    guard sqlite3_prepare_v2(db, selectSql, -1, &selectStmt, nil) == SQLITE_OK else {
+                        throw DatabaseError.queryFailed(query: selectSql, underlying: String(cString: sqlite3_errmsg(db)))
+                    }
+
+                    guard try SQLiteReadStep.next(selectStmt) == SQLITE_ROW else {
+                        selection = nil
+                        try executeImmediateSQL("COMMIT;", db: db)
+                        transactionOpen = false
+                        return nil
+                    }
+
+                    selection = (
+                        queueID: sqlite3_column_int64(selectStmt, 0),
+                        frameID: sqlite3_column_int64(selectStmt, 1),
+                        retryCount: Int(sqlite3_column_int(selectStmt, 2))
+                    )
+                }
+
+                guard let selection else {
+                    return nil
+                }
+
+                let updateSql = "UPDATE frame SET processingStatus = 1 WHERE id = ? AND processingStatus = 0;"
+                do {
+                    var updateStmt: OpaquePointer?
+                    defer { sqlite3_finalize(updateStmt) }
+
+                    guard sqlite3_prepare_v2(db, updateSql, -1, &updateStmt, nil) == SQLITE_OK else {
+                        throw DatabaseError.queryFailed(query: updateSql, underlying: String(cString: sqlite3_errmsg(db)))
+                    }
+
+                    sqlite3_bind_int64(updateStmt, 1, selection.frameID)
+
+                    guard sqlite3_step(updateStmt) == SQLITE_DONE else {
+                        throw DatabaseError.queryFailed(query: updateSql, underlying: String(cString: sqlite3_errmsg(db)))
+                    }
+
+                    guard sqlite3_changes(db) == 1 else {
+                        throw DatabaseError.queryFailed(
+                            query: updateSql,
+                            underlying: "Frame \(selection.frameID) was not pending during dequeue"
+                        )
+                    }
+                }
+
+                let deleteSql = "DELETE FROM processing_queue WHERE id = ?;"
+                do {
+                    var deleteStmt: OpaquePointer?
+                    defer { sqlite3_finalize(deleteStmt) }
+
+                    guard sqlite3_prepare_v2(db, deleteSql, -1, &deleteStmt, nil) == SQLITE_OK else {
+                        throw DatabaseError.queryFailed(query: deleteSql, underlying: String(cString: sqlite3_errmsg(db)))
+                    }
+
+                    sqlite3_bind_int64(deleteStmt, 1, selection.queueID)
+
+                    guard sqlite3_step(deleteStmt) == SQLITE_DONE else {
+                        throw DatabaseError.queryFailed(query: deleteSql, underlying: String(cString: sqlite3_errmsg(db)))
+                    }
+
+                    guard sqlite3_changes(db) == 1 else {
+                        throw DatabaseError.queryFailed(
+                            query: deleteSql,
+                            underlying: "Queue row \(selection.queueID) disappeared during dequeue"
+                        )
+                    }
+                }
+
+                try executeImmediateSQL("COMMIT;", db: db)
+                transactionOpen = false
+                return selection
+            } catch {
+                if transactionOpen {
+                    try? executeImmediateSQL("ROLLBACK;", db: db)
+                }
+                throw error
+            }
         }
-
-        // Get highest priority item where frame still has processingStatus = 0
-        let selectSql = """
-            SELECT pq.id, pq.frameId, pq.retryCount
-            FROM processing_queue pq
-            INNER JOIN frame f ON pq.frameId = f.id
-            WHERE f.processingStatus = 0
-            ORDER BY pq.priority DESC, pq.enqueuedAt ASC
-            LIMIT 1;
-        """
-
-        var selectStmt: OpaquePointer?
-        defer { sqlite3_finalize(selectStmt) }
-
-        guard sqlite3_prepare_v2(db, selectSql, -1, &selectStmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryFailed(query: selectSql, underlying: String(cString: sqlite3_errmsg(db)))
-        }
-
-        guard sqlite3_step(selectStmt) == SQLITE_ROW else {
-            return nil // Queue empty
-        }
-
-        let queueID = sqlite3_column_int64(selectStmt, 0)
-        let frameID = sqlite3_column_int64(selectStmt, 1)
-        let retryCount = Int(sqlite3_column_int(selectStmt, 2))
-
-        // Delete from queue
-        let deleteSql = "DELETE FROM processing_queue WHERE id = ?;"
-        var deleteStmt: OpaquePointer?
-        defer { sqlite3_finalize(deleteStmt) }
-
-        guard sqlite3_prepare_v2(db, deleteSql, -1, &deleteStmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryFailed(query: deleteSql, underlying: String(cString: sqlite3_errmsg(db)))
-        }
-
-        sqlite3_bind_int64(deleteStmt, 1, queueID)
-
-        guard sqlite3_step(deleteStmt) == SQLITE_DONE else {
-            throw DatabaseError.queryFailed(query: deleteSql, underlying: String(cString: sqlite3_errmsg(db)))
-        }
-
-        return (queueID: queueID, frameID: frameID, retryCount: retryCount)
     }
 
     /// Get the current processing queue depth
@@ -3399,7 +4558,7 @@ public actor DatabaseManager: DatabaseProtocol {
         defer { sqlite3_finalize(stmt) }
 
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
-              sqlite3_step(stmt) == SQLITE_ROW else {
+              try SQLiteReadStep.next(stmt) == SQLITE_ROW else {
             throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
         }
 
@@ -3412,12 +4571,12 @@ public actor DatabaseManager: DatabaseProtocol {
             throw DatabaseError.connectionFailed(underlying: "Database not initialized")
         }
 
-        let sql = "SELECT COUNT(*) FROM frame WHERE processingStatus IN (0, 1, 6);"
+        let sql = "SELECT COUNT(*) FROM frame WHERE processingStatus != 2 AND processingStatus IN (0, 1, 6);"
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
 
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
-              sqlite3_step(stmt) == SQLITE_ROW else {
+              try SQLiteReadStep.next(stmt) == SQLITE_ROW else {
             throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
         }
 
@@ -3438,7 +4597,7 @@ public actor DatabaseManager: DatabaseProtocol {
         let sql = """
             SELECT processingStatus, COUNT(*)
             FROM frame
-            WHERE processingStatus IN (0, 1, 5, 6)
+            WHERE processingStatus != 2 AND processingStatus IN (0, 1, 5, 6)
             GROUP BY processingStatus;
             """
         var stmt: OpaquePointer?
@@ -3453,7 +4612,7 @@ public actor DatabaseManager: DatabaseProtocol {
         var rewritePending = 0
         var rewriteProcessing = 0
 
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while try SQLiteReadStep.next(stmt) == SQLITE_ROW {
             let status = Int(sqlite3_column_int(stmt, 0))
             let count = Int(sqlite3_column_int(stmt, 1))
             if status == 0 {
@@ -3500,7 +4659,7 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         // processingStatus = 1 means "processing" (crashed)
-        let sql = "SELECT id FROM frame WHERE processingStatus = 1;"
+        let sql = "SELECT id FROM frame WHERE processingStatus != 2 AND processingStatus = 1;"
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
 
@@ -3509,7 +4668,7 @@ public actor DatabaseManager: DatabaseProtocol {
         }
 
         var frameIDs: [Int64] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while try SQLiteReadStep.next(stmt) == SQLITE_ROW {
             frameIDs.append(sqlite3_column_int64(stmt, 0))
         }
 
@@ -3524,6 +4683,17 @@ public actor DatabaseManager: DatabaseProtocol {
             timestampColumn: "processedAt",
             extraWhereClause: "",
             logLabel: "processed"
+        )
+    }
+
+    /// Get count of frames encoded/readable per minute for the last N minutes.
+    /// Returns dictionary of [minuteOffset: count] where offset 0 = current minute.
+    public func getFramesEncodedPerMinute(lastMinutes: Int) async throws -> [Int: Int] {
+        try await getFrameCountsPerMinute(
+            lastMinutes: lastMinutes,
+            timestampColumn: "encodedAt",
+            extraWhereClause: "",
+            logLabel: "encoded"
         )
     }
 
@@ -3544,10 +4714,6 @@ public actor DatabaseManager: DatabaseProtocol {
         extraWhereClause: String,
         logLabel: String
     ) async throws -> [Int: Int] {
-        guard let db = db else {
-            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
-        }
-
         // Query frames by timestampColumn (stored as INTEGER Unix timestamp in milliseconds)
         // Use clean minute boundaries (floor to start of minute) for consistent bucketing
         // e.g., 17:05:23 becomes minute key for 17:05:00
@@ -3555,35 +4721,38 @@ public actor DatabaseManager: DatabaseProtocol {
         let currentMinuteMs = (nowMs / 60000) * 60000  // Floor to start of current minute
         let cutoffMs = currentMinuteMs - Int64(lastMinutes * 60 * 1000)
 
-        // Group by which minute bucket the frame was processed in
-        // minuteOffset 0 = current minute (e.g., 17:05:00 to 17:05:59)
-        // minuteOffset 1 = previous minute (e.g., 17:04:00 to 17:04:59)
+        // Group by minute bucket only; ordering is unnecessary because callers merge into dictionaries.
         let sql = """
             SELECT
-                CAST((\(currentMinuteMs) - (\(timestampColumn) / 60000) * 60000) / 60000 AS INTEGER) as minuteOffset,
+                CAST((?1 - ((\(timestampColumn) / 60000) * 60000)) / 60000 AS INTEGER) AS minuteOffset,
                 COUNT(*) as count
             FROM frame
             WHERE \(timestampColumn) IS NOT NULL
-              AND \(timestampColumn) >= \(cutoffMs)
+              AND \(timestampColumn) >= ?2
               \(extraWhereClause)
             GROUP BY minuteOffset
-            ORDER BY minuteOffset ASC;
         """
 
-        var stmt: OpaquePointer?
-        defer { sqlite3_finalize(stmt) }
+        let result = try withTracedDatabaseOperation("get_frames_\(logLabel)_per_minute", warningMs: 250) { db in
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
 
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
-        }
-
-        var result: [Int: Int] = [:]
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let minuteOffset = Int(sqlite3_column_int(stmt, 0))
-            let count = Int(sqlite3_column_int(stmt, 1))
-            if minuteOffset >= 0 && minuteOffset < lastMinutes {
-                result[minuteOffset] = count
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
             }
+
+            sqlite3_bind_int64(stmt, 1, currentMinuteMs)
+            sqlite3_bind_int64(stmt, 2, cutoffMs)
+
+            var result: [Int: Int] = [:]
+            while try SQLiteReadStep.next(stmt) == SQLITE_ROW {
+                let minuteOffset = Int(sqlite3_column_int(stmt, 0))
+                let count = Int(sqlite3_column_int(stmt, 1))
+                if minuteOffset >= 0 && minuteOffset < lastMinutes {
+                    result[minuteOffset] = count
+                }
+            }
+            return result
         }
 
         Log.debug(
@@ -3646,9 +4815,15 @@ public actor DatabaseManager: DatabaseProtocol {
             if status == 2 {
                 let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                 if shouldBindRewritePurpose {
-                    sql = "UPDATE frame SET processingStatus = ?, processedAt = \(nowMs), rewritePurpose = ? WHERE id = ?;"
+                    sql = "UPDATE frame SET processingStatus = ?, processedAt = \(nowMs), rewritePurpose = ? WHERE id = ? AND (rewritePurpose IS NULL OR rewritePurpose != 'deletion');"
                 } else {
-                    sql = "UPDATE frame SET processingStatus = ?, processedAt = \(nowMs) WHERE id = ?;"
+                    sql = "UPDATE frame SET processingStatus = ?, processedAt = \(nowMs) WHERE id = ? AND (rewritePurpose IS NULL OR rewritePurpose != 'deletion');"
+                }
+            } else if !isRewriteStatus {
+                if shouldBindRewritePurpose {
+                    sql = "UPDATE frame SET processingStatus = ?, rewritePurpose = ? WHERE id = ? AND (rewritePurpose IS NULL OR rewritePurpose != 'deletion');"
+                } else {
+                    sql = "UPDATE frame SET processingStatus = ? WHERE id = ? AND (rewritePurpose IS NULL OR rewritePurpose != 'deletion');"
                 }
             } else if status == 7 {
                 let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -3708,7 +4883,7 @@ public actor DatabaseManager: DatabaseProtocol {
 
         sqlite3_bind_int64(stmt, 1, frameID)
 
-        guard sqlite3_step(stmt) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(stmt) == SQLITE_ROW else {
             return nil // Frame not found
         }
 
@@ -3719,8 +4894,9 @@ public actor DatabaseManager: DatabaseProtocol {
     /// Called when frame is confirmed to be written to video file
     public func markFrameReadable(frameID: Int64) async throws {
         try withTracedDatabaseOperation("mark_frame_readable") { db in
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             // Only update if status is 4 (not yet readable)
-            let sql = "UPDATE frame SET processingStatus = 0 WHERE id = ? AND processingStatus = 4;"
+            let sql = "UPDATE frame SET processingStatus = 0, encodedAt = \(nowMs) WHERE id = ? AND processingStatus = 4;"
             var stmt: OpaquePointer?
             defer { sqlite3_finalize(stmt) }
 
@@ -3734,6 +4910,71 @@ public actor DatabaseManager: DatabaseProtocol {
                 throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
             }
         }
+    }
+
+    /// Count frames that are still waiting to become readable from the active video writer.
+    public func getUnreadableFrameCount() async throws -> Int {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+
+        let sql = "SELECT COUNT(*) FROM frame WHERE processingStatus != 2 AND processingStatus = 4;"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+
+        guard try SQLiteReadStep.next(stmt) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    /// Count recently created frames that are still waiting to become readable from disk.
+    /// This is used as a short-lived encoding buffer backlog signal, not a durable queue length.
+    public func getUnreadableFrameCount(withinLastMinutes windowMinutes: Int) async throws -> Int {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+
+        let clampedWindowMinutes = max(windowMinutes, 1)
+        let cutoffMs = Int64(Date().timeIntervalSince1970 * 1000) - Int64(clampedWindowMinutes * 60 * 1000)
+        let sql = """
+            SELECT COUNT(*)
+            FROM frame
+            WHERE processingStatus != 2 AND processingStatus = 4
+              AND createdAt >= ?;
+            """
+
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+
+        sqlite3_bind_int64(stmt, 1, cutoffMs)
+
+        guard try SQLiteReadStep.next(stmt) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(stmt, 0))
+    }
+
+    /// Count frames that have already been confirmed readable from the video file.
+    public func getEncodedFrameCount() async throws -> Int {
+        guard let db = db else {
+            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        }
+
+        let sql = "SELECT COUNT(*) FROM frame WHERE encodedAt IS NOT NULL;"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+
+        guard try SQLiteReadStep.next(stmt) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(stmt, 0))
     }
 
     /// Get processing status for multiple frames in a single query
@@ -3761,7 +5002,7 @@ public actor DatabaseManager: DatabaseProtocol {
             }
 
             var results: [Int64: Int] = [:]
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            while try SQLiteReadStep.next(stmt) == SQLITE_ROW {
                 let frameID = sqlite3_column_int64(stmt, 0)
                 let status = Int(sqlite3_column_int(stmt, 1))
                 results[frameID] = status
@@ -3787,7 +5028,7 @@ public actor DatabaseManager: DatabaseProtocol {
 
         sqlite3_bind_int64(stmt, 1, frameID)
 
-        return sqlite3_step(stmt) == SQLITE_ROW
+        return try SQLiteReadStep.next(stmt) == SQLITE_ROW
     }
 
     /// Get the queue position for a frame (1-based, where 1 = next to be processed)
@@ -3809,7 +5050,7 @@ public actor DatabaseManager: DatabaseProtocol {
 
         sqlite3_bind_int64(targetStmt, 1, frameID)
 
-        guard sqlite3_step(targetStmt) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(targetStmt) == SQLITE_ROW else {
             return nil // Frame not in queue
         }
 
@@ -3832,7 +5073,7 @@ public actor DatabaseManager: DatabaseProtocol {
         sqlite3_bind_int(positionStmt, 2, priority)
         sqlite3_bind_double(positionStmt, 3, enqueuedAt)
 
-        guard sqlite3_step(positionStmt) == SQLITE_ROW else {
+        guard try SQLiteReadStep.next(positionStmt) == SQLITE_ROW else {
             return nil
         }
 
@@ -3844,9 +5085,14 @@ public actor DatabaseManager: DatabaseProtocol {
     public func getPendingFrameIDsNotInQueue(limit: Int = 1000) async throws -> [Int64] {
         return try withTracedDatabaseOperation("get_pending_frame_ids_not_in_queue") { db in
             let sql = """
-                SELECT f.id FROM frame f
-                LEFT JOIN processing_queue pq ON f.id = pq.frameId
-                WHERE f.processingStatus = 0 AND pq.frameId IS NULL
+                SELECT f.id
+                FROM frame f
+                WHERE f.processingStatus != 2 AND f.processingStatus = 0
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM processing_queue pq
+                      WHERE pq.frameId = f.id
+                  )
                 ORDER BY f.id DESC
                 LIMIT ?;
             """
@@ -3860,7 +5106,7 @@ public actor DatabaseManager: DatabaseProtocol {
             sqlite3_bind_int(stmt, 1, Int32(limit))
 
             var frameIDs: [Int64] = []
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            while try SQLiteReadStep.next(stmt) == SQLITE_ROW {
                 frameIDs.append(sqlite3_column_int64(stmt, 0))
             }
 
@@ -3870,27 +5116,30 @@ public actor DatabaseManager: DatabaseProtocol {
 
     /// Count frames with pending status (processingStatus=0) that are NOT in the processing queue
     public func countPendingFramesNotInQueue() async throws -> Int {
-        guard let db = db else {
-            throw DatabaseError.connectionFailed(underlying: "Database not initialized")
+        return try withTracedDatabaseOperation("count_pending_frames_not_in_queue") { db in
+            let sql = """
+                SELECT COUNT(*)
+                FROM frame f
+                WHERE f.processingStatus != 2 AND f.processingStatus = 0
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM processing_queue pq
+                      WHERE pq.frameId = f.id
+                  );
+            """
+            var stmt: OpaquePointer?
+            defer { sqlite3_finalize(stmt) }
+
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+            }
+
+            guard try SQLiteReadStep.next(stmt) == SQLITE_ROW else {
+                return 0
+            }
+
+            return Int(sqlite3_column_int(stmt, 0))
         }
-
-        let sql = """
-            SELECT COUNT(*) FROM frame f
-            LEFT JOIN processing_queue pq ON f.id = pq.frameId
-            WHERE f.processingStatus = 0 AND pq.frameId IS NULL;
-        """
-        var stmt: OpaquePointer?
-        defer { sqlite3_finalize(stmt) }
-
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
-        }
-
-        guard sqlite3_step(stmt) == SQLITE_ROW else {
-            return 0
-        }
-
-        return Int(sqlite3_column_int(stmt, 0))
     }
 
     // MARK: - Schema Inspection
@@ -3913,7 +5162,7 @@ public actor DatabaseManager: DatabaseProtocol {
             throw DatabaseError.queryFailed(query: tablesSql, underlying: String(cString: sqlite3_errmsg(db)))
         }
 
-        while sqlite3_step(tablesStmt) == SQLITE_ROW {
+        while try SQLiteReadStep.next(tablesStmt) == SQLITE_ROW {
             guard let namePtr = sqlite3_column_text(tablesStmt, 0) else { continue }
             let tableName = String(cString: namePtr)
 
@@ -3928,7 +5177,8 @@ public actor DatabaseManager: DatabaseProtocol {
             var pragmaStmt: OpaquePointer?
 
             if sqlite3_prepare_v2(db, pragmaSql, -1, &pragmaStmt, nil) == SQLITE_OK {
-                while sqlite3_step(pragmaStmt) == SQLITE_ROW {
+                defer { sqlite3_finalize(pragmaStmt) }
+                while try SQLiteReadStep.next(pragmaStmt) == SQLITE_ROW {
                     let colName = sqlite3_column_text(pragmaStmt, 1).map { String(cString: $0) } ?? "?"
                     let colType = sqlite3_column_text(pragmaStmt, 2).map { String(cString: $0) } ?? "?"
                     let notNull = sqlite3_column_int(pragmaStmt, 3) != 0
@@ -3939,7 +5189,6 @@ public actor DatabaseManager: DatabaseProtocol {
                     if notNull { colDesc += " NOT NULL" }
                     result += colDesc + "\n"
                 }
-                sqlite3_finalize(pragmaStmt)
             }
 
             result += "\n"
@@ -3957,7 +5206,7 @@ public actor DatabaseManager: DatabaseProtocol {
             return result + "Error loading indexes\n"
         }
 
-        while sqlite3_step(indexStmt) == SQLITE_ROW {
+        while try SQLiteReadStep.next(indexStmt) == SQLITE_ROW {
             let name = sqlite3_column_text(indexStmt, 0).map { String(cString: $0) } ?? "?"
             let table = sqlite3_column_text(indexStmt, 1).map { String(cString: $0) } ?? "?"
             result += "  \(name) ON \(table)\n"

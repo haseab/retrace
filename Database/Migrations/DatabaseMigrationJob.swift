@@ -170,17 +170,20 @@ public struct DatabaseMigrationStatus: Sendable {
     public static let inactive = DatabaseMigrationStatus(isActive: false)
 }
 
-public enum DatabaseRecoveryPhraseError: LocalizedError, Sendable {
+public enum DatabaseRecoveryPhraseError: LocalizedError, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     case invalidWordCount
     case unknownWord(String)
     case checksumMismatch
+
+    public var description: String { errorDescription ?? "Database recovery failed" }
+    public var debugDescription: String { description }
 
     public var errorDescription: String? {
         switch self {
         case .invalidWordCount:
             return "Recovery phrases must contain exactly 24 words."
-        case .unknownWord(let word):
-            return "Unknown recovery word: \(word)"
+        case .unknownWord:
+            return "The recovery phrase contains an unrecognized word."
         case .checksumMismatch:
             return "Recovery phrase checksum is invalid."
         }

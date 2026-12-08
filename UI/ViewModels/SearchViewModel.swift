@@ -14,6 +14,9 @@ private struct CachedAppInfo: Codable {
 /// Handles search queries, filtering, and result management with debouncing
 @MainActor
 public class SearchViewModel: ObservableObject {
+    typealias SearchExecutor = @Sendable (SearchQuery) async throws -> SearchResults
+    /// The result check's answers for a page of results (see `AppCoordinator.semanticCheckEvents`).
+    typealias ResultCheckEvents = @Sendable (SearchResults) -> AsyncStream<SemanticCheckEvent>
 
     // MARK: - Recent Search Entry
 
@@ -225,6 +228,20 @@ public class SearchViewModel: ObservableObject {
         }
     }
 
+    struct ResultNavigationState: Equatable {
+        let currentIndex: Int
+        let loadedCount: Int
+        let canNavigatePrevious: Bool
+        let canNavigateNext: Bool
+        let canLoadMore: Bool
+        let isLoadingMore: Bool
+
+        var currentPosition: Int { currentIndex + 1 }
+        var requestsMoreResultsOnNextAdvance: Bool {
+            canLoadMore && currentIndex >= max(0, loadedCount - 2)
+        }
+    }
+
     // MARK: - Published State
 
     @Published public var searchQuery: String = "" {
@@ -234,10 +251,21 @@ public class SearchViewModel: ObservableObject {
     }
     @Published public var results: SearchResults? {
         didSet {
+            resultSetBytes = SearchMemoryEstimator.searchResultsBytes(results?.results ?? [])
             updateVisibleResults()
+            // However the results go away (the search field cleared, the data source changed), their check
+            // goes with them: nothing is asked about a list that is gone, and no spinner is left behind.
+            if results == nil, oldValue != nil {
+                cancelResultCheck()
+                isResultCheckComplete = true
+                resultCheckDecidedFrameIDs = []
+            }
         }
     }
     @Published public var isSearching = false
+    /// True while the result check is still working through the results on screen: results found by meaning
+    /// alone that it turns down are removed as its answers come in.
+    @Published public private(set) var isCheckingResults = false
     @Published public var isLoadingMore = false
     @Published public var error: String?
 
@@ -262,7 +290,16 @@ public class SearchViewModel: ObservableObject {
     @Published public var availableTags: [Tag] = []  // Available tags for filter dropdown
 
     // Search mode (tabs)
-    @Published public var searchMode: SearchMode = .all
+    @Published public var retrievalMode: SearchRetrievalMode = .hybrid
+    @Published public var searchMode: SearchMode = SearchViewModel.defaultSearchMode
+
+    /// The order a search starts in. With semantic search on and able to run (helper in this build, model
+    /// downloaded), results are ranked by relevance: that is the only order in which matches found by meaning
+    /// are ranked together with keyword matches, and a date order says nothing about how well a description
+    /// fits. Otherwise the default stays newest first, as before.
+    public static var defaultSearchMode: SearchMode {
+        ServiceContainer.isSemanticSearchUsable ? .relevant : .all
+    }
 
     // Sort order (for "all" mode)
     @Published public var sortOrder: SearchSortOrder = .newestFirst
@@ -302,15 +339,14 @@ public class SearchViewModel: ObservableObject {
     public var savedScrollPosition: CGFloat = 0
 
     // Thumbnail cache - persists across overlay open/close, cleared on new search
-    @Published public var thumbnailCache: [String: NSImage] = [:] {
-        didSet {
-            thumbnailCacheBytes = Self.estimatedImageBytes(thumbnailCache)
-        }
-    }
+    @Published public private(set) var thumbnailCache: [String: NSImage] = [:]
+    @Published public private(set) var thumbnailContentRevision = UserDefaults.standard.string(forKey: "search.thumbnailContentRevision.v2") ?? "initial-v2"
+    private let thumbnailDiskEpoch = PreviewCacheEpoch()
+    private var thumbnailCosts: [String: Int64] = [:]
     @Published public var loadingThumbnails: Set<String> = []
     @Published public var appIconCache: [String: NSImage] = [:] {
         didSet {
-            appIconCacheBytes = Self.estimatedImageBytes(appIconCache)
+            appIconCacheBytes = UIMemoryEstimator.imageDictionaryBytes(appIconCache)
         }
     }
 
@@ -341,6 +377,10 @@ public class SearchViewModel: ObservableObject {
     // Used by timeline-level event routing to keep scroll input inside the expanded overlay.
     @Published public var isSearchOverlayExpanded = false
 
+    // Whether the spotlight search text field currently owns focus.
+    // Used by Escape routing so results return focus to the field before dismissing.
+    @Published public var isSearchFieldFocused = false
+
     // Whether the DateFilterPopover is actively handling keyboard events (Tab/Enter/arrows)
     // When true, SearchFilterBar's tab monitor and TimelineWindowController's arrow key handler skip processing
     public var isDatePopoverHandlingKeys = false
@@ -359,11 +399,19 @@ public class SearchViewModel: ObservableObject {
     // Signal to collapse overlay UI back to compact search bar without dismissing.
     @Published public var collapseOverlaySignal: UUID = UUID()
 
+    // Signal to refocus the spotlight search field from parent-level handlers.
+    // selectAll=true is used when returning from results so the existing query is easy to replace.
+    @Published public var focusSearchFieldSignal: (selectAll: Bool, id: UUID) = (false, UUID())
+
     // Signal to dismiss the recent-entries popover as if the user clicked the header "x".
     @Published public var dismissRecentEntriesPopoverSignal: UUID = UUID()
 
     /// Recent submitted search queries used by spotlight "Recent Entries" popover.
-    @Published public private(set) var recentSearchEntries: [RecentSearchEntry] = []
+    @Published public private(set) var recentSearchEntries: [RecentSearchEntry] = [] {
+        didSet {
+            recentSearchEntriesBytes = SearchMemoryEstimator.recentSearchEntriesBytes(recentSearchEntries)
+        }
+    }
 
     /// One-shot delay for showing the "Recent Entries" popover on next overlay open.
     private var nextRecentEntriesRevealDelay: TimeInterval = 0
@@ -391,14 +439,35 @@ public class SearchViewModel: ObservableObject {
     // MARK: - Dependencies
 
     public let coordinator: AppCoordinator
+    private let executeSearch: SearchExecutor
+    private let refineResults: (@Sendable (SearchResults) async -> SearchResults)?
+    private var refinementTask: Task<Void, Never>?
+    private var refinementAllowed = false
+    @Published public private(set) var isRefiningResults = false
+    /// Per-window opt-out; global Smart Search and reranker settings still apply.
+    @Published public private(set) var isTextRerankingEnabled = true
+    private let resultCheckEvents: ResultCheckEvents
     private var cancellables = Set<AnyCancellable>()
 
     // Active search tasks that can be cancelled
     private var currentSearchTask: Task<Void, Never>?
+    private var currentResultCheckTask: Task<Void, Never>?
+    /// False while the results on screen still hold results the check has not got to (it was interrupted, or is
+    /// running). Saved with the cached results, so that a restored list is finished rather than left half checked.
+    private var isResultCheckComplete = true
+    /// Whether the search overlay is on screen. The result check runs only while it is: results that arrive, or
+    /// are restored, while it is not are left for `resumeResultCheckIfNeeded`.
+    private var isResultCheckPresented = false
+    /// Results of the current search the check has already answered for, so that a check picked up again
+    /// after an interruption does not ask about them twice.
+    private var resultCheckDecidedFrameIDs: Set<Int64> = []
     private var currentLoadMoreTask: Task<Void, Never>?
+    private var pendingOtherAppsRefreshTask: Task<Void, Never>?
     private var memoryReportTask: Task<Void, Never>?
     private var thumbnailCacheBytes: Int64 = 0
     private var appIconCacheBytes: Int64 = 0
+    private var resultSetBytes: Int64 = 0
+    private var recentSearchEntriesBytes: Int64 = 0
     private var thumbnailLRUKeys: [String] = []
 
     // MARK: - Constants
@@ -406,14 +475,17 @@ public class SearchViewModel: ObservableObject {
     private let debounceDelay: TimeInterval = 0.3
     private let defaultResultLimit = 50
     private let maxSearchWords = 15  // Limit search queries to prevent performance issues
+    private let otherAppsRefreshDelayNs: UInt64 = 2_000_000_000
     private let memoryReportIntervalNs: UInt64 = 5_000_000_000
     private let maxInMemoryThumbnailCount = 60
+    private let maxInMemoryThumbnailBytes: Int64 = 32 * 1024 * 1024
     nonisolated private static let memoryLedgerSummaryIntervalSeconds: TimeInterval = 30
     nonisolated private static let memoryLedgerThumbnailTag = "ui.search.thumbnailCache"
     nonisolated private static let memoryLedgerAppIconTag = "ui.search.appIconCache"
     nonisolated private static let memoryLedgerResultSetTag = "ui.search.resultSet"
-    private static let thumbnailDiskCacheMaxBytes: Int64 = 512 * 1024 * 1024
-    private static let thumbnailDiskCacheMaxAge: TimeInterval = 7 * 24 * 60 * 60
+    nonisolated private static let memoryLedgerRecentSearchesTag = "ui.search.recentEntries"
+    private nonisolated static let thumbnailDiskCacheMaxBytes: Int64 = 512 * 1024 * 1024
+    private nonisolated static let thumbnailDiskCacheMaxAge: TimeInterval = 7 * 24 * 60 * 60
     private static let maxRecentSearchEntryCount = 80
     private static let recentSearchEntriesKey = "search.recentEntries.v1"
     private static let encodedMetadataFilterPrefix = "__retrace_meta_filter_v1__"
@@ -456,9 +528,11 @@ public class SearchViewModel: ObservableObject {
     /// Key for storing the cached comment filter
     private static let cachedCommentFilterKey = "search.cachedCommentFilter"
     /// Key for storing the cached search mode
+    private static let cachedRetrievalModeKey = "search.cachedRetrievalMode"
     private static let cachedSearchModeKey = "search.cachedSearchMode"
     /// Key for storing the cached sort order
     private static let cachedSearchSortOrderKey = "search.cachedSearchSortOrder"
+    private static let cachedResultCheckCompleteKey = "search.cachedResultCheckComplete"
     /// Cache version - increment when data structure changes to invalidate old caches
     private static let searchCacheVersion = 6  // v6: adds multi-range date filter cache support
     private static let searchCacheVersionKey = "search.cacheVersion"
@@ -475,19 +549,19 @@ public class SearchViewModel: ObservableObject {
 
     /// File path for cached other apps data
     private static nonisolated var cachedOtherAppsPath: URL {
-        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let cacheDir = AppPaths.cacheDirectory
         return cacheDir.appendingPathComponent("other_apps_cache.json")
     }
 
     /// File path for cached search results data
     private static nonisolated var cachedSearchResultsPath: URL {
-        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let cacheDir = AppPaths.cacheDirectory
         return cacheDir.appendingPathComponent("search_results_cache.json")
     }
 
     /// File path for disk-backed search thumbnails.
     private static nonisolated var cachedSearchThumbnailsDirectory: URL {
-        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let cacheDir = AppPaths.cacheDirectory
         return cacheDir.appendingPathComponent("search_thumbnails_v1", isDirectory: true)
     }
 
@@ -495,6 +569,29 @@ public class SearchViewModel: ObservableObject {
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
+        self.executeSearch = { query in
+            try await coordinator.search(query: query, rerank: false)
+        }
+        self.refineResults = { results in await coordinator.refineSearchResults(results) }
+        self.resultCheckEvents = { results in
+            coordinator.semanticCheckEvents(for: results)
+        }
+        loadRecentSearchEntries()
+        setupBindings()
+        startMemoryReporting()
+        prepareThumbnailDiskCache()
+    }
+
+    init(
+        coordinator: AppCoordinator,
+        executeSearch: @escaping SearchExecutor,
+        resultCheckEvents: @escaping ResultCheckEvents = { _ in AsyncStream { $0.finish() } },
+        refineResults: (@Sendable (SearchResults) async -> SearchResults)? = nil
+    ) {
+        self.coordinator = coordinator
+        self.executeSearch = executeSearch
+        self.refineResults = refineResults
+        self.resultCheckEvents = resultCheckEvents
         loadRecentSearchEntries()
         setupBindings()
         startMemoryReporting()
@@ -504,6 +601,18 @@ public class SearchViewModel: ObservableObject {
     // MARK: - Setup
 
     private func setupBindings() {
+        NotificationCenter.default.publisher(for: PhraseRedactionMode.didFinishNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.thumbnailDiskEpoch.invalidate()
+                self.thumbnailContentRevision = UUID().uuidString
+                UserDefaults.standard.set(self.thumbnailContentRevision, forKey: "search.thumbnailContentRevision.v2")
+                self.searchGeneration += 1
+                self.clearInMemoryThumbnailCache()
+            }
+            .store(in: &cancellables)
+
         // NOTE: Auto-search on typing is disabled - search is triggered manually on Enter
         // Clear results and cache when query is cleared by user (not on init)
         $searchQuery
@@ -517,6 +626,9 @@ public class SearchViewModel: ObservableObject {
                     self?.resetSearchOrderToDefault()
                     self?.clearInMemoryThumbnailCache()
                     self?.clearSearchCache()
+                } else {
+                    self?.pendingOtherAppsRefreshTask?.cancel()
+                    self?.pendingOtherAppsRefreshTask = nil
                 }
             }
             .store(in: &cancellables)
@@ -561,28 +673,23 @@ public class SearchViewModel: ObservableObject {
                   !self.isRestoringFromCache,
                   self.hasSubmittedSearch else { return }
 
-            // Cancel any existing search before starting a new one
-            self.currentSearchTask?.cancel()
-            self.currentSearchTask = Task {
-                await self.performSearch(query: self.searchQuery, trigger: "filter-change")
-            }
+            self.startFreshSearchTask(query: self.searchQuery, trigger: "filter-change")
         }
         .store(in: &cancellables)
     }
 
+    private nonisolated static var thumbnailTrimPolicy: PreviewCacheDiskWorker.TrimPolicy {
+        .init(directory: cachedSearchThumbnailsDirectory, maxBytes: thumbnailDiskCacheMaxBytes, maxAge: thumbnailDiskCacheMaxAge)
+    }
+
     private func prepareThumbnailDiskCache() {
-        Task.detached(priority: .utility) {
-            let directory = Self.cachedSearchThumbnailsDirectory
-            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            Self.trimThumbnailDiskCache(
-                maxBytes: Self.thumbnailDiskCacheMaxBytes,
-                maxAge: Self.thumbnailDiskCacheMaxAge
-            )
-        }
+        PreviewCacheDiskWorker.shared.requestTrim(Self.thumbnailTrimPolicy)
     }
 
     private func clearInMemoryThumbnailCache() {
         thumbnailCache.removeAll()
+        thumbnailCosts.removeAll()
+        thumbnailCacheBytes = 0
         loadingThumbnails.removeAll()
         thumbnailLRUKeys.removeAll()
     }
@@ -608,10 +715,7 @@ public class SearchViewModel: ObservableObject {
         generation: Int,
         persistToDisk: Bool = true
     ) {
-        guard searchGeneration == generation else {
-            loadingThumbnails.remove(key)
-            return
-        }
+        guard searchGeneration == generation else { return }
         insertThumbnailIntoMemory(image, for: key)
         loadingThumbnails.remove(key)
         if persistToDisk {
@@ -624,10 +728,7 @@ public class SearchViewModel: ObservableObject {
         for key: String,
         generation: Int
     ) {
-        guard searchGeneration == generation else {
-            loadingThumbnails.remove(key)
-            return
-        }
+        guard searchGeneration == generation else { return }
         if let placeholder {
             insertThumbnailIntoMemory(placeholder, for: key)
         }
@@ -635,6 +736,10 @@ public class SearchViewModel: ObservableObject {
     }
 
     public func loadThumbnailFromDiskIfAvailable(for key: String, generation: Int) async -> Bool {
+        guard searchGeneration == generation else { return false }
+        let privacyDefaults = UserDefaults(suiteName: ReversibleOCRScrambler.settingsSuiteName) ?? .standard
+        guard !PhraseRedactionMode.isEnabled(in: privacyDefaults) else { return false }
+
         if thumbnailCache[key] != nil {
             touchThumbnailKey(key)
             return true
@@ -645,7 +750,8 @@ public class SearchViewModel: ObservableObject {
             try? Data(contentsOf: url, options: [.mappedIfSafe])
         }.value
 
-        guard let data, searchGeneration == generation else { return false }
+        guard let data, searchGeneration == generation,
+              !PhraseRedactionMode.isEnabled(in: privacyDefaults) else { return false }
         guard let image = NSImage(data: data) else { return false }
 
         insertThumbnailIntoMemory(image, for: key)
@@ -653,6 +759,11 @@ public class SearchViewModel: ObservableObject {
     }
 
     private func insertThumbnailIntoMemory(_ image: NSImage, for key: String) {
+        let cost = PreviewThumbnailIdentity.memoryCost(image)
+        guard cost <= maxInMemoryThumbnailBytes else { return }
+        thumbnailCacheBytes -= thumbnailCosts[key] ?? 0
+        thumbnailCosts[key] = cost
+        thumbnailCacheBytes += cost
         thumbnailCache[key] = image
         touchThumbnailKey(key)
         evictThumbnailsIfNeeded()
@@ -666,97 +777,28 @@ public class SearchViewModel: ObservableObject {
     }
 
     private func evictThumbnailsIfNeeded() {
-        guard thumbnailCache.count > maxInMemoryThumbnailCount else { return }
-
-        let evictCount = thumbnailCache.count - maxInMemoryThumbnailCount
-        for _ in 0..<evictCount {
+        while thumbnailCache.count > maxInMemoryThumbnailCount || thumbnailCacheBytes > maxInMemoryThumbnailBytes {
             guard let oldestKey = thumbnailLRUKeys.first else { break }
             thumbnailLRUKeys.removeFirst()
             thumbnailCache.removeValue(forKey: oldestKey)
+            thumbnailCacheBytes -= thumbnailCosts.removeValue(forKey: oldestKey) ?? 0
         }
     }
 
     private func persistThumbnailToDisk(_ image: NSImage, for key: String) {
-        guard let tiffData = image.tiffRepresentation else { return }
-        let targetURL = Self.diskThumbnailURL(for: key)
-
-        Task.detached(priority: .utility) {
-            guard let data = Self.jpegData(fromTIFFData: tiffData) else { return }
-            let directory = Self.cachedSearchThumbnailsDirectory
-            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            do {
-                try data.write(to: targetURL, options: .atomic)
-                Self.trimThumbnailDiskCache(
-                    maxBytes: Self.thumbnailDiskCacheMaxBytes,
-                    maxAge: Self.thumbnailDiskCacheMaxAge
-                )
-            } catch {
-                // Ignore disk cache write failures; memory cache still serves this thumbnail.
-            }
-        }
+        let privacyDefaults = UserDefaults(suiteName: ReversibleOCRScrambler.settingsSuiteName) ?? .standard
+        guard !PhraseRedactionMode.isEnabled(in: privacyDefaults) else { return }
+        let epoch = thumbnailDiskEpoch
+        let token = epoch.current
+        PreviewCacheDiskWorker.shared.enqueueThumbnail(image, to: Self.diskThumbnailURL(for: key), allowed: {
+            epoch.matches(token) && !PhraseRedactionMode.isEnabled(in: privacyDefaults)
+        }, trim: Self.thumbnailTrimPolicy)
     }
 
     private nonisolated static func diskThumbnailURL(for key: String) -> URL {
         let digest = SHA256.hash(data: Data(key.utf8))
         let fileName = digest.map { String(format: "%02x", $0) }.joined()
         return cachedSearchThumbnailsDirectory.appendingPathComponent("\(fileName).jpg")
-    }
-
-    private nonisolated static func jpegData(fromTIFFData tiffData: Data) -> Data? {
-        guard let bitmapRep = NSBitmapImageRep(data: tiffData) else { return nil }
-        return bitmapRep.representation(
-            using: .jpeg,
-            properties: [.compressionFactor: 0.72]
-        )
-    }
-
-    private nonisolated static func trimThumbnailDiskCache(maxBytes: Int64, maxAge: TimeInterval) {
-        let directory = cachedSearchThumbnailsDirectory
-        let fileManager = FileManager.default
-
-        guard let urls = try? fileManager.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return
-        }
-
-        let cutoff = Date().addingTimeInterval(-maxAge)
-        struct DiskEntry {
-            let url: URL
-            let modifiedAt: Date
-            let size: Int64
-        }
-
-        var entries: [DiskEntry] = []
-        var totalBytes: Int64 = 0
-
-        for url in urls {
-            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
-                  values.isRegularFile == true else {
-                continue
-            }
-
-            let modifiedAt = values.contentModificationDate ?? .distantPast
-            let size = Int64(values.fileSize ?? 0)
-
-            if modifiedAt < cutoff {
-                try? fileManager.removeItem(at: url)
-                continue
-            }
-
-            entries.append(DiskEntry(url: url, modifiedAt: modifiedAt, size: size))
-            totalBytes += size
-        }
-
-        guard totalBytes > maxBytes else { return }
-
-        let sortedByOldest = entries.sorted { $0.modifiedAt < $1.modifiedAt }
-        for entry in sortedByOldest where totalBytes > maxBytes {
-            try? fileManager.removeItem(at: entry.url)
-            totalBytes -= entry.size
-        }
     }
 
     private func startMemoryReporting() {
@@ -773,11 +815,6 @@ public class SearchViewModel: ObservableObject {
 
     private func logMemorySnapshot() {
         let resultCount = results?.results.count ?? 0
-        Log.info(
-            "[Search-Memory] results=\(resultCount) visibleResults=\(visibleResults.count) thumbnails=\(thumbnailCache.count)/\(Self.formatBytes(thumbnailCacheBytes)) appIcons=\(appIconCache.count)/\(Self.formatBytes(appIconCacheBytes))",
-            category: .ui
-        )
-
         updateMemoryLedger(resultCount: resultCount)
     }
 
@@ -800,37 +837,27 @@ public class SearchViewModel: ObservableObject {
         )
         MemoryLedger.set(
             tag: Self.memoryLedgerResultSetTag,
-            bytes: 0,
+            bytes: resultSetBytes,
             count: resultCount,
             unit: "results",
             function: "ui.search",
             kind: "result-window",
-            note: "count-only"
+            note: "estimated"
+        )
+        MemoryLedger.set(
+            tag: Self.memoryLedgerRecentSearchesTag,
+            bytes: recentSearchEntriesBytes,
+            count: recentSearchEntries.count,
+            unit: "entries",
+            function: "ui.search",
+            kind: "recent-searches",
+            note: "estimated"
         )
         MemoryLedger.emitSummary(
             reason: "ui.search.memory",
             category: .ui,
             minIntervalSeconds: Self.memoryLedgerSummaryIntervalSeconds
         )
-    }
-
-    private static func estimatedImageBytes(_ images: [String: NSImage]) -> Int64 {
-        images.values.reduce(into: Int64(0)) { total, image in
-            total += estimatedMemoryBytes(for: image)
-        }
-    }
-
-    private static func estimatedMemoryBytes(for image: NSImage) -> Int64 {
-        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            return Int64(cgImage.bytesPerRow * cgImage.height)
-        }
-        if let bitmapRep = image.representations.first(where: { $0 is NSBitmapImageRep }) as? NSBitmapImageRep {
-            return Int64(bitmapRep.bytesPerRow * bitmapRep.pixelsHigh)
-        }
-
-        let width = max(Int(image.size.width), 1)
-        let height = max(Int(image.size.height), 1)
-        return Int64(width * height * 4)
     }
 
     private static func formatBytes(_ bytes: Int64) -> String {
@@ -1130,6 +1157,12 @@ public class SearchViewModel: ObservableObject {
         collapseOverlaySignal = UUID()
     }
 
+    /// Ask the overlay view to move focus back to the search field.
+    /// - Parameter selectAll: Whether the current query should be fully selected after focus is restored.
+    public func requestSearchFieldFocus(selectAll: Bool = false) {
+        focusSearchFieldSignal = (selectAll, UUID())
+    }
+
     /// Set a one-shot delay for the next "Recent Entries" popover reveal.
     public func setNextRecentEntriesRevealDelay(_ delay: TimeInterval) {
         let normalizedDelay = max(0, delay)
@@ -1162,11 +1195,25 @@ public class SearchViewModel: ObservableObject {
 
     // MARK: - Search
 
+    private func cancelInFlightLoadMore(reason: String) {
+        guard currentLoadMoreTask != nil || isLoadingMore else { return }
+
+        currentLoadMoreTask?.cancel()
+        currentLoadMoreTask = nil
+        isLoadingMore = false
+        Log.info("[SearchViewModel] Cancelled in-flight load more due to \(reason)", category: .ui)
+    }
+
+    private func startFreshSearchTask(query: String, trigger: String) {
+        currentSearchTask?.cancel()
+        cancelInFlightLoadMore(reason: trigger)
+        currentSearchTask = Task {
+            await performSearch(query: query, trigger: trigger)
+        }
+    }
+
     /// Trigger search with current query (called on Enter key)
     public func submitSearch(trigger: String = "submit") {
-        // Cancel any existing search before starting a new one
-        currentSearchTask?.cancel()
-
         // Mark that user has submitted a search - enables filter auto-refresh
         hasSubmittedSearch = true
 
@@ -1184,14 +1231,14 @@ public class SearchViewModel: ObservableObject {
 
             // Track filtered search if any filters are active
             if hasActiveFilters {
-                let filtersJson = buildFiltersJson()
-                DashboardViewModel.recordFilteredSearch(coordinator: coordinator, query: query, filters: filtersJson)
+                DashboardViewModel.recordFilteredSearch(
+                    coordinator: coordinator,
+                    metadata: buildFilteredSearchMetricMetadata(query: query)
+                )
             }
         }
 
-        currentSearchTask = Task {
-            await performSearch(query: query, trigger: trigger)
-        }
+        startFreshSearchTask(query: query, trigger: trigger)
     }
 
     /// Re-run the current query immediately without recording a new "submitted search" analytics event.
@@ -1201,98 +1248,68 @@ public class SearchViewModel: ObservableObject {
         guard !query.isEmpty else { return }
         guard hasSubmittedSearch else { return }
 
-        currentSearchTask?.cancel()
-        currentSearchTask = Task {
-            await performSearch(query: query, trigger: trigger)
-        }
+        startFreshSearchTask(query: query, trigger: trigger)
     }
 
-    /// Build JSON representation of active filters for metrics
-    private func buildFiltersJson() -> String {
-        var components: [String] = []
+    private func buildFilteredSearchMetricMetadata(
+        query: String
+    ) -> FilteredSearchMetricMetadata {
+        FilteredSearchMetricMetadata(
+            queryLength: query.count,
+            filterCount: activeFilterMetricCount()
+        )
+    }
+
+    private func activeFilterMetricCount() -> Int {
+        var count = 0
 
         if let apps = selectedAppFilters, !apps.isEmpty {
-            let appsArray = apps.map { "\"\($0)\"" }.joined(separator: ",")
-            components.append("\"apps\":[\(appsArray)]")
-            components.append("\"appMode\":\"\(appFilterMode.rawValue)\"")
+            count += 1
         }
 
-        if effectiveDateRanges.count == 1 {
-            if let startDate = effectiveDateRanges[0].start {
-                components.append("\"startDate\":\"\(Log.timestamp(from: startDate))\"")
-            }
-            if let endDate = effectiveDateRanges[0].end {
-                components.append("\"endDate\":\"\(Log.timestamp(from: endDate))\"")
-            }
-        } else if !effectiveDateRanges.isEmpty {
-            let encodedRanges = effectiveDateRanges.map { range in
-                let start = range.start.map { "\"\(Log.timestamp(from: $0))\"" } ?? "null"
-                let end = range.end.map { "\"\(Log.timestamp(from: $0))\"" } ?? "null"
-                return "{\"start\":\(start),\"end\":\(end)}"
-            }.joined(separator: ",")
-            components.append("\"dateRanges\":[\(encodedRanges)]")
+        if effectiveDateRanges.contains(where: { $0.start != nil || $0.end != nil }) {
+            count += 1
         }
 
         if contentType != .all {
-            components.append("\"contentType\":\"\(contentType.rawValue)\"")
+            count += 1
         }
 
         if let tags = selectedTags, !tags.isEmpty {
-            let tagsArray = tags.map { "\($0)" }.joined(separator: ",")
-            components.append("\"tags\":[\(tagsArray)]")
-            components.append("\"tagMode\":\"\(tagFilterMode.rawValue)\"")
+            count += 1
         }
 
         if hiddenFilter != .hide {
-            components.append("\"hiddenFilter\":\"\(hiddenFilter.rawValue)\"")
+            count += 1
         }
 
         if commentFilter != .allFrames {
-            components.append("\"commentFilter\":\"\(commentFilter.rawValue)\"")
+            count += 1
         }
 
         let normalizedWindowBuckets = normalizedMetadataFilterBuckets(
             include: windowNameTerms,
             exclude: windowNameExcludedTerms
         )
-        if !normalizedWindowBuckets.includeTerms.isEmpty {
-            let escapedTerms = normalizedWindowBuckets.includeTerms
-                .map { "\"\($0.replacingOccurrences(of: "\"", with: "\\\""))\"" }
-                .joined(separator: ",")
-            components.append("\"windowNamesInclude\":[\(escapedTerms)]")
-        }
-        if !normalizedWindowBuckets.excludeTerms.isEmpty {
-            let escapedTerms = normalizedWindowBuckets.excludeTerms
-                .map { "\"\($0.replacingOccurrences(of: "\"", with: "\\\""))\"" }
-                .joined(separator: ",")
-            components.append("\"windowNamesExclude\":[\(escapedTerms)]")
+        if !normalizedWindowBuckets.includeTerms.isEmpty ||
+            !normalizedWindowBuckets.excludeTerms.isEmpty {
+            count += 1
         }
 
         let normalizedBrowserBuckets = normalizedMetadataFilterBuckets(
             include: browserUrlTerms,
             exclude: browserUrlExcludedTerms
         )
-        if !normalizedBrowserBuckets.includeTerms.isEmpty {
-            let escapedTerms = normalizedBrowserBuckets.includeTerms
-                .map { "\"\($0.replacingOccurrences(of: "\"", with: "\\\""))\"" }
-                .joined(separator: ",")
-            components.append("\"browserUrlsInclude\":[\(escapedTerms)]")
-        }
-        if !normalizedBrowserBuckets.excludeTerms.isEmpty {
-            let escapedTerms = normalizedBrowserBuckets.excludeTerms
-                .map { "\"\($0.replacingOccurrences(of: "\"", with: "\\\""))\"" }
-                .joined(separator: ",")
-            components.append("\"browserUrlsExclude\":[\(escapedTerms)]")
+        if !normalizedBrowserBuckets.includeTerms.isEmpty ||
+            !normalizedBrowserBuckets.excludeTerms.isEmpty {
+            count += 1
         }
 
-        if !excludedSearchTerms.isEmpty {
-            let escapedTerms = normalizedExcludedSearchTerms(excludedSearchTerms)
-                .map { "\"\($0.replacingOccurrences(of: "\"", with: "\\\""))\"" }
-                .joined(separator: ",")
-            components.append("\"excludedTerms\":[\(escapedTerms)]")
+        if !normalizedExcludedSearchTerms(excludedSearchTerms).isEmpty {
+            count += 1
         }
 
-        return "{\(components.joined(separator: ","))}"
+        return count
     }
 
     private func armFilterAutoSearchSuppression() {
@@ -1302,20 +1319,34 @@ public class SearchViewModel: ObservableObject {
     }
 
     public func performSearch(query: String, trigger: String = "unknown") async {
+        markSearchInteraction()
+        refinementAllowed = true
+        cancelInFlightLoadMore(reason: trigger)
+        cancelResultCheck()
+        isResultCheckComplete = true
+        resultCheckDecidedFrameIDs = []
+
         guard !query.isEmpty else {
             results = nil
             committedSearchQuery = ""
+            selectedResult = nil
+            showingFrameViewer = false
             clearInMemoryThumbnailCache()
             didReachPaginationEnd = false
             nextPageCursor = nil
             return
         }
 
+        pendingOtherAppsRefreshTask?.cancel()
+        pendingOtherAppsRefreshTask = nil
+
         isSearching = true
         error = nil
 
         results = nil  // Clear old results immediately to prevent stale thumbnail loads
         savedScrollPosition = 0  // Reset scroll position for new search
+        selectedResult = nil
+        showingFrameViewer = false
         clearInMemoryThumbnailCache()  // Clear in-memory thumbnail cache for new search
         searchGeneration += 1  // Increment generation to invalidate in-flight thumbnail loads
         committedSearchQuery = query  // Set committed query for thumbnail cache keys
@@ -1327,15 +1358,10 @@ public class SearchViewModel: ObservableObject {
             try Task.checkCancellation()
 
             let searchQuery = buildSearchQuery(query)
-
-            let searchResults = try await coordinator.search(query: searchQuery)
+            let searchResults = try await executeSearch(searchQuery)
 
             // Check for cancellation after the search completes
             try Task.checkCancellation()
-
-            if !searchResults.results.isEmpty {
-                let firstResult = searchResults.results[0]
-            }
 
             // Ensure UI updates happen on main actor
             await MainActor.run {
@@ -1343,18 +1369,179 @@ public class SearchViewModel: ObservableObject {
                 nextPageCursor = searchResults.nextCursor
                 didReachPaginationEnd = searchResults.nextCursor == nil
                 isSearching = false
+                startResultCheck(for: searchResults)
+                startRefinement(searchResults)
             }
         } catch is CancellationError {
             await MainActor.run {
                 isSearching = false
             }
         } catch {
-            Log.error("[SearchViewModel] Search failed: \(error.localizedDescription)", category: .ui)
             // Ensure UI updates happen on main actor
             await MainActor.run {
                 self.error = "Search failed: \(error.localizedDescription)"
                 isSearching = false
             }
+        }
+    }
+
+    /// Switch ranking for this window without changing the app-wide setting or retrieval filters.
+    public func setTextRerankingEnabled(_ enabled: Bool) {
+        guard isTextRerankingEnabled != enabled else { return }
+        isTextRerankingEnabled = enabled
+        markSearchInteraction()
+        UIMetricsRecorder.recordDictionary(coordinator: coordinator, type: .semanticSearchRerank,
+            payload: ["stage": "control", "outcome": enabled ? "enabled" : "disabled", "reason": "search_window"])
+        // Re-fetch the original hybrid order when disabling, rather than keeping an already reranked page.
+        if !committedSearchQuery.isEmpty {
+            startFreshSearchTask(query: committedSearchQuery, trigger: "text-reranking-change")
+        }
+    }
+
+    /// Any navigation freezes the current order. Refinement never changes an active selection.
+    public func markSearchInteraction() {
+        refinementAllowed = false
+        isRefiningResults = false
+        refinementTask?.cancel()
+        refinementTask = nil
+    }
+
+    private func startRefinement(_ initial: SearchResults) {
+        guard isTextRerankingEnabled, let refineResults, initial.query.mode == .relevant, initial.query.offset == 0,
+              initial.query.cursor == nil else { return }
+        let generation = searchGeneration
+        isRefiningResults = true
+        UIMetricsRecorder.recordDictionary(coordinator: coordinator, type: .semanticSearchRerank,
+            payload: ["stage": "presentation", "outcome": "requested"])
+        refinementTask = Task { [weak self] in
+            let refined = await refineResults(initial)
+            guard let self else { return }
+            if searchGeneration == generation { isRefiningResults = false }
+            guard !Task.isCancelled, refinementAllowed, searchGeneration == generation,
+                  searchQuery == initial.query.text, selectedResult == nil,
+                  results?.results.map(Self.resultKey) == initial.results.map(Self.resultKey) else {
+                UIMetricsRecorder.recordDictionary(coordinator: coordinator, type: .semanticSearchRerank,
+                    payload: ["stage": "presentation", "outcome": "discarded",
+                        "reason": Task.isCancelled || !refinementAllowed ? "cancelled_or_interacted" : "page_changed"])
+                return
+            }
+            results = refined
+            UIMetricsRecorder.recordDictionary(coordinator: coordinator, type: .semanticSearchRerank,
+                payload: ["stage": "presentation", "outcome": "published"])
+        }
+    }
+
+    // MARK: - Result check
+
+    /// Starts the result check for results that are now on screen. They stay in the order search gave them;
+    /// a result found by meaning alone that the check turns down is taken out when its answer arrives, so the
+    /// list only ever gets shorter and nothing the user is looking at moves up or down past something else.
+    /// When the search asks for a picture, results that contain the words are the check's to take out too.
+    private func startResultCheck(for searchResults: SearchResults) {
+        cancelResultCheck()
+        let decided = resultCheckDecidedFrameIDs
+        let pending = SearchResults(
+            query: searchResults.query,
+            results: searchResults.results.filter {
+                !(SemanticCheckSettings.judges($0, in: searchResults.query.text) && decided.contains($0.id.value))
+            },
+            searchTimeMs: searchResults.searchTimeMs,
+            nextCursor: searchResults.nextCursor
+        )
+        guard pending.results.contains(where: { SemanticCheckSettings.judges($0, in: pending.query.text) }) else {
+            isResultCheckComplete = true
+            return
+        }
+        // Not complete from this moment, not from the check's first word: the overlay can close while the check
+        // is still working out what to look at, and it has to be picked up again then too.
+        isResultCheckComplete = false
+        // A search that was still running when the overlay was hidden (another dialog took its place) comes back
+        // to a list nobody can see: nothing is checked until the overlay is shown again.
+        guard isResultCheckPresented else { return }
+        let generation = searchGeneration
+        let events = resultCheckEvents(pending)
+        currentResultCheckTask = Task { [weak self] in
+            for await event in events {
+                guard let self, !Task.isCancelled, self.searchGeneration == generation else { return }
+                switch event {
+                case .started:
+                    self.isCheckingResults = true
+                case .decided(let frameID, _, let isKept):
+                    self.resultCheckDecidedFrameIDs.insert(frameID)
+                    if !isKept { self.removeResultTheCheckTurnedDown(frameID: frameID) }
+                }
+            }
+            guard let self, !Task.isCancelled, self.searchGeneration == generation else { return }
+            self.isCheckingResults = false
+            self.isResultCheckComplete = true
+            self.currentResultCheckTask = nil
+        }
+    }
+
+    private func cancelResultCheck() {
+        currentResultCheckTask?.cancel()
+        currentResultCheckTask = nil
+        isCheckingResults = false
+    }
+
+    /// A saved list has replaced what was on screen, so what the check knew about the old list no longer holds:
+    /// the saved list may still contain results the check had since turned down, and they have to be looked at
+    /// again rather than passed over as already answered.
+    ///
+    /// If the saved list's check had been cut short, it is run again from the start. The list is usually restored
+    /// while the timeline is still hidden, and the model is not started for results nobody is looking at: the
+    /// check then waits for the overlay to be shown (`resumeResultCheckIfNeeded`).
+    func resetResultCheck(forRestored restored: SearchResults, checkWasComplete: Bool) {
+        cancelResultCheck()
+        resultCheckDecidedFrameIDs = []
+        isResultCheckComplete = true
+        if !checkWasComplete { startResultCheck(for: restored) }
+    }
+
+    /// Stops the result check without forgetting that it is unfinished: the overlay is being hidden, and nothing
+    /// is checked for a list nobody can see. `resumeResultCheckIfNeeded` picks it up when the overlay is back.
+    public func pauseResultCheck() {
+        isResultCheckPresented = false
+        cancelResultCheck()
+    }
+
+    /// Picks the result check up again for the results on screen if it was stopped before it finished: opening a
+    /// result closes the overlay, which stops the check, and the list is still there when the overlay comes back.
+    public func resumeResultCheckIfNeeded() {
+        isResultCheckPresented = true
+        guard !isResultCheckComplete, currentResultCheckTask == nil, let results else { return }
+        startResultCheck(for: results)
+    }
+
+    /// Identifies a result across changes to the list (the same frame can exist in two sources).
+    static func resultKey(_ result: SearchResult) -> String {
+        "\(result.source)-\(result.id.value)"
+    }
+
+    /// Where the keyboard highlight belongs after the list of results changed. It stays on the result it was on,
+    /// wherever that result now is: when a result above it is taken out, the highlight moves up with its result
+    /// instead of sliding onto the next one. If its own result is gone it stays at the same position (the result
+    /// that took its place), or on the last result if it was at the end.
+    static func keyboardSelectionIndex(previousIndex: Int?, previousKey: String?, resultKeys: [String]) -> Int? {
+        guard !resultKeys.isEmpty else { return nil }
+        if let previousKey, let index = resultKeys.firstIndex(of: previousKey) { return index }
+        guard let previousIndex else { return 0 }
+        return min(max(previousIndex, 0), resultKeys.count - 1)
+    }
+
+    private func removeResultTheCheckTurnedDown(frameID: Int64) {
+        guard var current = results,
+              let index = current.results.firstIndex(where: {
+                  $0.id.value == frameID && SemanticCheckSettings.judges($0, in: current.query.text)
+              }) else {
+            return
+        }
+        // The result the user has open stays: taking it away under them would be worse than one wrong result.
+        // (The same frame number can exist in another source; that one is a different result.)
+        if let selectedResult, Self.resultKey(selectedResult) == Self.resultKey(current.results[index]) { return }
+        current.results.remove(at: index)
+        withAnimation(.easeOut(duration: 0.2)) {
+            results = current
         }
     }
 
@@ -1429,7 +1616,8 @@ public class SearchViewModel: ObservableObject {
             offset: offset,
             cursor: cursor,
             mode: searchMode,
-            sortOrder: sortOrder
+            sortOrder: sortOrder,
+            retrievalMode: retrievalMode
         )
     }
 
@@ -1538,17 +1726,24 @@ public class SearchViewModel: ObservableObject {
         return collapsed.isEmpty ? nil : collapsed
     }
 
+    /// Candidate selection is separate from date/relevance ordering and text reranking.
+    public func setRetrievalMode(_ mode: SearchRetrievalMode) {
+        guard mode != retrievalMode else { return }
+        retrievalMode = mode
+        markSearchInteraction()
+        UIMetricsRecorder.record(coordinator: coordinator, type: .searchRetrievalModeChanged, metadata: mode.rawValue)
+        if !searchQuery.isEmpty && hasSubmittedSearch {
+            startFreshSearchTask(query: searchQuery, trigger: "retrieval-mode-change")
+        }
+    }
+
     /// Switch search mode and re-run search
     public func setSearchMode(_ mode: SearchMode) {
         guard mode != searchMode else { return }
         searchMode = mode
         // Clear results and re-search with new mode (only if user has submitted a search)
         if !searchQuery.isEmpty && hasSubmittedSearch {
-            // Cancel any existing search before starting a new one
-            currentSearchTask?.cancel()
-            currentSearchTask = Task {
-                await performSearch(query: searchQuery, trigger: "search-mode-change")
-            }
+            startFreshSearchTask(query: searchQuery, trigger: "search-mode-change")
         }
     }
 
@@ -1558,10 +1753,7 @@ public class SearchViewModel: ObservableObject {
         sortOrder = order
         // Re-search with new sort order (only if user has submitted a search)
         if !searchQuery.isEmpty && hasSubmittedSearch {
-            currentSearchTask?.cancel()
-            currentSearchTask = Task {
-                await performSearch(query: searchQuery, trigger: "sort-order-change")
-            }
+            startFreshSearchTask(query: searchQuery, trigger: "sort-order-change")
         }
     }
 
@@ -1582,10 +1774,7 @@ public class SearchViewModel: ObservableObject {
         guard didChange else { return }
 
         if !searchQuery.isEmpty && hasSubmittedSearch {
-            currentSearchTask?.cancel()
-            currentSearchTask = Task {
-                await performSearch(query: searchQuery, trigger: "search-mode-or-sort-change")
-            }
+            startFreshSearchTask(query: searchQuery, trigger: "search-mode-or-sort-change")
         }
     }
 
@@ -1598,44 +1787,79 @@ public class SearchViewModel: ObservableObject {
     }
 
     /// Load more results for infinite scroll
-    public func loadMore() async {
+    public func loadMore() {
+        guard currentLoadMoreTask == nil, !isLoadingMore, !isSearching else {
+            Log.debug("[SearchViewModel] Ignoring duplicate load more trigger while pagination is already in flight", category: .ui)
+            return
+        }
+
+        currentLoadMoreTask = Task { @MainActor [weak self] in
+            await self?.performLoadMore()
+        }
+    }
+
+    private func performLoadMore() async {
         guard canLoadMore, let currentResults = results else { return }
 
         Log.info("[SearchViewModel] Loading more results, current count: \(currentResults.results.count)", category: .ui)
         isLoadingMore = true
 
+        defer {
+            currentLoadMoreTask = nil
+        }
+
         do {
             // Check for cancellation before starting
             try Task.checkCancellation()
 
-            let query = buildSearchQuery(searchQuery, offset: 0, cursor: nextPageCursor)
-            let moreResults = try await coordinator.search(query: query)
-
-            // Check for cancellation after the search completes
+            // A frame that semantic search showed on the first page can come back as a keyword match on a later
+            // one, and is shown once. If a whole page turns out to be frames already shown, nothing would be
+            // appended and the scroll trigger (the last cards appearing) would never fire again, so the next
+            // page is fetched straight away, until one brings something new or there are no more. Only the
+            // first page's semantic results can repeat, so this ends; the limit and the check that the cursor
+            // moved are there in case a source ever returns the same page twice.
+            let shownResults = Set(currentResults.results.map { "\($0.source)-\($0.id.value)" })
+            var moreResults = try await executeSearch(buildSearchQuery(searchQuery, offset: 0, cursor: nextPageCursor))
             try Task.checkCancellation()
+            var pagesSkipped = 0
+            var cursorUsed = nextPageCursor
+            while let cursor = moreResults.nextCursor, cursor != cursorUsed, pagesSkipped < 100,
+                  !moreResults.results.isEmpty,
+                  moreResults.results.allSatisfy({ shownResults.contains("\($0.source)-\($0.id.value)") }) {
+                pagesSkipped += 1
+                cursorUsed = cursor
+                moreResults = try await executeSearch(buildSearchQuery(searchQuery, offset: 0, cursor: cursor))
+                try Task.checkCancellation()
+            }
 
             Log.info("[SearchViewModel] Loaded \(moreResults.results.count) more results", category: .ui)
+
+            // The list may have changed while the page was being fetched: the result check takes results out as
+            // its answers arrive. What is on screen now is what the page is added to, not what was there before.
+            let latestResults = results?.results ?? currentResults.results
 
             if moreResults.results.isEmpty {
                 didReachPaginationEnd = true
                 nextPageCursor = nil
                 results = SearchResults(
                     query: currentResults.query,
-                    results: currentResults.results,
-                    totalCount: currentResults.results.count,
-                    searchTimeMs: moreResults.searchTimeMs
+                    results: latestResults,
+                    searchTimeMs: moreResults.searchTimeMs,
+                    nextCursor: nil
                 )
                 isLoadingMore = false
                 return
             }
 
-            // Append new results to existing
-            let combinedResults = currentResults.results + moreResults.results
+            // Append new results to existing, each frame once (result identity must stay unique).
+            let shownNow = Set(latestResults.map { "\($0.source)-\($0.id.value)" })
+            let combinedResults = latestResults
+                + moreResults.results.filter { !shownNow.contains("\($0.source)-\($0.id.value)") }
             results = SearchResults(
                 query: moreResults.query,
                 results: combinedResults,
-                totalCount: moreResults.totalCount,
-                searchTimeMs: moreResults.searchTimeMs
+                searchTimeMs: moreResults.searchTimeMs,
+                nextCursor: moreResults.nextCursor
             )
             nextPageCursor = moreResults.nextCursor
             didReachPaginationEnd = moreResults.nextCursor == nil
@@ -1652,8 +1876,13 @@ public class SearchViewModel: ObservableObject {
     // MARK: - Result Selection
 
     public func selectResult(_ result: SearchResult) {
+        markSearchInteraction()
         selectedResult = result
         showingFrameViewer = true
+        updateSavedScrollPosition(for: result)
+        if let selectedIndex = selectedResultIndex(in: results?.results, selectedResult: result) {
+            prefetchMoreResultsIfNeeded(selectedIndex: selectedIndex)
+        }
     }
 
     public func closeFrameViewer() {
@@ -1725,13 +1954,38 @@ public class SearchViewModel: ObservableObject {
 
         // If cache is stale or empty, refresh from DB in background.
         if snapshot.cacheIsStale || snapshot.cachedOtherApps.isEmpty {
-            Task.detached { [weak self] in
-                await self?.refreshOtherAppsFromDB(installedBundleIDs: snapshot.installedBundleIDs)
-            }
+            scheduleOtherAppsRefresh(installedBundleIDs: snapshot.installedBundleIDs)
         }
 
         let totalTime = CFAbsoluteTimeGetCurrent() - startTime
         Log.info("[SearchViewModel] Total: \(installedApps.count) installed + \(otherApps.count) other apps in \(Int(totalTime * 1000))ms", category: .ui)
+    }
+
+    private func scheduleOtherAppsRefresh(installedBundleIDs: Set<String>) {
+        pendingOtherAppsRefreshTask?.cancel()
+        pendingOtherAppsRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+
+            do {
+                try await Task.sleep(for: .nanoseconds(Int64(otherAppsRefreshDelayNs)), clock: .continuous)
+            } catch {
+                return
+            }
+
+            guard !Task.isCancelled else { return }
+            guard searchQuery.isEmpty, !isSearching, !hasSubmittedSearch else {
+                Log.info(
+                    "[SearchViewModel] Skipping deferred other apps refresh because search became active",
+                    category: .ui
+                )
+                pendingOtherAppsRefreshTask = nil
+                return
+            }
+
+            Log.info("[SearchViewModel] Starting deferred other apps refresh", category: .ui)
+            await refreshOtherAppsFromDB(installedBundleIDs: installedBundleIDs)
+            pendingOtherAppsRefreshTask = nil
+        }
     }
 
     // MARK: - Other Apps Cache
@@ -1774,7 +2028,9 @@ public class SearchViewModel: ObservableObject {
 
         do {
             let bundleIDs = try await coordinator.getDistinctAppBundleIDs()
+            guard !Task.isCancelled else { return }
             let dbApps = AppNameResolver.shared.resolveAll(bundleIDs: bundleIDs)
+            guard !Task.isCancelled else { return }
 
             // Filter to only apps that aren't currently installed
             let uninstalledApps = dbApps
@@ -1790,7 +2046,11 @@ public class SearchViewModel: ObservableObject {
             // This way if an app gets uninstalled later, it will appear in "Other Apps"
             saveOtherAppsToCache(dbApps)
 
-            Log.info("[SearchViewModel] Refreshed \(uninstalledApps.count) other apps from DB in \(Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000))ms", category: .ui)
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
+            Log.info(
+                "[SearchViewModel] Refreshed \(uninstalledApps.count) other apps from DB in \(Int(elapsedMs))ms",
+                category: .ui
+            )
         } catch {
             Log.error("[SearchViewModel] Failed to refresh other apps from DB: \(error)", category: .ui)
         }
@@ -1856,6 +2116,10 @@ public class SearchViewModel: ObservableObject {
         }
     }
 
+    public func recordKeyboardShortcut(_ shortcut: String) {
+        DashboardViewModel.recordKeyboardShortcut(coordinator: coordinator, shortcut: shortcut)
+    }
+
     public func setContentType(_ type: ContentType) {
         contentType = type
     }
@@ -1904,7 +2168,8 @@ public class SearchViewModel: ObservableObject {
     }
 
     public func resetSearchOrderToDefault() {
-        searchMode = .all
+        retrievalMode = .hybrid
+        searchMode = Self.defaultSearchMode
         sortOrder = .newestFirst
     }
 
@@ -2008,26 +2273,88 @@ public class SearchViewModel: ObservableObject {
 
     // MARK: - Navigation
 
-    public func nextResult() {
-        guard let results = results,
-              let current = selectedResult,
-              let index = results.results.firstIndex(where: { $0.frameID == current.frameID }),
-              index + 1 < results.results.count else {
-            return
+    var selectedResultNavigationState: ResultNavigationState? {
+        guard let loadedResults = results?.results,
+              let currentIndex = selectedResultIndex(in: loadedResults) else {
+            return nil
         }
 
-        selectResult(results.results[index + 1])
+        return ResultNavigationState(
+            currentIndex: currentIndex,
+            loadedCount: loadedResults.count,
+            canNavigatePrevious: currentIndex > 0,
+            canNavigateNext: currentIndex + 1 < loadedResults.count,
+            canLoadMore: canLoadMore,
+            isLoadingMore: isLoadingMore
+        )
     }
 
-    public func previousResult() {
-        guard let results = results,
-              let current = selectedResult,
-              let index = results.results.firstIndex(where: { $0.frameID == current.frameID }),
-              index > 0 else {
-            return
+    @discardableResult
+    public func nextResult() -> SearchResult? {
+        selectAdjacentResult(offset: 1)
+    }
+
+    @discardableResult
+    public func previousResult() -> SearchResult? {
+        selectAdjacentResult(offset: -1)
+    }
+
+    @discardableResult
+    func selectAdjacentResult(offset: Int) -> SearchResult? {
+        guard offset != 0,
+              let loadedResults = results?.results,
+              let currentIndex = selectedResultIndex(in: loadedResults) else {
+            return nil
         }
 
-        selectResult(results.results[index - 1])
+        prefetchMoreResultsIfNeeded(selectedIndex: currentIndex)
+
+        let targetIndex = currentIndex + offset
+        guard loadedResults.indices.contains(targetIndex) else {
+            return nil
+        }
+
+        let targetResult = loadedResults[targetIndex]
+        selectResult(targetResult)
+        return targetResult
+    }
+
+    private func selectedResultIndex(in loadedResults: [SearchResult]?, selectedResult: SearchResult? = nil) -> Int? {
+        guard let loadedResults else { return nil }
+        let targetResult = selectedResult ?? self.selectedResult
+        guard let targetResult else { return nil }
+        return loadedResults.firstIndex(where: { $0.id == targetResult.id })
+    }
+
+    private func updateSavedScrollPosition(for result: SearchResult) {
+        guard let selectedIndex = selectedResultIndex(in: results?.results, selectedResult: result) else {
+            return
+        }
+        savedScrollPosition = CGFloat(selectedIndex)
+    }
+
+    private func prefetchMoreResultsIfNeeded(selectedIndex: Int, threshold: Int = 1) {
+        guard let loadedResults = results?.results,
+              shouldPrefetchMoreResults(
+                  selectedIndex: selectedIndex,
+                  loadedCount: loadedResults.count,
+                  canLoadMore: canLoadMore,
+                  threshold: threshold
+              ) else {
+            return
+        }
+        loadMore()
+    }
+
+    private func shouldPrefetchMoreResults(
+        selectedIndex: Int,
+        loadedCount: Int,
+        canLoadMore: Bool,
+        threshold: Int
+    ) -> Bool {
+        guard loadedCount > 0, canLoadMore else { return false }
+        let prefetchBoundaryIndex = max(0, loadedCount - 1 - threshold)
+        return selectedIndex >= prefetchBoundaryIndex
     }
 
     // MARK: - Sharing
@@ -2076,6 +2403,28 @@ public class SearchViewModel: ObservableObject {
         Self.shouldDismissExpandedOverlayOnEscape(
             committedSearchQuery: committedSearchQuery,
             hasSearchResultsPayload: results != nil
+        )
+    }
+
+    public static func shouldRefocusSearchFieldOnEscape(
+        committedSearchQuery: String,
+        hasSearchResultsPayload: Bool,
+        isSearchFieldFocused: Bool
+    ) -> Bool {
+        guard shouldDismissExpandedOverlayOnEscape(
+            committedSearchQuery: committedSearchQuery,
+            hasSearchResultsPayload: hasSearchResultsPayload
+        ) else {
+            return false
+        }
+        return !isSearchFieldFocused
+    }
+
+    public var shouldRefocusSearchFieldOnEscape: Bool {
+        Self.shouldRefocusSearchFieldOnEscape(
+            committedSearchQuery: committedSearchQuery,
+            hasSearchResultsPayload: results != nil,
+            isSearchFieldFocused: isSearchFieldFocused
         )
     }
 
@@ -2156,8 +2505,10 @@ public class SearchViewModel: ObservableObject {
             UserDefaults.standard.removeObject(forKey: Self.cachedCommentFilterKey)
         }
         UserDefaults.standard.set(contentType.rawValue, forKey: Self.cachedContentTypeKey)
+        UserDefaults.standard.set(retrievalMode.rawValue, forKey: Self.cachedRetrievalModeKey)
         UserDefaults.standard.set(searchMode.rawValue, forKey: Self.cachedSearchModeKey)
         UserDefaults.standard.set(sortOrder.rawValue, forKey: Self.cachedSearchSortOrderKey)
+        UserDefaults.standard.set(isResultCheckComplete, forKey: Self.cachedResultCheckCompleteKey)
 
         // Force UserDefaults to persist immediately (important for quick close/reopen)
         UserDefaults.standard.synchronize()
@@ -2233,6 +2584,7 @@ public class SearchViewModel: ObservableObject {
         let cachedExcludedSearchTerms = UserDefaults.standard.stringArray(forKey: Self.cachedExcludedSearchTermsKey) ?? []
         let cachedCommentFilterRaw = UserDefaults.standard.string(forKey: Self.cachedCommentFilterKey)
         let cachedContentTypeRaw = UserDefaults.standard.string(forKey: Self.cachedContentTypeKey)
+        let cachedRetrievalModeRaw = UserDefaults.standard.string(forKey: Self.cachedRetrievalModeKey)
         let cachedSearchModeRaw = UserDefaults.standard.string(forKey: Self.cachedSearchModeKey)
         let cachedSearchSortOrderRaw = UserDefaults.standard.string(forKey: Self.cachedSearchSortOrderKey)
 
@@ -2257,6 +2609,10 @@ public class SearchViewModel: ObservableObject {
             searchGeneration += 1
             nextPageCursor = cachedResults.nextCursor
             didReachPaginationEnd = cachedResults.nextCursor == nil
+            resetResultCheck(
+                forRestored: cachedResults,
+                checkWasComplete: UserDefaults.standard.object(forKey: Self.cachedResultCheckCompleteKey) as? Bool ?? true
+            )
 
             // Restore filters
             selectedAppFilters = cachedAppFilters
@@ -2333,6 +2689,7 @@ public class SearchViewModel: ObservableObject {
             if let rawValue = cachedContentTypeRaw, let type = ContentType(rawValue: rawValue) {
                 contentType = type
             }
+            retrievalMode = cachedRetrievalModeRaw.flatMap(SearchRetrievalMode.init(rawValue:)) ?? .hybrid
             if let rawValue = cachedSearchModeRaw, let mode = SearchMode(rawValue: rawValue) {
                 searchMode = mode
             }
@@ -2383,8 +2740,10 @@ public class SearchViewModel: ObservableObject {
         UserDefaults.standard.removeObject(forKey: cachedExcludedSearchTermsKey)
         UserDefaults.standard.removeObject(forKey: cachedCommentFilterKey)
         UserDefaults.standard.removeObject(forKey: cachedContentTypeKey)
+        UserDefaults.standard.removeObject(forKey: cachedRetrievalModeKey)
         UserDefaults.standard.removeObject(forKey: cachedSearchModeKey)
         UserDefaults.standard.removeObject(forKey: cachedSearchSortOrderKey)
+        UserDefaults.standard.removeObject(forKey: cachedResultCheckCompleteKey)
 
         // Remove cached results file
         try? FileManager.default.removeItem(at: cachedSearchResultsPath)
@@ -2420,18 +2779,25 @@ public class SearchViewModel: ObservableObject {
     /// Cancel any in-flight search and load-more tasks
     /// Call this when the search overlay is dismissed to prevent blocking
     public func cancelSearch() {
+        markSearchInteraction()
         currentSearchTask?.cancel()
         currentSearchTask = nil
+        cancelResultCheck()
         currentLoadMoreTask?.cancel()
         currentLoadMoreTask = nil
+        pendingOtherAppsRefreshTask?.cancel()
+        pendingOtherAppsRefreshTask = nil
         isSearching = false
         isLoadingMore = false
     }
 
     deinit {
         // Cancel tasks directly - deinit is not actor-isolated so we can't call cancelSearch()
+        refinementTask?.cancel()
         currentSearchTask?.cancel()
+        currentResultCheckTask?.cancel()
         currentLoadMoreTask?.cancel()
+        pendingOtherAppsRefreshTask?.cancel()
         memoryReportTask?.cancel()
         cancellables.removeAll()
 

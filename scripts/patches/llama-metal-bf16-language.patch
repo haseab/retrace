@@ -1,0 +1,54 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 0a07a76..6d27fb0 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -201,12 +201,13 @@ static void ggml_metal_library_build_index(ggml_metal_library_t lib) {
+ static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev);
+ 
+ // the tensor API headers are exposed to the shader compiler only at Metal language version 4.0
+-static void ggml_metal_compile_options_set_lang(MTLCompileOptions * options, bool has_tensor) {
+-    if (!has_tensor) {
+-        return;
++static void ggml_metal_compile_options_set_lang(MTLCompileOptions * options, bool has_tensor, bool has_bfloat) {
++    if (has_tensor) {
++        options.languageVersion = (MTLLanguageVersion) MTLLanguageVersion4_0_GGML;
++    } else if (has_bfloat) {
++        // BF16 kernels are excluded by common.h below MSL 3.1, even on capable hardware.
++        options.languageVersion = (MTLLanguageVersion) ((3 << 16) + 1);
+     }
+-
+-    options.languageVersion = (MTLLanguageVersion) MTLLanguageVersion4_0_GGML;
+ }
+ 
+ // Parse a `#include "name"` line. Returns the quoted name in *include_name on
+@@ -348,7 +349,7 @@ static bool ggml_metal_library_compile_all(
+             @autoreleasepool {
+                 MTLCompileOptions * options = [MTLCompileOptions new];
+                 options.preprocessorMacros = prep;
+-                ggml_metal_compile_options_set_lang(options, ggml_metal_device_get_props(res->dev)->has_tensor);
++                ggml_metal_compile_options_set_lang(options, ggml_metal_device_get_props(res->dev)->has_tensor, ggml_metal_device_get_props(res->dev)->has_bfloat);
+ 
+                 lib = [device newLibraryWithSource:src options:options error:&error];
+ 
+@@ -626,7 +627,7 @@ ggml_metal_library_t ggml_metal_library_init_from_source(ggml_metal_device_t dev
+ 
+         MTLCompileOptions * options = [MTLCompileOptions new];
+         options.preprocessorMacros = prep;
+-        ggml_metal_compile_options_set_lang(options, ggml_metal_device_get_props(dev)->has_tensor);
++        ggml_metal_compile_options_set_lang(options, ggml_metal_device_get_props(dev)->has_tensor, ggml_metal_device_get_props(dev)->has_bfloat);
+ 
+         library = [device newLibraryWithSource:src options:options error:&error];
+         if (error) {
+@@ -1140,6 +1141,12 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+ 
+                 dev->props.has_bfloat  = [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
+                 dev->props.has_bfloat |= [dev->mtl_device supportsFamily:MTLGPUFamilyApple6];
++                // MSL 3.1 requires macOS 14 / iOS 17, regardless of the GPU family.
++                if (@available(macOS 14.0, iOS 17.0, tvOS 17.0, *)) {
++                    // Supported shader language.
++                } else {
++                    dev->props.has_bfloat = false;
++                }
+                 if (getenv("GGML_METAL_BF16_DISABLE") != NULL) {
+                     dev->props.has_bfloat = false;
+                 }

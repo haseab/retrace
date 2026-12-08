@@ -93,9 +93,9 @@ public struct ShortcutConfig: Codable, Sendable, Equatable {
         modifiers: [.command, .shift]
     )
 
-    /// Default feedback shortcut: Cmd+Shift+H
-    public static let defaultFeedback = ShortcutConfig(
-        key: "H",
+    /// Default quick-comment shortcut: Cmd+Shift+C
+    public static let defaultCommentCapture = ShortcutConfig(
+        key: "C",
         modifiers: [.command, .shift]
     )
 }
@@ -157,6 +157,14 @@ public struct CaptureConfig: Codable, Sendable {
     /// Default is true.
     public let captureOnWindowChange: Bool
 
+    /// Whether to record all connected displays simultaneously.
+    /// When false (default), only the active/focused display is recorded (current behavior).
+    /// When true, one capture instance runs per connected display.
+    public let recordAllDisplays: Bool
+    /// Whether to capture shortly after a left mouse click.
+    /// Default is false until the user enables it and grants Input Monitoring permission.
+    public let captureOnMouseClick: Bool
+
     public init(
         captureIntervalSeconds: Double = 2.0,
         adaptiveCaptureEnabled: Bool = true,
@@ -170,7 +178,9 @@ public struct CaptureConfig: Codable, Sendable {
         redactWindowTitlePatterns: [String] = [],
         redactBrowserURLPatterns: [String] = [],
         idleThresholdSeconds: Double = 120.0,
-        captureOnWindowChange: Bool = true
+        captureOnWindowChange: Bool = true,
+        recordAllDisplays: Bool = false,
+        captureOnMouseClick: Bool = false
     ) {
         self.captureIntervalSeconds = captureIntervalSeconds
         self.adaptiveCaptureEnabled = adaptiveCaptureEnabled
@@ -185,6 +195,44 @@ public struct CaptureConfig: Codable, Sendable {
         self.redactBrowserURLPatterns = redactBrowserURLPatterns
         self.idleThresholdSeconds = idleThresholdSeconds
         self.captureOnWindowChange = captureOnWindowChange
+        self.recordAllDisplays = recordAllDisplays
+        self.captureOnMouseClick = captureOnMouseClick
+    }
+
+    public func updating(
+        captureIntervalSeconds: Double? = nil,
+        adaptiveCaptureEnabled: Bool? = nil,
+        deduplicationThreshold: Double? = nil,
+        keepFramesOnMouseMovement: Bool? = nil,
+        maxResolution: Resolution? = nil,
+        excludedAppBundleIDs: Set<String>? = nil,
+        excludePrivateWindows: Bool? = nil,
+        customPrivateWindowPatterns: [String]? = nil,
+        showCursor: Bool? = nil,
+        redactWindowTitlePatterns: [String]? = nil,
+        redactBrowserURLPatterns: [String]? = nil,
+        idleThresholdSeconds: Double? = nil,
+        captureOnWindowChange: Bool? = nil,
+        recordAllDisplays: Bool? = nil,
+        captureOnMouseClick: Bool? = nil
+    ) -> Self {
+        Self(
+            captureIntervalSeconds: captureIntervalSeconds ?? self.captureIntervalSeconds,
+            adaptiveCaptureEnabled: adaptiveCaptureEnabled ?? self.adaptiveCaptureEnabled,
+            deduplicationThreshold: deduplicationThreshold ?? self.deduplicationThreshold,
+            keepFramesOnMouseMovement: keepFramesOnMouseMovement ?? self.keepFramesOnMouseMovement,
+            maxResolution: maxResolution ?? self.maxResolution,
+            excludedAppBundleIDs: excludedAppBundleIDs ?? self.excludedAppBundleIDs,
+            excludePrivateWindows: excludePrivateWindows ?? self.excludePrivateWindows,
+            customPrivateWindowPatterns: customPrivateWindowPatterns ?? self.customPrivateWindowPatterns,
+            showCursor: showCursor ?? self.showCursor,
+            redactWindowTitlePatterns: redactWindowTitlePatterns ?? self.redactWindowTitlePatterns,
+            redactBrowserURLPatterns: redactBrowserURLPatterns ?? self.redactBrowserURLPatterns,
+            idleThresholdSeconds: idleThresholdSeconds ?? self.idleThresholdSeconds,
+            captureOnWindowChange: captureOnWindowChange ?? self.captureOnWindowChange,
+            recordAllDisplays: recordAllDisplays ?? self.recordAllDisplays,
+            captureOnMouseClick: captureOnMouseClick ?? self.captureOnMouseClick
+        )
     }
 
     /// Default deduplication threshold (99.85% similarity)
@@ -413,4 +461,43 @@ public struct AppConfig: Codable, Sendable {
     }
 
     public static let `default` = AppConfig()
+}
+
+/// Each node records its mode, independently of later settings changes.
+public enum PhraseRedactionMode: String, CaseIterable, Codable, Sendable {
+    case scramble
+    case permanent
+
+    public static let didFinishNotification = Notification.Name("PhraseRedactionDidFinish")
+
+    public static func configuredPhrases(in defaults: UserDefaults) -> [String] {
+        guard let raw = defaults.string(forKey: "phraseLevelRedactionPhrases") else { return [] }
+        if MasterKeyManager.isProtectedPhraseLevelRedactionPayload(raw) {
+            return (try? MasterKeyManager.unprotectPhraseLevelRedactionPhrases(raw)) ?? []
+        }
+        let phrases: [String]
+        if let data = raw.data(using: .utf8), let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            phrases = decoded
+        } else {
+            phrases = raw.split(whereSeparator: { $0 == "," || $0 == "\n" }).map(String.init)
+        }
+        return phrases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
+    public static func isEnabled(in defaults: UserDefaults) -> Bool {
+        if let enabled = defaults.object(forKey: "phraseLevelRedactionEnabled") as? Bool { return enabled }
+        return !configuredPhrases(in: defaults).isEmpty
+    }
+
+    public static let defaultsKey = "phraseLevelRedactionMode"
+    /// A non-recoverable marker in the existing protected-text column, containing no original text.
+    public static let permanentTextMarker = "rtx-permanent-v1"
+
+    public static func load(from defaults: UserDefaults) -> Self {
+        Self(rawValue: defaults.string(forKey: defaultsKey) ?? "") ?? .scramble
+    }
+
+    public init(storedText: String?) {
+        self = storedText == Self.permanentTextMarker ? .permanent : .scramble
+    }
 }

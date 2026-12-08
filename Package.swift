@@ -1,6 +1,6 @@
 // swift-tools-version:5.9
-import PackageDescription
 import Foundation
+import PackageDescription
 
 // MARK: - Whisper.cpp Path Configuration (Bundled)
 // ⚠️ RELEASE 2 ONLY - Audio transcription dependencies
@@ -30,6 +30,7 @@ let package = Package(
         .library(name: "App", targets: ["App"]),
         .library(name: "CrashRecoverySupport", targets: ["CrashRecoverySupport"]),
         .executable(name: "Retrace", targets: ["Retrace"]),
+        .executable(name: "RetraceCLI", targets: ["RetraceCLI"]),
         .executable(name: "RetraceCrashRecoveryHelper", targets: ["RetraceCrashRecoveryHelper"]),
         .executable(name: "TestMostRecentFrame", targets: ["TestMostRecentFrame"]),
         .executable(name: "QueryRewindApps", targets: ["QueryRewindApps"]),
@@ -41,9 +42,9 @@ let package = Package(
         // Models (*.bin, *.gguf) - downloaded at runtime on first launch
 
         // SQLCipher for reading encrypted Rewind database
-        .package(url: "https://github.com/skiptools/swift-sqlcipher.git", from: "1.0.0"),
+        .package(url: "https://github.com/skiptools/swift-sqlcipher.git", exact: "1.7.0"),
         // Sparkle for auto-updates
-        .package(url: "https://github.com/sparkle-project/Sparkle.git", from: "2.6.0"),
+        .package(url: "https://github.com/sparkle-project/Sparkle.git", exact: "2.8.1"),
         // SwiftyChrono for natural language date parsing (batmac fork with Swift 5.5+ support)
         .package(url: "https://github.com/batmac/SwiftyChrono.git", revision: "e1bf3bde0f09112909157360b6bf39302f10ae5f")
     ],
@@ -75,7 +76,10 @@ let package = Package(
         ),
         .testTarget(
             name: "DatabaseTests",
-            dependencies: ["Database", "Shared"],
+            dependencies: [
+                "Database", "Shared", "Storage", "Processing", "Search",
+                .product(name: "SQLCipher", package: "swift-sqlcipher")
+            ],
             path: "Database/Tests",
             exclude: [
                 "_future"  // Release 2+ tests
@@ -127,7 +131,9 @@ let package = Package(
             name: "Processing",
             dependencies: [
                 "Shared",
-                "Database"
+                "Database",
+                "Storage",
+                "Search"
             ],
             path: "Processing",
             exclude: [
@@ -141,8 +147,12 @@ let package = Package(
         ),
         .testTarget(
             name: "ProcessingTests",
-            dependencies: ["Processing", "Shared", "Database", "Storage"],
-            path: "Processing/Tests"
+            dependencies: [
+                "Processing", "Shared", "Database", "Storage",
+                .product(name: "SQLCipher", package: "swift-sqlcipher")
+            ],
+            path: "Processing/Tests",
+            resources: [.copy("Fixtures")]
             // ⚠️ RELEASE 2 ONLY - Whisper cSettings and linkerSettings removed for Release 1
             // ⚠️ RELEASE 2 ONLY - Audio/Tests excluded for Release 1
         ),
@@ -160,7 +170,8 @@ let package = Package(
                 "README.md",
                 "AGENTS.md",
                 "PROGRESS.md"
-            ]
+            ],
+            resources: [.copy("Reranker")]
         ),
         .testTarget(
             name: "SearchTests",
@@ -194,7 +205,8 @@ let package = Package(
                 "Processing",
                 "Search",
                 "Migration",
-                .product(name: "SQLCipher", package: "swift-sqlcipher")
+                .product(name: "SQLCipher", package: "swift-sqlcipher"),
+                .product(name: "SwiftyChrono", package: "SwiftyChrono")
             ],
             path: "App",
             exclude: [
@@ -207,7 +219,11 @@ let package = Package(
             name: "AppTests",
             dependencies: [
                 "App",
-                "Shared"
+                "Database",
+                "Shared",
+                "Search",
+                "Storage",
+                .product(name: "SQLCipher", package: "swift-sqlcipher")
             ],
             path: "App/Tests"
             // ⚠️ RELEASE 2 ONLY - Whisper cSettings and linkerSettings removed for Release 1
@@ -260,6 +276,14 @@ let package = Package(
                 "main.swift"
             ]
         ),
+        .executableTarget(
+            name: "RetraceCLI",
+            dependencies: [
+                "App",
+                "Shared"
+            ],
+            path: "Sources/RetraceCLI"
+        ),
 
         // MARK: - Test executable for getMostRecentFrameTimestamp
         .executableTarget(
@@ -282,9 +306,32 @@ let package = Package(
         ),
         .testTarget(
             name: "RetraceTests",
-            dependencies: ["Retrace", "CrashRecoverySupport", "Shared", "App"],
+            dependencies: ["Retrace", "CrashRecoverySupport", "Shared", "App", "Processing"],
             path: "UI/Tests"
             // ⚠️ RELEASE 2 ONLY - Whisper cSettings and linkerSettings removed for Release 1
         ),
     ]
 )
+
+// MARK: - Semantic search embedding helper (optional)
+// RetraceEmbeddingHelper runs the embedding model on llama.cpp in its own process. It needs the static library
+// that scripts/build_llama_embedding.sh builds into Vendors/llamacpp. Without that library the package builds as
+// before and the app simply reports semantic search as unavailable.
+if FileManager.default.fileExists(atPath: "\(Context.packageDirectory)/Vendors/llamacpp/lib/libllamacpp.a") {
+    package.products.append(
+        .executable(name: "RetraceEmbeddingHelper", targets: ["RetraceEmbeddingHelper"])
+    )
+    package.targets.append(
+        .systemLibrary(name: "CLlamaEmbedding", path: "Sources/CLlamaEmbedding")
+    )
+    package.targets.append(
+        .executableTarget(
+            name: "RetraceEmbeddingHelper",
+            dependencies: ["CLlamaEmbedding"],
+            path: "Sources/RetraceEmbeddingHelper",
+            linkerSettings: [
+                .unsafeFlags(["-L\(Context.packageDirectory)/Vendors/llamacpp/lib"])
+            ]
+        )
+    )
+}

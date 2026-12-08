@@ -7,9 +7,9 @@ set -e  # Exit on error
 
 APP_NAME="Retrace"
 BUNDLE_ID="io.retrace.app"
-BUILD_DIR=".build/release"
-APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 BUILD_CONFIG="release"
+BUILD_DIR="$(swift build -c "$BUILD_CONFIG" --show-bin-path)"
+APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 
 # ---------------------------------------------------------------------------
 # Parse version from project.yml (single source of truth)
@@ -54,6 +54,12 @@ echo "   commit: ${GIT_COMMIT} (${GIT_BRANCH})"
 ./scripts/check_no_nanoseconds_sleep.sh
 swift build -c release
 
+if [ ! -f "$BUILD_DIR/$APP_NAME" ]; then
+    echo "❌ Expected release executable not found at $BUILD_DIR/$APP_NAME"
+    echo "   SwiftPM release bin path: $BUILD_DIR"
+    exit 1
+fi
+
 echo "📦 Creating app bundle..."
 
 # Create app bundle structure
@@ -61,9 +67,47 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
 mkdir -p "$APP_BUNDLE/Contents/Frameworks"
+mkdir -p "$APP_BUNDLE/Contents/Library/Helpers"
+mkdir -p "$APP_BUNDLE/Contents/Library/LaunchAgents"
 
 # Copy executable
 cp "$BUILD_DIR/Retrace" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+CLI_EXECUTABLE="$BUILD_DIR/RetraceCLI"
+if [ ! -f "$CLI_EXECUTABLE" ]; then
+    echo "❌ Expected CLI executable not found at $CLI_EXECUTABLE"
+    exit 1
+fi
+cp "$CLI_EXECUTABLE" "$APP_BUNDLE/Contents/MacOS/RetraceCLI"
+
+# Copy bundled crash recovery helper assets used by the app's launch agent flow.
+CRASH_RECOVERY_HELPER="$BUILD_DIR/RetraceCrashRecoveryHelper"
+CRASH_RECOVERY_PLIST="UI/LaunchAgents/io.retrace.app.crash-recovery.plist"
+
+if [ ! -f "$CRASH_RECOVERY_HELPER" ]; then
+    echo "❌ Crash recovery helper not found at $CRASH_RECOVERY_HELPER"
+    exit 1
+fi
+
+if [ ! -f "$CRASH_RECOVERY_PLIST" ]; then
+    echo "❌ Crash recovery launch agent plist not found at $CRASH_RECOVERY_PLIST"
+    exit 1
+fi
+
+cp "$CRASH_RECOVERY_HELPER" "$APP_BUNDLE/Contents/Library/Helpers/RetraceCrashRecoveryHelper"
+
+# Semantic search runs its model in RetraceEmbeddingHelper, which SwiftPM builds only when llama.cpp has been
+# built (scripts/build_llama_embedding.sh). Without it the app works and reports semantic search as unavailable.
+EMBEDDING_HELPER="$BUILD_DIR/RetraceEmbeddingHelper"
+if [ -f "$EMBEDDING_HELPER" ]; then
+    cp "$EMBEDDING_HELPER" "$APP_BUNDLE/Contents/Library/Helpers/RetraceEmbeddingHelper"
+    # The helper contains llama.cpp and code ported from DigUp: their licence notices ship with it.
+    cp THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/THIRD_PARTY_NOTICES.md"
+else
+    echo "ℹ️  RetraceEmbeddingHelper not built: semantic search will be unavailable in this bundle."
+    echo "   Run scripts/build_llama_embedding.sh and build again to include it."
+fi
+cp "$CRASH_RECOVERY_PLIST" \
+    "$APP_BUNDLE/Contents/Library/LaunchAgents/io.retrace.app.crash-recovery.plist"
 
 # Add rpath so the app finds embedded frameworks when run from .app bundle
 install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_BUNDLE/Contents/MacOS/$APP_NAME" 2>/dev/null || true
@@ -113,6 +157,17 @@ echo "✍️  Signing app bundle..."
 for fw in "$APP_BUNDLE/Contents/Frameworks/"*.framework; do
     [ -d "$fw" ] && codesign --force --sign - "$fw"
 done
+
+# Sign nested helper executables before the containing app.
+if [ -f "$APP_BUNDLE/Contents/Library/Helpers/RetraceCrashRecoveryHelper" ]; then
+    codesign --force --sign - "$APP_BUNDLE/Contents/Library/Helpers/RetraceCrashRecoveryHelper"
+fi
+if [ -f "$APP_BUNDLE/Contents/MacOS/RetraceCLI" ]; then
+    codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/RetraceCLI"
+fi
+if [ -f "$APP_BUNDLE/Contents/Library/Helpers/RetraceEmbeddingHelper" ]; then
+    codesign --force --sign - "$APP_BUNDLE/Contents/Library/Helpers/RetraceEmbeddingHelper"
+fi
 
 # Sign the app bundle with ad-hoc signature and entitlements
 codesign --force --deep --sign - --entitlements "UI/Retrace.entitlements" "$APP_BUNDLE"

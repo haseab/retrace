@@ -1,5 +1,12 @@
 import Foundation
 
+/// Which indexes supply candidates, independently of result ordering.
+public enum SearchRetrievalMode: String, Codable, Sendable, CaseIterable {
+    case hybrid
+    case fts
+    case semantic
+}
+
 // MARK: - Search Query
 
 /// Search mode determines how results are ranked and filtered
@@ -29,10 +36,13 @@ public struct SearchSourceCursor: Codable, Sendable, Equatable {
 public struct SearchPageCursor: Codable, Sendable, Equatable {
     public let native: SearchSourceCursor?
     public let rewind: SearchSourceCursor?
+    /// Offset into the complete FTS set after semantic ordering.
+    public let semanticRankOffset: Int?
 
-    public init(native: SearchSourceCursor? = nil, rewind: SearchSourceCursor? = nil) {
+    public init(native: SearchSourceCursor? = nil, rewind: SearchSourceCursor? = nil, semanticRankOffset: Int? = nil) {
         self.native = native
         self.rewind = rewind
+        self.semanticRankOffset = semanticRankOffset
     }
 }
 
@@ -45,6 +55,9 @@ public struct SearchQuery: Codable, Sendable {
     public let cursor: SearchPageCursor?
     public let mode: SearchMode
     public let sortOrder: SearchSortOrder
+    public let retrievalMode: SearchRetrievalMode
+    /// A separate meaning query that orders the complete filtered FTS set without removing results.
+    public let semanticRankQuery: String?
 
     public init(
         text: String,
@@ -53,7 +66,9 @@ public struct SearchQuery: Codable, Sendable {
         offset: Int = 0,
         cursor: SearchPageCursor? = nil,
         mode: SearchMode = .all,
-        sortOrder: SearchSortOrder = .newestFirst
+        sortOrder: SearchSortOrder = .newestFirst,
+        retrievalMode: SearchRetrievalMode = .hybrid,
+        semanticRankQuery: String? = nil
     ) {
         self.text = text
         self.filters = filters
@@ -62,6 +77,26 @@ public struct SearchQuery: Codable, Sendable {
         self.cursor = cursor
         self.mode = mode
         self.sortOrder = sortOrder
+        self.retrievalMode = retrievalMode
+        self.semanticRankQuery = semanticRankQuery
+    }
+    private enum CodingKeys: String, CodingKey {
+        case text, filters, limit, offset, cursor, mode, sortOrder, retrievalMode, semanticRankQuery
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            text: try values.decode(String.self, forKey: .text),
+            filters: try values.decode(SearchFilters.self, forKey: .filters),
+            limit: try values.decode(Int.self, forKey: .limit),
+            offset: try values.decode(Int.self, forKey: .offset),
+            cursor: try values.decodeIfPresent(SearchPageCursor.self, forKey: .cursor),
+            mode: try values.decode(SearchMode.self, forKey: .mode),
+            sortOrder: try values.decode(SearchSortOrder.self, forKey: .sortOrder),
+            retrievalMode: try values.decodeIfPresent(SearchRetrievalMode.self, forKey: .retrievalMode) ?? .hybrid,
+            semanticRankQuery: try values.decodeIfPresent(String.self, forKey: .semanticRankQuery)
+        )
     }
 }
 
@@ -223,6 +258,9 @@ public struct SearchResult: Codable, Sendable, Identifiable {
     public let videoFrameRate: Double?    // Video frame rate for precise seek
     public var source: FrameSource        // Which data source this result came from
     public let highlightNode: HighlightNode?
+    /// Set when semantic search found this frame: how far its meaning stands out for the query, in standard
+    /// deviations. Nil for a result found by keywords alone.
+    public let semanticScore: Double?
 
     public init(
         id: FrameID,
@@ -237,7 +275,8 @@ public struct SearchResult: Codable, Sendable, Identifiable {
         videoPath: String? = nil,
         videoFrameRate: Double? = nil,
         source: FrameSource = .native,
-        highlightNode: HighlightNode? = nil
+        highlightNode: HighlightNode? = nil,
+        semanticScore: Double? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -252,33 +291,76 @@ public struct SearchResult: Codable, Sendable, Identifiable {
         self.videoFrameRate = videoFrameRate
         self.source = source
         self.highlightNode = highlightNode
+        self.semanticScore = semanticScore
+    }
+
+    /// True when keywords didn't find this frame and only its meaning did.
+    public var isSemanticOnly: Bool {
+        semanticScore != nil && highlightNode == nil && matchedText.isEmpty
+    }
+
+    /// A copy of this result carrying a semantic score and a new relevance score.
+    public func withSemanticScore(_ semanticScore: Double?, relevanceScore: Double) -> SearchResult {
+        SearchResult(
+            id: id,
+            timestamp: timestamp,
+            snippet: snippet,
+            matchedText: matchedText,
+            relevanceScore: relevanceScore,
+            metadata: metadata,
+            segmentID: segmentID,
+            videoID: videoID,
+            frameIndex: frameIndex,
+            videoPath: videoPath,
+            videoFrameRate: videoFrameRate,
+            source: source,
+            highlightNode: highlightNode,
+            semanticScore: semanticScore
+        )
+    }
+
+    /// A copy of this result marked as containing the query's words (so it is not `isSemanticOnly`).
+    public func withMatchedText(_ matchedText: String) -> SearchResult {
+        SearchResult(
+            id: id,
+            timestamp: timestamp,
+            snippet: snippet,
+            matchedText: matchedText,
+            relevanceScore: relevanceScore,
+            metadata: metadata,
+            segmentID: segmentID,
+            videoID: videoID,
+            frameIndex: frameIndex,
+            videoPath: videoPath,
+            videoFrameRate: videoFrameRate,
+            source: source,
+            highlightNode: highlightNode,
+            semanticScore: semanticScore
+        )
     }
 }
 
-/// Collection of search results with metadata
+/// A single paginated search response.
 public struct SearchResults: Codable, Sendable {
     public let query: SearchQuery
     public var results: [SearchResult]  // var to allow source tagging
-    public let totalCount: Int       // Total matches (may be > results.count due to limit)
     public let searchTimeMs: Int     // How long the search took
     public let nextCursor: SearchPageCursor?
 
     public init(
         query: SearchQuery,
         results: [SearchResult],
-        totalCount: Int,
         searchTimeMs: Int,
         nextCursor: SearchPageCursor? = nil
     ) {
         self.query = query
         self.results = results
-        self.totalCount = totalCount
         self.searchTimeMs = searchTimeMs
         self.nextCursor = nextCursor
     }
 
     public var isEmpty: Bool { results.isEmpty }
-    public var hasMore: Bool { results.count < totalCount }
+    public var hasMore: Bool { nextCursor != nil }
 }
 
 // MARK: - Grouped Search Results

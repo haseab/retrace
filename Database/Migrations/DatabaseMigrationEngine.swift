@@ -1,6 +1,7 @@
 import Foundation
 import SQLCipher
 import Shared
+import Darwin
 
 public actor DatabaseMigrationEngine {
     private static let migrationDirectoryName = "Migration"
@@ -10,13 +11,39 @@ public actor DatabaseMigrationEngine {
     private let fileManager = FileManager.default
     private let defaultDatabasePath: String
     private let defaultStorageRootPath: String
+    private let appSupportRootPath: String
+
+    private let keyLoader: @Sendable (String, DatabaseKeyMaterialSource?) throws -> Data
+    private let beforeReplacingDatabase: @Sendable () throws -> Void
+    private let beforeRemovingArtifact: @Sendable (URL) throws -> Void
 
     public init(
         databasePath: String = AppPaths.databasePath,
         storageRootPath: String = AppPaths.expandedStorageRoot
     ) {
+        self.appSupportRootPath = AppPaths.expandedAppSupportRoot
+        self.keyLoader = { try DatabaseManager.loadDatabaseKeyFromKeychain(account: $0, source: $1) }
+        self.beforeReplacingDatabase = {}
+        self.beforeRemovingArtifact = { _ in }
         self.defaultDatabasePath = NSString(string: databasePath).expandingTildeInPath
         self.defaultStorageRootPath = NSString(string: storageRootPath).expandingTildeInPath
+    }
+
+    // Fault injection observes real filesystem operations; production always uses atomic rename.
+    init(databasePath: String, storageRootPath: String,
+         beforeReplacingDatabase: @escaping @Sendable () throws -> Void = {},
+         beforeRemovingArtifact: @escaping @Sendable (URL) throws -> Void = { _ in },
+         keyLoader: @escaping @Sendable (String, DatabaseKeyMaterialSource?) throws -> Data = { try DatabaseManager.loadDatabaseKeyFromKeychain(account: $0, source: $1) }) {
+        self.defaultDatabasePath = NSString(string: databasePath).expandingTildeInPath
+        self.defaultStorageRootPath = NSString(string: storageRootPath).expandingTildeInPath
+        self.appSupportRootPath = storageRootPath
+        self.keyLoader = keyLoader
+        self.beforeReplacingDatabase = beforeReplacingDatabase
+        self.beforeRemovingArtifact = beforeRemovingArtifact
+    }
+
+    private func loadKey(account: String, source: DatabaseKeyMaterialSource? = nil) throws -> Data {
+        try keyLoader(account, source)
     }
 
     public nonisolated static func jobFileURL(storageRootPath: String) -> URL {
@@ -149,7 +176,15 @@ public actor DatabaseMigrationEngine {
                 emit(job: job, progress: progress)
             }
         } catch {
-            job.phase = .failed
+            // Replacement is atomic and cleanup is idempotent. Keep those phases
+            // resumable so an interruption never discards the recovery context.
+            if job.phase == .swap {
+                // The app may reopen the original database and accept writes after
+                // failure. Rebuild from that live state instead of swapping a stale copy.
+                job.phase = .preflight
+            } else if job.phase != .cleanup {
+                job.phase = .failed
+            }
             job.lastError = error.localizedDescription
             job.lastMessage = "Failed: \(error.localizedDescription)"
             job.updatedAt = Date()
@@ -392,8 +427,8 @@ public actor DatabaseMigrationEngine {
         let backup = backupURL(for: job)
         if try swapAlreadyApplied(job: job, sourceURL: sourceURL, shadowB: shadowB) {
             job.lastMessage = "Detected prior swap completion; advancing to cleanup"
-            try? removeIfPresent(URL(fileURLWithPath: sourceURL.path + "-wal"))
-            try? removeIfPresent(URL(fileURLWithPath: sourceURL.path + "-shm"))
+            // This is the new live database. Its WAL may contain writes made
+            // after a previous attempt reopened the app; never delete it here.
             return
         }
 
@@ -415,7 +450,7 @@ public actor DatabaseMigrationEngine {
                 return nil
             }
 
-            let previousCanonicalKeyData = try? DatabaseManager.loadDatabaseKeyFromKeychain(
+            let previousCanonicalKeyData = try? loadKey(
                 account: AppPaths.keychainAccount,
                 source: keyMaterialSource
             )
@@ -423,7 +458,7 @@ public actor DatabaseMigrationEngine {
                 account: AppPaths.keychainAccount,
                 source: keyMaterialSource
             )
-            let keyData = try DatabaseManager.loadDatabaseKeyFromKeychain(
+            let keyData = try loadKey(
                 account: sourceAccount,
                 source: keyMaterialSource
             )
@@ -431,27 +466,25 @@ public actor DatabaseMigrationEngine {
             return (sourceAccount, keyMaterialSource, deleteCanonicalOnRollback, previousCanonicalKeyData)
         }()
 
-        if fileManager.fileExists(atPath: backup.path) {
-            try fileManager.removeItem(at: backup)
-        }
-
-        if fileManager.fileExists(atPath: sourceURL.path) {
-            try copyReplacing(sourceURL, backup)
-            try fileManager.removeItem(at: sourceURL)
-        }
-
         do {
-            try fileManager.moveItem(at: shadowB, to: sourceURL)
-        } catch {
-            if fileManager.fileExists(atPath: backup.path) {
-                try? copyReplacing(backup, sourceURL)
+            // Preflight checkpointed the old generation and all app connections
+            // are drained. Remove its sidecars before replacing the pathname.
+            try removeIfPresent(URL(fileURLWithPath: sourceURL.path + "-wal"))
+            try removeIfPresent(URL(fileURLWithPath: sourceURL.path + "-shm"))
+            if fileManager.fileExists(atPath: sourceURL.path) {
+                try copyReplacing(sourceURL, backup)
             }
+            try beforeReplacingDatabase()
+            // Both files are siblings. POSIX rename replaces the live pathname atomically:
+            // readers see either the original or the verified target, including on crash.
+            guard Darwin.rename(shadowB.path, sourceURL.path) == 0 else {
+                throw DatabaseError.connectionFailed(underlying: "Atomic database replacement failed (errno: \(errno))")
+            }
+        } catch {
+            // A failed rename leaves the original database in place.
             if let promotedKeyContext {
                 if let previousCanonicalKeyData = promotedKeyContext.previousCanonicalKeyData {
-                    try? DatabaseManager.saveDatabaseKeyToKeychain(
-                        previousCanonicalKeyData,
-                        account: AppPaths.keychainAccount
-                    )
+                    try? DatabaseManager.saveDatabaseKeyToKeychain(previousCanonicalKeyData, account: AppPaths.keychainAccount)
                 } else if promotedKeyContext.deleteCanonicalOnRollback {
                     DatabaseManager.deleteDatabaseKeyFromKeychain(account: AppPaths.keychainAccount)
                 }
@@ -459,17 +492,21 @@ public actor DatabaseMigrationEngine {
             throw error
         }
 
-        // Remove stale sidecars from old DB generation.
-        try? removeIfPresent(URL(fileURLWithPath: sourceURL.path + "-wal"))
-        try? removeIfPresent(URL(fileURLWithPath: sourceURL.path + "-shm"))
     }
 
     private func performCleanup(job: inout DatabaseMigrationJob) throws {
         job.lastMessage = "Cleaning migration artifacts"
 
-        try? removeIfPresent(shadowAURL(for: job))
-        try? removeIfPresent(shadowBURL(for: job))
-        try? removeIfPresent(backupURL(for: job))
+        // A successful encryption must not silently leave plaintext copies behind.
+        for artifact in [shadowAURL(for: job), shadowBURL(for: job), backupURL(for: job)] {
+            for suffix in ["", "-wal", "-shm"] {
+                let url = URL(fileURLWithPath: artifact.path + suffix)
+                if fileManager.fileExists(atPath: url.path) {
+                    try beforeRemovingArtifact(url)
+                    try removeIfPresent(url)
+                }
+            }
+        }
 
         switch job.kind {
         case .encrypt:
@@ -519,7 +556,7 @@ public actor DatabaseMigrationEngine {
 
         if !toEncrypted {
             let sourceAccount = job.keychainAccount ?? AppPaths.keychainAccount
-            let sourceKey = try DatabaseManager.loadDatabaseKeyFromKeychain(
+            let sourceKey = try loadKey(
                 account: sourceAccount,
                 source: job.keyMaterialSource
             )
@@ -528,7 +565,7 @@ public actor DatabaseMigrationEngine {
 
         let targetKey: Data?
         if toEncrypted {
-            targetKey = try DatabaseManager.loadDatabaseKeyFromKeychain(
+            targetKey = try loadKey(
                 account: job.keychainAccount ?? AppPaths.keychainAccount,
                 source: job.keyMaterialSource
             )
@@ -549,7 +586,9 @@ public actor DatabaseMigrationEngine {
         _ = try DatabaseIdentityStore.rollGeneration(
             at: targetPath,
             keychainAccount: targetKeychainAccount,
-            storageRootPath: job.storageRootPath
+            storageRootPath: job.storageRootPath,
+            appSupportRootPath: appSupportRootPath,
+            keyData: targetKey
         )
     }
 
@@ -569,7 +608,7 @@ public actor DatabaseMigrationEngine {
         let encryptionState = DatabaseManager.databaseFileEncryptionState(at: job.databasePath)
         if encryptionState.isEncrypted {
             let account = job.keychainAccount ?? AppPaths.keychainAccount
-            let keyData = try DatabaseManager.loadDatabaseKeyFromKeychain(
+            let keyData = try loadKey(
                 account: account,
                 source: job.keyMaterialSource
             )
@@ -608,7 +647,7 @@ public actor DatabaseMigrationEngine {
         let encryptionState = DatabaseManager.databaseFileEncryptionState(at: path)
         if encryptionState.isEncrypted {
             let account = keychainAccount ?? AppPaths.keychainAccount
-            let keyData = try DatabaseManager.loadDatabaseKeyFromKeychain(
+            let keyData = try loadKey(
                 account: account,
                 source: keyMaterialSource
             )
@@ -653,13 +692,11 @@ public actor DatabaseMigrationEngine {
                 return false
             }
 
-            let candidateAccounts = Array(Set([AppPaths.keychainAccount, job.keychainAccount].compactMap { $0 }))
-            let resolution = try? DatabaseManager.resolveDatabaseConnection(
-                at: sourceURL.path,
-                preferredEncrypted: true,
-                encryptedKeyAccounts: candidateAccounts
-            )
-            return resolution?.mode == .encrypted
+            for account in [job.keychainAccount, AppPaths.keychainAccount].compactMap({ $0 }) {
+                guard let key = try? loadKey(account: account, source: job.keyMaterialSource) else { continue }
+                if (try? DatabaseManager.verifyDatabaseAccess(at: sourceURL.path, keyData: key)) != nil { return true }
+            }
+            return false
 
         case .decrypt:
             return DatabaseManager.databaseFileEncryptionState(at: sourceURL.path) == .plaintext
@@ -698,7 +735,7 @@ public actor DatabaseMigrationEngine {
         do {
             if isEncrypted {
                 let account = keychainAccount ?? AppPaths.keychainAccount
-                let keyData = try DatabaseManager.loadDatabaseKeyFromKeychain(
+                let keyData = try loadKey(
                     account: account,
                     source: keyMaterialSource
                 )

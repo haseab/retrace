@@ -3,17 +3,26 @@ import Foundation
 /// Centralized app paths and identifiers
 /// Single source of truth for all path constants used across the app
 public enum AppPaths {
-    public static let settingsSuiteName = "io.retrace.app"
     public static let customRetraceVaultLocationDefaultsKey = "customRetraceDBLocation"
     public static let defaultRetraceVaultLocationDefaultsKey = "defaultRetraceVaultLocation"
     public static let vaultsDirectoryName = "Vaults"
     public static let vaultFolderPrefix = "vault-"
     private static let pendingDefaultVaultFolderName = "vault-pending"
 
+    /// Only the persistent bundled development identity uses the separate namespace.
+    public static let isDevelopment = Bundle.main.bundleIdentifier == "io.retrace.app.dev"
+    public static let settingsSuiteName = isDevelopment ? "io.retrace.app.dev" : "io.retrace.app"
+    public static let applicationSupportName = isDevelopment ? "Retrace Dev" : "Retrace"
+    public static let cacheDirectory: URL = {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return isDevelopment ? base.appendingPathComponent(settingsSuiteName, isDirectory: true) : base
+    }()
+
     // MARK: - Base Paths
 
     /// Fixed app-home path for app-global state (logs, caches, manifests, models).
-    public static let defaultAppSupportRoot = NSString(string: "~/Library/Application Support/Retrace").expandingTildeInPath
+    public static let defaultAppSupportRoot = NSString(string: "~/Library/Application Support/\(applicationSupportName)").expandingTildeInPath
 
     /// Default vault container directory under the fixed app-home path.
     public static let defaultVaultsRoot = "\(defaultAppSupportRoot)/\(vaultsDirectoryName)"
@@ -68,7 +77,7 @@ public enum AppPaths {
     /// Rewind/MemoryVault storage root (respects custom location if set)
     /// `customRewindDBLocation` stores a folder path. Legacy file-path values are normalized.
     public static var rewindStorageRoot: String {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         if let customLocation = defaults.string(forKey: "customRewindDBLocation") {
             let normalized = NSString(string: customLocation).expandingTildeInPath
             let fileManager = FileManager.default
@@ -135,7 +144,7 @@ public enum AppPaths {
     // MARK: - Keychain
 
     /// Keychain service identifier for database encryption
-    public static let keychainService = "com.retrace.database"
+    public static let keychainService = isDevelopment ? "com.retrace.database.dev" : "com.retrace.database"
 
     /// Keychain account for SQLCipher key
     public static let keychainAccount = "sqlcipher-key"
@@ -143,7 +152,7 @@ public enum AppPaths {
     // MARK: - Logging
 
     /// Log subsystem identifier
-    public static let logSubsystem = "io.retrace.app"
+    public static let logSubsystem = settingsSuiteName
 
     private static func resolveDefaultVaultPath() -> String {
         let defaults = UserDefaults(suiteName: settingsSuiteName) ?? .standard

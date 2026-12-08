@@ -5,10 +5,10 @@ import Shared
 /// Segment writer with write-ahead logging
 ///
 /// Features:
-/// - Writes raw frames to WAL before encoding (crash-safe)
+/// - Persists original pixels in a losslessly compressed WAL before encoding
 /// - Encoder writes frames incrementally to video file
 /// - WAL enables crash recovery - frames can be re-encoded from WAL on restart
-/// - Video file becomes readable only after finalize(), but WAL ensures no data loss
+/// - WAL supplies original pixels for OCR while video fragments are being flushed
 public actor IncrementalSegmentWriter: SegmentWriter {
     public let segmentID: VideoSegmentID
     public private(set) var frameCount: Int = 0
@@ -56,6 +56,21 @@ public actor IncrementalSegmentWriter: SegmentWriter {
         }
     }
 
+    public func persistFrameToWAL(_ frame: CapturedFrame) async throws -> Int {
+        guard !cancelled else {
+            throw StorageError.fileWriteFailed(path: fileURL.path, underlying: "Writer cancelled")
+        }
+        let writeStart = CFAbsoluteTimeGetCurrent()
+        if walSession == nil { walSession = try await walManager.createSession(videoID: segmentID) }
+        var session = walSession!
+        try await walManager.appendFrame(frame, to: &session)
+        // Keep the complete record visible to recovery even if flushing fails.
+        walSession = session
+        try await walManager.synchronizeSession(videoID: segmentID)
+        StorageHealthMonitor.shared.recordWriteLatency((CFAbsoluteTimeGetCurrent() - writeStart) * 1000)
+        return session.metadata.frameCount - 1
+    }
+
     public func appendFrame(_ frame: CapturedFrame) async throws {
         guard !cancelled else {
             throw StorageError.fileWriteFailed(path: fileURL.path, underlying: "Writer cancelled")
@@ -63,24 +78,16 @@ public actor IncrementalSegmentWriter: SegmentWriter {
 
         Log.verbose("[IncrementalWriter] appendFrame called: segmentID=\(segmentID.value), frameCount=\(frameCount), size=\(frame.width)x\(frame.height)", category: .storage)
 
-        // Track I/O latency for storage health monitoring
-        let writeStart = CFAbsoluteTimeGetCurrent()
-
-        // STEP 1: Write to WAL first (crash-safe persistence)
-        // This is the critical durability guarantee - frames are safe even if app crashes
-        if walSession == nil {
-            let session = try await walManager.createSession(videoID: segmentID)
-            walSession = session
+        // Capture ingress has already journaled receipt-bearing frames. Reuse
+        // that record, rather than appending the same screenshot a second time.
+        if let receipt = frame.journalReceipt {
+            guard receipt.segmentID == segmentID, receipt.frameIndex == frameCount,
+                  let session = walSession, session.metadata.frameCount > frameCount else {
+                throw StorageError.fileWriteFailed(path: fileURL.path, underlying: "Journal/encoder frame order mismatch")
+            }
+        } else {
+            _ = try await persistFrameToWAL(frame)
         }
-
-        var session = walSession!
-        try await walManager.appendFrame(frame, to: &session)
-        walSession = session
-
-        // Record write latency for health monitoring
-        let walLatencyMs = (CFAbsoluteTimeGetCurrent() - writeStart) * 1000
-        StorageHealthMonitor.shared.recordWriteLatency(walLatencyMs)
-
         // STEP 2: Initialize encoder on first frame
         if !encoderInitialized {
             frameWidth = frame.width
@@ -97,14 +104,24 @@ public actor IncrementalSegmentWriter: SegmentWriter {
         }
 
         // STEP 3: Encode frame to video
-        // AVAssetWriter writes data incrementally, but file won't be playable until finalize()
-        let pixelBuffer = try FrameConverter.createPixelBuffer(from: frame)
+        // AVAssetWriter makes the video readable incrementally as fragments flush.
+        let pixelBufferToken = await StorageVideoEncodingMemoryLedger.beginPixelBuffer(
+            width: frame.width,
+            height: frame.height
+        )
         // Use integer arithmetic to avoid floating point precision issues
         // At 30fps with timescale 600: each frame = 20 time units (600/30 = 20)
         // This ensures exact timestamps: frame 0 = 0, frame 1 = 20, frame 11 = 220, etc.
         let timestamp = CMTime(value: Int64(frameCount) * 20, timescale: 600)
 
-        try await encoder.encode(pixelBuffer: pixelBuffer, timestamp: timestamp)
+        do {
+            let pixelBuffer = try await encoder.makePixelBuffer(from: frame)
+            try await encoder.encode(pixelBuffer: pixelBuffer, timestamp: timestamp)
+            await StorageVideoEncodingMemoryLedger.endPixelBuffer(pixelBufferToken)
+        } catch {
+            await StorageVideoEncodingMemoryLedger.endPixelBuffer(pixelBufferToken)
+            throw error
+        }
 
         frameCount += 1
         lastFrameTime = frame.timestamp
@@ -125,8 +142,8 @@ public actor IncrementalSegmentWriter: SegmentWriter {
             try await encoder.finalize()
         }
 
-        // Clean up WAL - video is now complete and playable
-        if let session = walSession {
+        // Release the journal only after the entire persisted tail is encoded.
+        if let session = walSession, session.metadata.frameCount == frameCount {
             try await walManager.finalizeSession(session)
         }
 
@@ -155,8 +172,10 @@ public actor IncrementalSegmentWriter: SegmentWriter {
 
     private func cancelInternal(preserveWALForRecovery: Bool) async throws {
         cancelled = true
-        await encoder.reset()
-        try? FileManager.default.removeItem(at: fileURL)
+        await encoder.reset(preserveOutput: preserveWALForRecovery)
+        if !preserveWALForRecovery {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
 
         guard let session = walSession else {
             return

@@ -2,6 +2,38 @@ import XCTest
 @testable import Capture
 
 final class BrowserURLAppleScriptCoordinatorTests: XCTestCase {
+    func testMissingAutomationTargetIsRejectedWithoutRequestingPermission() {
+        XCTAssertFalse(BrowserURLExtractor.hasAutomationAuthorization(bundleID: "io.retrace.tests.nonexistent-browser"))
+    }
+
+    @MainActor
+    func testStrictAppleScriptWindowSelectionUsesUniqueMatchingTab() throws {
+        let cases = [
+            (#"return selectWindowURL({"News", "Weekly sync"}, {"https://example.com", "https://meet.google.com/abc-defg-hij"}, "Weekly sync")"#, "https://meet.google.com/abc-defg-hij"),
+            (#"return selectWindowURL({"Weekly sync", "Weekly sync"}, {"https://one.example", "https://two.example"}, "Weekly sync")"#, "__STRICT_TITLE_MISMATCH__"),
+            (#"return selectWindowURL({"Weekly sync", "Weekly sync"}, {"", "https://other.example"}, "Weekly sync")"#, "__STRICT_TITLE_MISMATCH__"),
+            (#"return selectWindowURL({"News"}, {"https://example.com"}, "Weekly sync")"#, "__STRICT_TITLE_MISMATCH__"),
+            (#"return selectWindowURL({missing value, "Weekly sync"}, {missing value, "https://meet.google.com/abc-defg-hij"}, "weekly sync")"#, "https://meet.google.com/abc-defg-hij")
+        ]
+        for (invocation, expected) in cases {
+            let script = try XCTUnwrap(NSAppleScript(source: BrowserURLExtractor.strictWindowURLSelectionHandler + "\n" + invocation))
+            var error: NSDictionary?
+            let result = script.executeAndReturnError(&error)
+            XCTAssertNil(error)
+            XCTAssertEqual(result.stringValue, expected)
+        }
+    }
+
+    func testStrictWindowSelectionRejectsMissingAndAmbiguousTitles() {
+        XCTAssertEqual(BrowserURLExtractor.matchingWindowIndex(
+            titles: ["News", "Meet - abc-defg-hij"], requestedTitle: "Meet - abc-defg-hij"
+        ), 1)
+        XCTAssertNil(BrowserURLExtractor.matchingWindowIndex(titles: ["News"], requestedTitle: "Weekly sync"))
+        XCTAssertNil(BrowserURLExtractor.matchingWindowIndex(titles: ["Meet", "Meet"], requestedTitle: "Meet"))
+        XCTAssertNil(BrowserURLExtractor.matchingWindowIndex(titles: ["News"], requestedTitle: nil))
+        XCTAssertEqual(BrowserURLExtractor.matchingWindowIndex(titles: ["Weekly sync - Safari"], requestedTitle: "Weekly sync"), 0)
+        XCTAssertNil(BrowserURLExtractor.matchingWindowIndex(titles: ["Weekly sync", "Weekly sync - Safari"], requestedTitle: "Weekly sync"))
+    }
 
     actor RunnerProbe {
         private var callCount = 0
@@ -46,6 +78,124 @@ final class BrowserURLAppleScriptCoordinatorTests: XCTestCase {
         func snapshot() -> (callCount: Int, timeouts: [TimeInterval], bootstrapFlags: [Bool]) {
             return (callCount, observedTimeouts, observedBootstrapFlags)
         }
+    }
+
+    private final class TestClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var now = Date()
+
+        func read() -> Date { lock.withLock { now } }
+        func advance(by seconds: TimeInterval) {
+            lock.withLock { now = now.addingTimeInterval(seconds) }
+        }
+    }
+
+    @MainActor
+    private static func runSelectionScript(_ source: String) -> BrowserURLAppleScriptResult {
+        let script = NSAppleScript(source: source)!
+        var error: NSDictionary?
+        let output = script.executeAndReturnError(&error).stringValue
+        XCTAssertNil(error)
+        return BrowserURLAppleScriptResult(output: output, completedWithoutTimeout: true)
+    }
+
+    func testUnresolvedWindowLookupSkipsRepeatedAppleScriptLaunches() async {
+        let scripts = [
+            #"return """#,
+            #"return "   ""#,
+            BrowserURLExtractor.strictWindowURLSelectionHandler + "\n" +
+                #"return selectWindowURL({"New Tab", "New Tab"}, {"https://one.example", "https://two.example"}, "New Tab")"#
+        ]
+        for source in scripts {
+            let coordinator = BrowserURLAppleScriptCoordinator(runner: { source, _, _, _, _, _ in
+                await Self.runSelectionScript(source)
+            })
+            let first = await coordinator.execute(
+                source: source, browserBundleID: "com.google.Chrome", pid: 123,
+                windowCacheKey: "New Tab",
+                outputValidator: { $0.hasPrefix("https://") }
+            )
+            XCTAssertFalse(first.skippedByCooldown)
+            for _ in 0..<5 {
+                let retry = await coordinator.execute(
+                    source: source, browserBundleID: "com.google.Chrome", pid: 123,
+                    windowCacheKey: "  NEW TAB  ",
+                    outputValidator: { $0.hasPrefix("https://") }
+                )
+                XCTAssertTrue(retry.skippedByCooldown)
+                XCTAssertNil(retry.output)
+            }
+            let stats = await coordinator.benchmarkSnapshot()
+            XCTAssertEqual(stats.subprocessLaunches, 1)
+            XCTAssertEqual(stats.cooldownSkips, 5)
+        }
+    }
+
+    func testUnresolvedLookupDoesNotSuppressChangedWindowOrOtherFallback() async {
+        let coordinator = BrowserURLAppleScriptCoordinator(runner: { source, _, _, _, _, _ in
+            await Self.runSelectionScript(source)
+        })
+        _ = await coordinator.execute(
+            source: #"return """#, browserBundleID: "com.google.Chrome", pid: 123,
+            windowCacheKey: "Window A", scriptLabel: "first-method"
+        )
+        let lookups: [(String, pid_t, String, String)] = [
+            ("com.google.Chrome", 123, "Window B", "first-method"),
+            ("com.google.Chrome", 456, "Window A", "first-method"),
+            ("com.brave.Browser", 123, "Window A", "first-method"),
+            ("com.google.Chrome", 123, "Window A", "second-method")
+        ]
+        for (bundleID, pid, title, method) in lookups {
+            let result = await coordinator.execute(
+                source: #"return "https://example.com/recovered""#,
+                browserBundleID: bundleID, pid: pid,
+                windowCacheKey: title, scriptLabel: method
+            )
+            XCTAssertFalse(result.skippedByCooldown)
+            XCTAssertFalse(result.returnedFromCache)
+            XCTAssertEqual(result.output, "https://example.com/recovered")
+        }
+        let stats = await coordinator.benchmarkSnapshot()
+        XCTAssertEqual(stats.subprocessLaunches, 5)
+    }
+
+    func testUnresolvedLookupRetriesAfterCooldownAndCachesRecoveredURL() async {
+        let clock = TestClock()
+        let coordinator = BrowserURLAppleScriptCoordinator(
+            benchmarkLogIntervalSeconds: 3600,
+            clock: { clock.read() },
+            runner: { source, _, _, _, _, _ in
+                let result = await Self.runSelectionScript(source)
+                if result.output?.isEmpty == true {
+                    clock.advance(by: 45)
+                }
+                return result
+            }
+        )
+        _ = await coordinator.execute(
+            source: #"return """#, browserBundleID: "com.google.Chrome", pid: 123,
+            windowCacheKey: "Window A"
+        )
+        let skipped = await coordinator.execute(
+            source: #"return "https://example.com/recovered""#,
+            browserBundleID: "com.google.Chrome", pid: 123, windowCacheKey: "Window A"
+        )
+        XCTAssertTrue(skipped.skippedByCooldown)
+        clock.advance(by: 31)
+        let recovered = await coordinator.execute(
+            source: #"return "https://example.com/recovered""#,
+            browserBundleID: "com.google.Chrome", pid: 123, windowCacheKey: "Window A"
+        )
+        XCTAssertEqual(recovered.output, "https://example.com/recovered")
+        XCTAssertFalse(recovered.skippedByCooldown)
+        let cached = await coordinator.execute(
+            source: #"return "https://example.com/recovered""#,
+            browserBundleID: "com.google.Chrome", pid: 123, windowCacheKey: "Window A"
+        )
+        XCTAssertTrue(cached.returnedFromCache)
+        XCTAssertEqual(cached.output, recovered.output)
+        let stats = await coordinator.benchmarkSnapshot()
+        XCTAssertEqual(stats.subprocessLaunches, 2)
     }
 
     func testTimeoutEntersCooldownAndSkipsImmediateRelaunch() async {
@@ -121,12 +271,14 @@ final class BrowserURLAppleScriptCoordinatorTests: XCTestCase {
         _ = await coordinator.execute(
             source: "tell application \"Arc\" to return \"\"",
             browserBundleID: "company.thebrowser.Browser",
-            pid: 555
+            pid: 555,
+            windowCacheKey: "Window A"
         )
         _ = await coordinator.execute(
             source: "tell application \"Arc\" to return \"\"",
             browserBundleID: "company.thebrowser.Browser",
-            pid: 555
+            pid: 555,
+            windowCacheKey: "Window B"
         )
 
         let snapshot = await probe.snapshot()
@@ -215,8 +367,10 @@ final class BrowserURLAppleScriptCoordinatorTests: XCTestCase {
 
     func testCacheTTLOverrideKeepsCachedResultBeyondDefaultTTL() async {
         let probe = RunnerProbe()
+        let clock = TestClock()
         let coordinator = BrowserURLAppleScriptCoordinator(
             cacheTTLSeconds: 0.02,
+            clock: { clock.read() },
             runner: { _, _, _, timeoutSeconds, isBootstrapTimeout, _ in
                 await probe.recordCall(timeoutSeconds: timeoutSeconds, isBootstrapTimeout: isBootstrapTimeout)
                 return BrowserURLAppleScriptResult(
@@ -236,7 +390,7 @@ final class BrowserURLAppleScriptCoordinatorTests: XCTestCase {
         XCTAssertEqual(first.output, "https://example.com/ttl-test")
         XCTAssertFalse(first.returnedFromCache)
 
-        try? await Task.sleep(for: .milliseconds(80), clock: .continuous)
+        clock.advance(by: 0.08)
 
         let second = await coordinator.execute(
             source: "tell application \"Arc\" to return \"https://example.com/ttl-test\"",
@@ -246,6 +400,47 @@ final class BrowserURLAppleScriptCoordinatorTests: XCTestCase {
             cacheTTLOverrideSeconds: 0.2
         )
         XCTAssertEqual(second.output, "https://example.com/ttl-test")
+        XCTAssertTrue(second.returnedFromCache)
+
+        let snapshot = await probe.snapshot()
+        XCTAssertEqual(snapshot.callCount, 1)
+    }
+
+    func testCacheTTLOverrideSurvivesCleanupBeyondDefaultTTL() async {
+        let probe = RunnerProbe()
+        let clock = TestClock()
+        let coordinator = BrowserURLAppleScriptCoordinator(
+            cacheTTLSeconds: 0.02,
+            clock: { clock.read() },
+            runner: { _, _, _, timeoutSeconds, isBootstrapTimeout, _ in
+                await probe.recordCall(timeoutSeconds: timeoutSeconds, isBootstrapTimeout: isBootstrapTimeout)
+                return BrowserURLAppleScriptResult(
+                    output: "https://example.com/ttl-prune-test",
+                    completedWithoutTimeout: true
+                )
+            }
+        )
+
+        let first = await coordinator.execute(
+            source: "tell application \"Arc\" to return \"https://example.com/ttl-prune-test\"",
+            browserBundleID: "company.thebrowser.Browser",
+            pid: 1990,
+            scriptLabel: "ttl-prune-1",
+            cacheTTLOverrideSeconds: 0.2
+        )
+        XCTAssertEqual(first.output, "https://example.com/ttl-prune-test")
+        XCTAssertFalse(first.returnedFromCache)
+
+        clock.advance(by: 0.08)
+
+        let second = await coordinator.execute(
+            source: "tell application \"Arc\" to return \"https://example.com/ttl-prune-test\"",
+            browserBundleID: "company.thebrowser.Browser",
+            pid: 1990,
+            scriptLabel: "ttl-prune-2",
+            cacheTTLOverrideSeconds: 0.2
+        )
+        XCTAssertEqual(second.output, "https://example.com/ttl-prune-test")
         XCTAssertTrue(second.returnedFromCache)
 
         let snapshot = await probe.snapshot()
@@ -284,6 +479,92 @@ final class BrowserURLAppleScriptCoordinatorTests: XCTestCase {
         )
         XCTAssertEqual(second.output, "https://example.com/window-sensitive")
         XCTAssertFalse(second.returnedFromCache)
+
+        let snapshot = await probe.snapshot()
+        XCTAssertEqual(snapshot.callCount, 2)
+    }
+
+    func testExpiredCacheEntryRerunsAfterTTL() async {
+        let probe = RunnerProbe()
+        let coordinator = BrowserURLAppleScriptCoordinator(
+            cacheTTLSeconds: 0.02,
+            runner: { _, _, _, timeoutSeconds, isBootstrapTimeout, _ in
+                await probe.recordCall(timeoutSeconds: timeoutSeconds, isBootstrapTimeout: isBootstrapTimeout)
+                return BrowserURLAppleScriptResult(
+                    output: "https://example.com/ttl-expiry",
+                    completedWithoutTimeout: true
+                )
+            }
+        )
+
+        let first = await coordinator.execute(
+            source: "tell application \"Arc\" to return \"https://example.com/ttl-expiry\"",
+            browserBundleID: "company.thebrowser.Browser",
+            pid: 1001
+        )
+        XCTAssertFalse(first.returnedFromCache)
+
+        try? await Task.sleep(for: .milliseconds(40), clock: .continuous)
+
+        let second = await coordinator.execute(
+            source: "tell application \"Arc\" to return \"https://example.com/ttl-expiry\"",
+            browserBundleID: "company.thebrowser.Browser",
+            pid: 1001
+        )
+        XCTAssertFalse(second.returnedFromCache)
+
+        let snapshot = await probe.snapshot()
+        XCTAssertEqual(snapshot.callCount, 2)
+    }
+
+    func testExpiredCooldownAllowsRetry() async {
+        let probe = RunnerProbe()
+        actor TimeoutState {
+            private var attempt = 0
+
+            func nextResult() -> BrowserURLAppleScriptResult {
+                attempt += 1
+                if attempt == 1 {
+                    return BrowserURLAppleScriptResult(didTimeOut: true)
+                }
+                return BrowserURLAppleScriptResult(
+                    output: "https://example.com/retry",
+                    completedWithoutTimeout: true
+                )
+            }
+        }
+        let state = TimeoutState()
+        let coordinator = BrowserURLAppleScriptCoordinator(
+            timeoutBaseBackoffSeconds: 0.02,
+            runner: { _, _, _, timeoutSeconds, isBootstrapTimeout, _ in
+                await probe.recordCall(timeoutSeconds: timeoutSeconds, isBootstrapTimeout: isBootstrapTimeout)
+                return await state.nextResult()
+            }
+        )
+
+        let first = await coordinator.execute(
+            source: "tell application \"Arc\" to return \"https://example.com/retry\"",
+            browserBundleID: "company.thebrowser.Browser",
+            pid: 2001
+        )
+        XCTAssertTrue(first.didTimeOut)
+
+        let immediateRetry = await coordinator.execute(
+            source: "tell application \"Arc\" to return \"https://example.com/retry\"",
+            browserBundleID: "company.thebrowser.Browser",
+            pid: 2001
+        )
+        XCTAssertTrue(immediateRetry.skippedByCooldown)
+
+        try? await Task.sleep(for: .milliseconds(40), clock: .continuous)
+
+        let retried = await coordinator.execute(
+            source: "tell application \"Arc\" to return \"https://example.com/retry\"",
+            browserBundleID: "company.thebrowser.Browser",
+            pid: 2001
+        )
+        XCTAssertEqual(retried.output, "https://example.com/retry")
+        XCTAssertFalse(retried.skippedByCooldown)
 
         let snapshot = await probe.snapshot()
         XCTAssertEqual(snapshot.callCount, 2)
@@ -380,6 +661,35 @@ final class BrowserURLAppleScriptCoordinatorTests: XCTestCase {
                 for: "com.vivaldi.Vivaldi"
             ),
             "https://www.youtube.com/watch?v=abc123"
+        )
+    }
+
+    func testNormalizedWindowTitleForWindowMatchCollapsesWhitespace() {
+        XCTAssertEqual(
+            BrowserURLExtractor.normalizedWindowTitleForWindowMatch("  Meet   -   abc-defg-hij \n "),
+            "Meet - abc-defg-hij"
+        )
+        XCTAssertNil(BrowserURLExtractor.normalizedWindowTitleForWindowMatch("   "))
+    }
+
+    func testChromiumWindowTitleMatchesRequestedWindowAllowsBrowserSuffixForm() {
+        XCTAssertTrue(
+            BrowserURLExtractor.chromiumWindowTitleMatchesRequestedWindow(
+                windowTitle: "Daily Standup",
+                requestedWindowCacheKey: "Google Meet - Daily Standup"
+            )
+        )
+        XCTAssertTrue(
+            BrowserURLExtractor.chromiumWindowTitleMatchesRequestedWindow(
+                windowTitle: "Meet - abc-defg-hij",
+                requestedWindowCacheKey: "Meet - abc-defg-hij"
+            )
+        )
+        XCTAssertFalse(
+            BrowserURLExtractor.chromiumWindowTitleMatchesRequestedWindow(
+                windowTitle: "Meet - abc-defg-hij",
+                requestedWindowCacheKey: "Meet - xyz-qrst-uvw"
+            )
         )
     }
 }

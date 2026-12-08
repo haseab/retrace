@@ -4,6 +4,15 @@ import Shared
 import App
 
 final class HyperlinkResolutionTests: XCTestCase {
+    func testCapturedLinksAllowOnlyWebURLsWithHosts() {
+        for value in ["https://example.com/a?q=1", "HTTP://example.com", "https://例え.jp/docs"] {
+            XCTAssertNotNil(CapturedURLPolicy.webURL(value))
+        }
+        for value in ["file:///tmp/a", "javascript:alert(1)", "data:text/html,test", "retrace://open", "mailto:a@example.com", "https:missing-host", "/relative", "https://"] {
+            XCTAssertNil(CapturedURLPolicy.webURL(value))
+        }
+    }
+
     @MainActor
     func testResolveStoredHyperlinkURLKeepsAbsoluteURLs() {
         XCTAssertEqual(
@@ -164,25 +173,95 @@ final class HyperlinkResolutionTests: XCTestCase {
     }
 
     @MainActor
-    func testAppendingSmartTextFragmentAddsDirectiveWhenNoFragmentExists() {
-        XCTAssertEqual(
-            SimpleTimelineViewModel.appendingSmartTextFragment(
-                to: "https://example.com/article?id=1",
-                directive: ":~:text=hello%20world"
-            ),
-            "https://example.com/article?id=1#:~:text=hello%20world"
+    func testResolveYouTubeOCRMatchFindsShiftedMetadataColumnOnWideLayouts() throws {
+        let match = try XCTUnwrap(
+            SimpleTimelineViewModel.resolveYouTubeOCRMatch(
+                windowName: "Why This Layout Breaks OCR - YouTube",
+                nodes: [
+                    makeYouTubeOCRNode(
+                        id: 1,
+                        text: "Why This Layout Breaks OCR",
+                        x: 0.22,
+                        y: 0.18,
+                        width: 0.18,
+                        height: 0.038
+                    ),
+                    makeYouTubeOCRNode(
+                        id: 2,
+                        text: "Veritasium",
+                        x: 0.43,
+                        y: 0.27,
+                        width: 0.11,
+                        height: 0.028
+                    ),
+                    makeYouTubeOCRNode(
+                        id: 3,
+                        text: "17.3M subscribers",
+                        x: 0.43,
+                        y: 0.31,
+                        width: 0.15,
+                        height: 0.026
+                    ),
+                    makeYouTubeOCRNode(
+                        id: 4,
+                        text: "Up next",
+                        x: 0.74,
+                        y: 0.27,
+                        width: 0.10,
+                        height: 0.028
+                    )
+                ]
+            )
         )
+
+        XCTAssertEqual(match.titleText, "Why This Layout Breaks OCR")
+        XCTAssertEqual(match.channelText, "Veritasium")
     }
 
     @MainActor
-    func testAppendingSmartTextFragmentPreservesExistingFragmentAnchor() {
-        XCTAssertEqual(
-            SimpleTimelineViewModel.appendingSmartTextFragment(
-                to: "https://example.com/article#section-2",
-                directive: ":~:text=hello%20world"
-            ),
-            "https://example.com/article#section-2:~:text=hello%20world"
+    func testResolveYouTubeOCRMatchIgnoresGenericUiLabelsWhenSubscriberLineIsMissing() throws {
+        let match = try XCTUnwrap(
+            SimpleTimelineViewModel.resolveYouTubeOCRMatch(
+                windowName: "Building For Multiple Displays - YouTube",
+                nodes: [
+                    makeYouTubeOCRNode(
+                        id: 1,
+                        text: "Building For Multiple Displays",
+                        x: 0.21,
+                        y: 0.17,
+                        width: 0.20,
+                        height: 0.04
+                    ),
+                    makeYouTubeOCRNode(
+                        id: 2,
+                        text: "More",
+                        x: 0.40,
+                        y: 0.27,
+                        width: 0.05,
+                        height: 0.024
+                    ),
+                    makeYouTubeOCRNode(
+                        id: 3,
+                        text: "Practical Engineering",
+                        x: 0.43,
+                        y: 0.28,
+                        width: 0.16,
+                        height: 0.03
+                    ),
+                    makeYouTubeOCRNode(
+                        id: 4,
+                        text: "Autoplay",
+                        x: 0.68,
+                        y: 0.28,
+                        width: 0.09,
+                        height: 0.028
+                    )
+                ]
+            )
         )
+
+        XCTAssertEqual(match.titleText, "Building For Multiple Displays")
+        XCTAssertEqual(match.channelText, "Practical Engineering")
     }
 
     @MainActor
@@ -281,4 +360,24 @@ final class HyperlinkResolutionTests: XCTestCase {
             .none
         )
     }
+
+}
+
+private func makeYouTubeOCRNode(
+    id: Int,
+    text: String,
+    x: CGFloat,
+    y: CGFloat,
+    width: CGFloat,
+    height: CGFloat
+) -> OCRNodeWithText {
+    OCRNodeWithText(
+        id: id,
+        frameId: 1,
+        x: x,
+        y: y,
+        width: width,
+        height: height,
+        text: text
+    )
 }

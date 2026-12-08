@@ -52,7 +52,7 @@ public struct MasterKeyCreationResult: Sendable {
     }
 }
 
-public enum MasterKeyManagerError: LocalizedError, Sendable {
+public enum MasterKeyManagerError: LocalizedError, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     case invalidKeyLength(Int)
     case invalidRecoveryPhraseWordCount(Int)
     case invalidRecoveryPhraseWord(String)
@@ -67,14 +67,17 @@ public enum MasterKeyManagerError: LocalizedError, Sendable {
     case accessCreateFailed(OSStatus)
     case conflictingICloudKey
 
+    public var description: String { errorDescription ?? "Master key operation failed" }
+    public var debugDescription: String { description }
+
     public var errorDescription: String? {
         switch self {
         case .invalidKeyLength(let length):
             return "Expected a 32-byte master key, got \(length) bytes."
         case .invalidRecoveryPhraseWordCount(let count):
             return "Expected a 22-word recovery phrase, got \(count) words."
-        case .invalidRecoveryPhraseWord(let word):
-            return "The recovery phrase contains an unknown word: \(word)."
+        case .invalidRecoveryPhraseWord:
+            return "The recovery phrase contains an unrecognized word."
         case .invalidRecoveryPhraseChecksum:
             return "The recovery phrase checksum does not match."
         case .invalidProtectedSettingsPayload:
@@ -100,9 +103,9 @@ public enum MasterKeyManagerError: LocalizedError, Sendable {
 }
 
 public enum MasterKeyManager {
-    public static let settingsSuiteName = "io.retrace.app"
-    public static let keychainService = "io.retrace.app.masterkey.v2"
-    public static let legacyKeychainService = "io.retrace.app.masterkey"
+    public static let settingsSuiteName = AppPaths.settingsSuiteName
+    public static let keychainService = "\(AppPaths.settingsSuiteName).masterkey.v2"
+    public static let legacyKeychainService = "\(AppPaths.settingsSuiteName).masterkey"
     public static let keychainAccount = "master-key"
     public static let createdAtDefaultsKey = "masterKeyCreatedAtMs"
     public static let lastShownRecoveryDefaultsKey = "masterKeyRecoveryShownAtMs"
@@ -231,6 +234,8 @@ public enum MasterKeyManager {
             )
         }
 
+        try verifyStoredMasterKey(expected: masterKeyData, account: keychainAccount)
+
         if keychainAccount == self.keychainAccount {
             let createdAtMs = Int64(Date().timeIntervalSince1970 * 1_000)
             defaults.set(createdAtMs, forKey: createdAtDefaultsKey)
@@ -243,6 +248,17 @@ public enum MasterKeyManager {
             recoveryPhrase: recoveryPhrase(for: masterKeyData),
             storagePolicy: resolvedStoragePolicy
         )
+    }
+
+    static func verifyStoredMasterKey(
+        expected: Data,
+        account: String,
+        copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemCopyMatching
+    ) throws {
+        guard let saved = try loadMasterKey(service: keychainService, account: account, synchronizable: true, copyMatching: copyMatching) else {
+            throw MasterKeyManagerError.keychainStoreFailed(errSecItemNotFound)
+        }
+        guard saved == expected else { throw MasterKeyManagerError.conflictingICloudKey }
     }
 
     public static func createMasterKeyIfNeededAsync(

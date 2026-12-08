@@ -1,5 +1,7 @@
 import Foundation
 import ApplicationServices
+import Darwin
+import Carbon
 import Shared
 
 // MARK: - AppleScript Coordination
@@ -79,7 +81,12 @@ actor BrowserURLAppleScriptCoordinator {
 
     private struct CacheEntry: Sendable {
         let url: String
-        let timestamp: Date
+        let expiresAt: Date
+    }
+
+    private struct UnresolvedLookupKey: Hashable, Sendable {
+        let window: BrowserURLAppleScriptKey
+        let scriptLabel: String
     }
 
     private struct BackoffState: Sendable {
@@ -106,9 +113,11 @@ actor BrowserURLAppleScriptCoordinator {
     }
 
     private let runner: Runner
+    private let clock: @Sendable () -> Date
     private let bootstrapTimeoutSeconds: TimeInterval
     private let normalTimeoutSeconds: TimeInterval
     private let cacheTTLSeconds: TimeInterval
+    private let unresolvedLookupCooldownSeconds: TimeInterval
     private let timeoutBaseBackoffSeconds: TimeInterval
     private let deniedBaseBackoffSeconds: TimeInterval
     private let syntaxBaseBackoffSeconds: TimeInterval
@@ -121,12 +130,14 @@ actor BrowserURLAppleScriptCoordinator {
     private var inFlight: [BrowserURLAppleScriptKey: Task<BrowserURLAppleScriptResult, Never>] = [:]
     private var cache: [BrowserURLAppleScriptKey: CacheEntry] = [:]
     private var backoffByKey: [BrowserURLAppleScriptKey: BackoffState] = [:]
+    private var unresolvedLookups: [UnresolvedLookupKey: Date] = [:]
     private var benchmark = BenchmarkCounters()
 
     init(
         bootstrapTimeoutSeconds: TimeInterval = 45.0,
         normalTimeoutSeconds: TimeInterval = 2.0,
         cacheTTLSeconds: TimeInterval = 3.0,
+        unresolvedLookupCooldownSeconds: TimeInterval = 30.0,
         timeoutBaseBackoffSeconds: TimeInterval = 2.0,
         deniedBaseBackoffSeconds: TimeInterval = 15.0,
         syntaxBaseBackoffSeconds: TimeInterval = 15.0,
@@ -134,11 +145,13 @@ actor BrowserURLAppleScriptCoordinator {
         maxDeniedBackoffSeconds: TimeInterval = 120.0,
         maxSyntaxBackoffSeconds: TimeInterval = 300.0,
         benchmarkLogIntervalSeconds: TimeInterval = 30.0,
+        clock: @escaping @Sendable () -> Date = { Date() },
         runner: @escaping Runner
     ) {
         self.bootstrapTimeoutSeconds = bootstrapTimeoutSeconds
         self.normalTimeoutSeconds = normalTimeoutSeconds
         self.cacheTTLSeconds = cacheTTLSeconds
+        self.unresolvedLookupCooldownSeconds = unresolvedLookupCooldownSeconds
         self.timeoutBaseBackoffSeconds = timeoutBaseBackoffSeconds
         self.deniedBaseBackoffSeconds = deniedBaseBackoffSeconds
         self.syntaxBaseBackoffSeconds = syntaxBaseBackoffSeconds
@@ -147,6 +160,7 @@ actor BrowserURLAppleScriptCoordinator {
         self.maxSyntaxBackoffSeconds = maxSyntaxBackoffSeconds
         self.benchmarkLogIntervalSeconds = benchmarkLogIntervalSeconds
         self.runner = runner
+        self.clock = clock
     }
 
     func execute(
@@ -166,9 +180,11 @@ actor BrowserURLAppleScriptCoordinator {
             pid: pid,
             windowIdentity: normalizedWindowIdentity
         )
-        let now = Date()
+        let unresolvedKey = UnresolvedLookupKey(window: key, scriptLabel: scriptLabel)
+        let now = clock()
         maybeEmitBenchmarkLogIfNeeded(now: now)
         benchmark.attempts += 1
+        pruneExpiredEntries(now: now)
         let effectiveCacheTTL = max(0, cacheTTLOverrideSeconds ?? cacheTTLSeconds)
 
         if let task = inFlight[key] {
@@ -176,25 +192,21 @@ actor BrowserURLAppleScriptCoordinator {
             return await task.value
         }
 
-        if let cached = cache[key] {
-            let ageSeconds = now.timeIntervalSince(cached.timestamp)
-            if ageSeconds <= effectiveCacheTTL {
-                if cacheTTLOverrideSeconds != nil {
-                    Log.debug(
-                        "[AppleScript] [\(browserBundleID):\(pid)] [\(scriptLabel)] cache hit age=\(String(format: "%.2f", ageSeconds))s ttl=\(String(format: "%.2f", effectiveCacheTTL))s windowKey=\(normalizedWindowIdentity.isEmpty ? "<empty>" : normalizedWindowIdentity)",
-                        category: .capture
-                    )
-                }
-                benchmark.cacheHits += 1
-                return BrowserURLAppleScriptResult(
-                    output: cached.url,
-                    completedWithoutTimeout: true,
-                    returnedFromCache: true
-                )
-            }
+        if let cached = cache[key], cached.expiresAt > now {
+            benchmark.cacheHits += 1
+            return BrowserURLAppleScriptResult(
+                output: cached.url,
+                completedWithoutTimeout: true,
+                returnedFromCache: true
+            )
         }
 
         if let nextAllowedAt = backoffByKey[key]?.nextAllowedAt, nextAllowedAt > now {
+            benchmark.cooldownSkips += 1
+            return BrowserURLAppleScriptResult(skippedByCooldown: true)
+        }
+
+        if let expiresAt = unresolvedLookups[unresolvedKey], expiresAt > now {
             benchmark.cooldownSkips += 1
             return BrowserURLAppleScriptResult(skippedByCooldown: true)
         }
@@ -230,8 +242,12 @@ actor BrowserURLAppleScriptCoordinator {
            !rawOutput.isEmpty,
            outputValidator(rawOutput) {
             benchmark.successes += 1
-            cache[key] = CacheEntry(url: rawOutput, timestamp: Date())
+            cache[key] = CacheEntry(
+                url: rawOutput,
+                expiresAt: now.addingTimeInterval(effectiveCacheTTL)
+            )
             backoffByKey.removeValue(forKey: key)
+            unresolvedLookups.removeValue(forKey: unresolvedKey)
             return BrowserURLAppleScriptResult(
                 output: rawOutput,
                 didTimeOut: result.didTimeOut,
@@ -290,8 +306,12 @@ actor BrowserURLAppleScriptCoordinator {
                 )
                 backoff.nextAllowedAt = now.addingTimeInterval(delay)
             }
-
             backoffByKey[key] = backoff
+        } else if !result.skippedByCooldown {
+            // Empty and rejected output (including strict title mismatches) is a
+            // failed lookup too. Keep each method independent so another fallback
+            // can still succeed, and start the cooldown after the script returns.
+            unresolvedLookups[unresolvedKey] = clock().addingTimeInterval(unresolvedLookupCooldownSeconds)
         }
 
         return result
@@ -346,6 +366,17 @@ actor BrowserURLAppleScriptCoordinator {
         }
 
         benchmark = BenchmarkCounters(periodStart: now)
+    }
+
+    private func pruneExpiredEntries(now: Date) {
+        unresolvedLookups = unresolvedLookups.filter { $0.value > now }
+        cache = cache.filter { _, entry in
+            entry.expiresAt > now
+        }
+        backoffByKey = backoffByKey.filter { _, state in
+            guard let nextAllowedAt = state.nextAllowedAt else { return false }
+            return nextAllowedAt > now
+        }
     }
 }
 
@@ -440,6 +471,16 @@ struct BrowserURLExtractor: Sendable {
         "ai.perplexity.comet",
         "company.thebrowser.dia",
         "com.openai.chat",
+        "com.nicklockwood.Thorium",
+    ]
+    private static let chromiumWindowTitleAppleScriptBundleIDs: Set<String> = [
+        "com.google.Chrome",
+        "com.google.Chrome.canary",
+        "com.microsoft.edgemac",
+        "com.brave.Browser",
+        "com.vivaldi.Vivaldi",
+        "com.operasoftware.Opera",
+        "org.chromium.Chromium",
         "com.nicklockwood.Thorium",
     ]
     private static let appleScriptCoordinator = BrowserURLAppleScriptCoordinator(
@@ -542,6 +583,56 @@ struct BrowserURLExtractor: Sendable {
     /// 1. Browser-specific method (AX attributes or AppleScript)
     /// 2. Generic AXWebArea → AXURL traversal
     /// 3. Address bar text field search
+    /// Window-scoped capture must never borrow the focused window's URL.
+    static func getURLForWindow(bundleID: String, pid: pid_t, windowCacheKey: String?,
+                                performance: CapturePerformanceFrame? = nil) async -> String? {
+        guard isBrowser(bundleID), !firefoxBundleIDs.contains(bundleID),
+              normalizedWindowTitleForWindowMatch(windowCacheKey) != nil else { return nil }
+        let accessibilityStart = CapturePerformanceFrame.now()
+        let window = matchingAXWindow(pid: pid, requestedTitle: windowCacheKey)
+        let candidate = window.flatMap {
+            getAXURLString($0, kAXDocumentAttribute)
+                ?? findURLInWebArea($0)
+                ?? findURLInElement($0, depth: 0, maxDepth: 8)
+        }
+        performance?.record(.urlAccessibility, since: accessibilityStart)
+        if let url = sanitizedBrowserURLCandidate(candidate, for: bundleID) { return url }
+        let fallbackStart = CapturePerformanceFrame.now()
+        defer { performance?.record(.urlFallback, since: fallbackStart) }
+        if isChromiumAppShim(bundleID) {
+            return await getWebAppURLViaAppleScript(bundleID: bundleID, pid: pid, windowCacheKey: windowCacheKey)
+        }
+        return await getChromiumURLViaWindowTitleAppleScript(
+            bundleID: bundleID, pid: pid, windowCacheKey: windowCacheKey
+        )
+    }
+
+    private static func canonicalTitle(_ value: String?) -> String? {
+        guard let normalized = normalizedWindowTitleForWindowMatch(value) else { return nil }
+        return normalized.lowercased().replacingOccurrences(
+            of: #"^(?:google chrome|safari|microsoft edge|brave|arc|vivaldi|opera|chromium) [—–-] | [—–-] (?:google chrome|safari|microsoft edge|brave|arc|vivaldi|opera|chromium)$"#,
+            with: "", options: .regularExpression
+        )
+    }
+
+    static func matchingWindowIndex(titles: [String?], requestedTitle: String?) -> Int? {
+        guard let requested = canonicalTitle(requestedTitle) else { return nil }
+        let matches = titles.indices.filter { canonicalTitle(titles[$0]) == requested }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    static func matchingAXWindow(pid: pid_t, requestedTitle: String?) -> AXUIElement? {
+        guard normalizedWindowTitleForWindowMatch(requestedTitle) != nil else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.02)
+        enableAccessibilityIfNeeded(app)
+        guard let windows: [AXUIElement] = getAXAttribute(app, kAXWindowsAttribute) else { return nil }
+        let titles: [String?] = windows.map { getAXAttribute($0, kAXTitleAttribute) }
+        guard let index = matchingWindowIndex(titles: titles, requestedTitle: requestedTitle) else { return nil }
+        AXUIElementSetMessagingTimeout(windows[index], 0.02)
+        return windows[index]
+    }
+
     static func getURL(bundleID: String, pid: pid_t, windowCacheKey: String? = nil) async -> String? {
         if bundleID == "com.apple.finder" {
             return await getFinderTargetURL(pid: pid, windowCacheKey: windowCacheKey)
@@ -574,6 +665,11 @@ struct BrowserURLExtractor: Sendable {
 
         if let url = sanitizedBrowserURLCandidate(url, for: bundleID) {
             return url
+        }
+
+        if isChromiumBrowser(bundleID),
+           windowCacheKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+            return nil
         }
 
         // Fallback: Try generic AX-based URL extraction for any browser.
@@ -699,8 +795,19 @@ struct BrowserURLExtractor: Sendable {
         pid: pid_t,
         windowCacheKey: String?
     ) async -> String? {
-        let axURL = getChromiumURLViaAX(pid: pid)
+        let axURL = getChromiumURLViaAX(
+            pid: pid,
+            windowCacheKey: windowCacheKey
+        )
         if let url = sanitizedBrowserURLCandidate(axURL, for: bundleID) {
+            return url
+        }
+
+        if let url = await getChromiumURLViaWindowTitleAppleScript(
+            bundleID: bundleID,
+            pid: pid,
+            windowCacheKey: windowCacheKey
+        ) {
             return url
         }
 
@@ -713,10 +820,11 @@ struct BrowserURLExtractor: Sendable {
                 )
             }
 
-            if let url = await getVivaldiURLViaAppleScript(
+            if windowCacheKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+               let url = await getVivaldiURLViaAppleScript(
                 pid: pid,
                 windowCacheKey: windowCacheKey
-            ) {
+               ) {
                 return url
             }
         }
@@ -822,12 +930,31 @@ struct BrowserURLExtractor: Sendable {
         return nil
     }
 
-    private static func getChromiumURLViaAX(pid: pid_t) -> String? {
+    private static func getChromiumURLViaAX(
+        pid: pid_t,
+        windowCacheKey: String?
+    ) -> String? {
         let appRef = AXUIElementCreateApplication(pid)
 
         // Try to enable accessibility on Chromium/Electron apps
         // This sets AXManualAccessibility = true which forces the AX tree to be exposed
         enableAccessibilityIfNeeded(appRef)
+
+        if let matchedWindow = matchingChromiumAXWindow(
+            appRef: appRef,
+            requestedWindowCacheKey: windowCacheKey
+        ) {
+            if let url = getAXURLString(matchedWindow, kAXDocumentAttribute) {
+                return url
+            }
+            if let url = findURLInWebArea(matchedWindow) {
+                return url
+            }
+            if let url = findURLInElement(matchedWindow, depth: 0, maxDepth: 8) {
+                return url
+            }
+            return nil
+        }
 
         // Get focused window
         guard let window: AXUIElement = getAXAttribute(appRef, kAXFocusedWindowAttribute) else {
@@ -856,6 +983,49 @@ struct BrowserURLExtractor: Sendable {
 
         // Method 4: Deep search for address bar
         return findURLInElement(window, depth: 0, maxDepth: 8)
+    }
+
+    private static func getChromiumURLViaWindowTitleAppleScript(
+        bundleID: String,
+        pid: pid_t,
+        windowCacheKey: String?
+    ) async -> String? {
+        guard chromiumWindowTitleAppleScriptBundleIDs.contains(bundleID) || bundleID == "com.apple.Safari",
+              let matchWindowTitle = canonicalTitle(windowCacheKey) else {
+            return nil
+        }
+
+        let result = await appleScriptCoordinator.execute(
+            source: chromiumWindowTitleMatchScript(
+                bundleID: bundleID,
+                matchWindowTitle: matchWindowTitle
+            ),
+            browserBundleID: bundleID,
+            pid: pid,
+            windowCacheKey: windowCacheKey,
+            scriptLabel: "chromium-window-title-match",
+            outputValidator: { output in
+                sanitizedBrowserURLCandidate(output, for: bundleID) != nil &&
+                    !isHostBrowserDiagnosticToken(output)
+            }
+        )
+
+        if let url = extractValidatedURL(from: result) {
+            if result.returnedFromCache {
+                Log.debug(
+                    "[BrowserURL] [\(bundleID)] URL extracted via cache (chromium strict title match)",
+                    category: .capture
+                )
+            } else {
+                Log.info(
+                    "[BrowserURL] [\(bundleID)] ✅ URL extracted via Chromium strict title match",
+                    category: .capture
+                )
+            }
+            return url
+        }
+
+        return nil
     }
 
     private static func getWebAppURLViaAppleScript(
@@ -956,7 +1126,7 @@ struct BrowserURLExtractor: Sendable {
         windowCacheKey: String?,
         scriptLabel: String
     ) async -> BrowserURLAppleScriptResult {
-        guard let matchWindowTitle = normalizedWindowTitleForHostMatch(windowCacheKey) else {
+        guard let matchWindowTitle = canonicalTitle(windowCacheKey) else {
             return BrowserURLAppleScriptResult(
                 output: hostMatchNoWindowTitleToken,
                 completedWithoutTimeout: true
@@ -979,39 +1149,65 @@ struct BrowserURLExtractor: Sendable {
         )
     }
 
+    static var strictWindowURLSelectionHandler: String {
+        """
+        on selectWindowURL(candidateTitles, candidateURLs, matchTitle)
+            if (count of candidateTitles) is not (count of candidateURLs) then return "\(hostMatchStrictMismatchToken)"
+            set matchCount to 0
+            set matchingURL to ""
+            repeat with i from 1 to (count of candidateTitles)
+                set candidateTitle to ""
+                set candidateURL to ""
+                try
+                    set candidateTitle to item i of candidateTitles as text
+                    set candidateURL to item i of candidateURLs as text
+                end try
+                if candidateTitle is equal to matchTitle then
+                    set matchCount to matchCount + 1
+                    if matchCount > 1 then return "\(hostMatchStrictMismatchToken)"
+                    set matchingURL to candidateURL
+                end if
+            end repeat
+            if matchCount is 1 and matchingURL is not "" then return matchingURL
+            return "\(hostMatchStrictMismatchToken)"
+        end selectWindowURL
+        """
+    }
+
     private static func chromiumAppShimHostBrowserTitleMatchScript(
         hostBrowserBundleID: String,
         matchWindowTitle: String
     ) -> String {
+        chromiumWindowTitleMatchScript(bundleID: hostBrowserBundleID, matchWindowTitle: matchWindowTitle)
+    }
+
+    private static func chromiumWindowTitleMatchScript(
+        bundleID: String,
+        matchWindowTitle: String
+    ) -> String {
         let escapedMatchTitle = appleScriptEscaped(matchWindowTitle)
+        let tabTitleExpression = bundleID == "com.apple.Safari" ? "name of current tab of w" : "title of active tab of w"
+        let tabURLExpression = bundleID == "com.apple.Safari" ? "URL of current tab of w" : "URL of active tab of w"
         return """
+        \(strictWindowURLSelectionHandler)
         set matchTitle to "\(escapedMatchTitle)"
-        if matchTitle is missing value then set matchTitle to ""
         if matchTitle is "" then return "\(hostMatchNoWindowTitleToken)"
-
-        tell application id "\(hostBrowserBundleID)"
+        set candidateTitles to {}
+        set candidateURLs to {}
+        tell application id "\(bundleID)"
             if (count of windows) = 0 then return "\(hostMatchNoHostWindowsToken)"
-
             repeat with w in windows
                 set tabTitle to ""
                 set tabURL to ""
                 try
-                    set tabTitle to title of active tab of w
-                    set tabURL to URL of active tab of w
+                    set tabTitle to \(tabTitleExpression)
+                    set tabURL to \(tabURLExpression)
                 end try
-
-                if tabURL is not "" and tabTitle is not "" then
-                    if matchTitle is equal to tabTitle then
-                        return tabURL
-                    end if
-                    if matchTitle ends with (" - " & tabTitle) then
-                        return tabURL
-                    end if
-                end if
+                set end of candidateTitles to tabTitle
+                set end of candidateURLs to tabURL
             end repeat
         end tell
-
-        return "\(hostMatchStrictMismatchToken)"
+        return my selectWindowURL(candidateTitles, candidateURLs, matchTitle)
         """
     }
 
@@ -1058,7 +1254,7 @@ struct BrowserURLExtractor: Sendable {
         }
     }
 
-    private static func normalizedWindowTitleForHostMatch(_ value: String?) -> String? {
+    static func normalizedWindowTitleForWindowMatch(_ value: String?) -> String? {
         let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !trimmed.isEmpty else { return nil }
         let collapsed = trimmed
@@ -1066,6 +1262,19 @@ struct BrowserURLExtractor: Sendable {
             .map(String.init)
             .joined(separator: " ")
         return collapsed.isEmpty ? nil : collapsed
+    }
+
+    static func chromiumWindowTitleMatchesRequestedWindow(
+        windowTitle: String?,
+        requestedWindowCacheKey: String?
+    ) -> Bool {
+        guard let normalizedWindowTitle = normalizedWindowTitleForWindowMatch(windowTitle),
+              let normalizedRequestedTitle = normalizedWindowTitleForWindowMatch(requestedWindowCacheKey) else {
+            return false
+        }
+
+        return normalizedRequestedTitle == normalizedWindowTitle ||
+            normalizedRequestedTitle.hasSuffix(" - \(normalizedWindowTitle)")
     }
 
     private static func normalizedTitleForStrictMatch(_ value: String?) -> String {
@@ -1093,6 +1302,24 @@ struct BrowserURLExtractor: Sendable {
             .replacingOccurrences(of: "\"", with: "\\\"")
             .replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
+    }
+
+    private static func matchingChromiumAXWindow(
+        appRef: AXUIElement,
+        requestedWindowCacheKey: String?
+    ) -> AXUIElement? {
+        guard normalizedWindowTitleForWindowMatch(requestedWindowCacheKey) != nil,
+              let windows: [AXUIElement] = getAXAttribute(appRef, kAXWindowsAttribute) else {
+            return nil
+        }
+
+        return windows.first { window in
+            let windowTitle: String? = getAXAttribute(window, kAXTitleAttribute)
+            return chromiumWindowTitleMatchesRequestedWindow(
+                windowTitle: windowTitle,
+                requestedWindowCacheKey: requestedWindowCacheKey
+            )
+        }
     }
 
     // MARK: - Arc Browser
@@ -1157,7 +1384,10 @@ struct BrowserURLExtractor: Sendable {
         Log.debug("[BrowserURL] Arc AppleScript methods failed, falling back to Chromium AX approach", category: .capture)
 
         // Method 3: Fall back to Chromium AX approach
-        let chromiumResult = getChromiumURLViaAX(pid: pid)
+        let chromiumResult = getChromiumURLViaAX(
+            pid: pid,
+            windowCacheKey: windowCacheKey
+        )
         if chromiumResult != nil {
             Log.info("[BrowserURL] ✅ Arc URL extracted via Chromium AX fallback", category: .capture)
         } else {
@@ -1407,6 +1637,18 @@ struct BrowserURLExtractor: Sendable {
                (trimmed.contains(".") && !trimmed.contains(" ") && trimmed.count > 4)
     }
 
+    /// Automatic capture must not launch a permission dialog or wait behind one.
+    /// Explicit grants remain in onboarding/settings; AX URL extraction still works.
+    static func hasAutomationAuthorization(bundleID: String) -> Bool {
+        var target = AEAddressDesc()
+        let created = bundleID.withCString { bytes in
+            AECreateDesc(typeApplicationBundleID, bytes, strlen(bytes), &target)
+        }
+        guard created == noErr else { return false }
+        defer { AEDisposeDesc(&target) }
+        return AEDeterminePermissionToAutomateTarget(&target, typeWildCard, typeWildCard, false) == noErr
+    }
+
     /// Run AppleScript in an isolated subprocess and return trimmed stdout.
     /// This path is fully async and avoids blocking with semaphore waits.
     private static func runAppleScriptViaProcess(
@@ -1417,6 +1659,9 @@ struct BrowserURLExtractor: Sendable {
         isBootstrapTimeout: Bool,
         scriptLabel: String
     ) async -> BrowserURLAppleScriptResult {
+        guard hasAutomationAuthorization(bundleID: browserBundleID) else {
+            return BrowserURLAppleScriptResult(permissionDenied: true, completedWithoutTimeout: true)
+        }
         let startTime = CFAbsoluteTimeGetCurrent()
         let elapsedMs: () -> Double = {
             (CFAbsoluteTimeGetCurrent() - startTime) * 1000

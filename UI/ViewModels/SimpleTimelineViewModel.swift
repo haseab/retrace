@@ -11,12 +11,39 @@ import UniformTypeIdentifiers
 import ImageIO
 
 /// Shared timeline configuration
+public enum TimelineZoomSettings {
+    /// Fit-to-screen baseline expressed as a percentage.
+    public static let resetPercent: CGFloat = 100.0
+    /// Historical maximum detail stop for the tape zoom curve.
+    public static let legacyTimelineDetailPercent: CGFloat = 1000.0
+    /// Single source of truth for the configured maximum zoom ceiling.
+    public static let maxPercent: CGFloat = 3000.0
+    /// Minimum in-frame zoom scale.
+    public static let minFrameScale: CGFloat = 0.25
+    /// Maximum in-frame zoom scale derived from the configured ceiling.
+    public static let maxFrameScale: CGFloat = maxPercent / resetPercent
+    /// Slider max preserving the old tape curve up to the legacy detail stop.
+    public static let maxTimelineZoomLevel: CGFloat = maxFrameScale / (legacyTimelineDetailPercent / resetPercent)
+
+    public static var resetLabel: String {
+        "\(Int(resetPercent))%"
+    }
+
+    public static func percentLabel(forScale scale: CGFloat) -> String {
+        "\(Int(scale * resetPercent))%"
+    }
+}
+
 public enum TimelineConfig {
-    /// Base pixels per frame at 100% zoom (max detail)
-    public static let basePixelsPerFrame: CGFloat = 75.0
     /// Minimum pixels per frame at 0% zoom (most zoomed out)
     public static let minPixelsPerFrame: CGFloat = 8.0
-    /// Default zoom level (0.0 to 1.0, where 1.0 is max detail)
+    /// Pixels per frame at the legacy max-detail stop (1.0 zoom level).
+    public static let basePixelsPerFrame: CGFloat = 75.0
+    /// Extended max-detail density derived from the shared zoom ceiling.
+    public static let maxPixelsPerFrame: CGFloat = minPixelsPerFrame * TimelineZoomSettings.maxFrameScale
+    /// Maximum timeline zoom level exposed by the slider.
+    public static let maxZoomLevel: CGFloat = TimelineZoomSettings.maxTimelineZoomLevel
+    /// Default zoom level, preserving the existing initial tape density.
     public static let defaultZoomLevel: CGFloat = 0.6
 }
 
@@ -29,6 +56,7 @@ private enum WindowConfig {
     static let nearestFallbackBatchSize = 35 // Frames to fetch when fallback nearest probe is needed
     static let olderSparseRetryThreshold = loadBatchSize // Retry with nearest fallback when bounded probe under-fills the batch
     static let newerSparseRetryThreshold = loadBatchSize // Retry with nearest fallback when bounded probe under-fills the batch
+    static let presentationOverlayIdleDelayNanoseconds: Int64 = 150_000_000
 }
 
 /// Memory tracking for debugging frame accumulation issues
@@ -54,12 +82,231 @@ private enum MemoryTracker {
     }
 }
 
+enum OCRTextLayoutEstimator {
+    private static let narrowCharacters = Set("ilIjtf|!,:;.`'".map(\.self))
+    private static let mediumNarrowCharacters = Set("[](){}\\/".map(\.self))
+    private static let wideCharacters = Set("MW@%&QGODmwo".map(\.self))
+    private static let mediumWideCharacters = Set("ABHNUVXY02345689#".map(\.self))
+
+    static func spanFractions(
+        in text: String,
+        range: Range<String.Index>
+    ) -> (start: CGFloat, end: CGFloat) {
+        let lowerBound = text.distance(from: text.startIndex, to: range.lowerBound)
+        let upperBound = text.distance(from: text.startIndex, to: range.upperBound)
+        return spanFractions(in: text, start: lowerBound, end: upperBound)
+    }
+
+    static func spanFractions(
+        in text: String,
+        start: Int,
+        end: Int
+    ) -> (start: CGFloat, end: CGFloat) {
+        let characters = Array(text)
+        guard !characters.isEmpty else { return (start: 0, end: 1) }
+
+        let clampedStart = min(max(start, 0), max(characters.count - 1, 0))
+        let clampedEnd = min(max(end, clampedStart + 1), characters.count)
+        let cumulativeWidths = cumulativeCharacterWidths(for: characters)
+        let totalWidth = max(cumulativeWidths.last ?? 0, 1)
+        let startWidth = cumulativeWidths[clampedStart]
+        let endWidth = cumulativeWidths[clampedEnd]
+        let minimumSpanWidth = max(characterWidth(for: characters[clampedStart]) * 0.75, 0.01)
+        let clampedEndWidth = min(max(endWidth, startWidth + minimumSpanWidth), totalWidth)
+
+        return (
+            start: startWidth / totalWidth,
+            end: clampedEndWidth / totalWidth
+        )
+    }
+
+    static func characterIndex(
+        in text: String,
+        atFraction fraction: CGFloat
+    ) -> Int {
+        let characters = Array(text)
+        guard !characters.isEmpty else { return 0 }
+
+        let clampedFraction = min(max(fraction, 0), 1)
+        guard clampedFraction > 0 else { return 0 }
+        guard clampedFraction < 1 else { return characters.count }
+
+        let cumulativeWidths = cumulativeCharacterWidths(for: characters)
+        let totalWidth = max(cumulativeWidths.last ?? 0, 1)
+        let targetWidth = clampedFraction * totalWidth
+
+        for index in 1..<cumulativeWidths.count where targetWidth < cumulativeWidths[index] {
+            return index - 1
+        }
+
+        return characters.count
+    }
+
+    private static func cumulativeCharacterWidths(for characters: [Character]) -> [CGFloat] {
+        var widths: [CGFloat] = [0]
+        widths.reserveCapacity(characters.count + 1)
+
+        var runningTotal: CGFloat = 0
+        for character in characters {
+            runningTotal += characterWidth(for: character)
+            widths.append(runningTotal)
+        }
+
+        return widths
+    }
+
+    private static func characterWidth(for character: Character) -> CGFloat {
+        if character.unicodeScalars.allSatisfy(\.properties.isWhitespace) {
+            return 0.35
+        }
+
+        guard character.unicodeScalars.allSatisfy(\.isASCII) else {
+            return 1.1
+        }
+
+        if narrowCharacters.contains(character) {
+            return 0.55
+        }
+        if mediumNarrowCharacters.contains(character) {
+            return 0.75
+        }
+        if wideCharacters.contains(character) {
+            return 1.35
+        }
+        if mediumWideCharacters.contains(character) {
+            return 1.15
+        }
+
+        return 1.0
+    }
+}
+enum UIDirectFrameDecodeMemoryLedger {
+    static let shiftDragGeneratorTag = "ui.timeline.shiftDragDecodeGenerator"
+    static let zoomCopyGeneratorTag = "ui.timeline.zoomCopyGenerator"
+    static let contextMenuGeneratorTag = "ui.contextMenu.frameDecodeGenerator"
+    static let timelineWindowGeneratorTag = "ui.timeline.windowFrameDecodeGenerator"
+
+    private static let tracker = Tracker()
+    private static let summaryIntervalSeconds: TimeInterval = 30
+
+    static func begin(
+        tag: String,
+        function: String,
+        reason: String,
+        videoInfo: FrameVideoInfo?
+    ) -> Int64 {
+        let estimatedBytes = TimelineMemoryEstimator.directDecodeGeneratorBytes(for: videoInfo)
+        let note = generatorNote(for: videoInfo)
+        Task(priority: .utility) {
+            await tracker.increment(
+                tag: tag,
+                function: function,
+                kind: "direct-decode-generator",
+                note: note,
+                bytes: estimatedBytes
+            )
+            MemoryLedger.emitSummary(
+                reason: reason,
+                category: .ui,
+                minIntervalSeconds: summaryIntervalSeconds
+            )
+        }
+        return estimatedBytes
+    }
+
+    static func end(tag: String, reason: String, bytes: Int64) {
+        Task(priority: .utility) {
+            await tracker.decrement(tag: tag, bytes: bytes)
+            MemoryLedger.emitSummary(
+                reason: reason,
+                category: .ui,
+                minIntervalSeconds: summaryIntervalSeconds
+            )
+        }
+    }
+
+    private static func generatorNote(for videoInfo: FrameVideoInfo?) -> String {
+        guard let width = videoInfo?.width,
+              let height = videoInfo?.height,
+              width > 0,
+              height > 0 else {
+            return "estimated-native,frame=unknown"
+        }
+        return "estimated-native,frame=\(width)x\(height)"
+    }
+
+    private actor Tracker {
+        private struct Entry {
+            var totalBytes: Int64
+            var count: Int
+            let function: String
+            let kind: String
+            var note: String
+        }
+
+        private var entries: [String: Entry] = [:]
+
+        func increment(
+            tag: String,
+            function: String,
+            kind: String,
+            note: String,
+            bytes: Int64
+        ) {
+            var entry = entries[tag] ?? Entry(
+                totalBytes: 0,
+                count: 0,
+                function: function,
+                kind: kind,
+                note: note
+            )
+            entry.totalBytes = clampedAdd(entry.totalBytes, bytes)
+            entry.count = clampedAdd(entry.count, 1)
+            entry.note = note
+            entries[tag] = entry
+            publish(tag: tag, entry: entry)
+        }
+
+        func decrement(tag: String, bytes: Int64) {
+            guard var entry = entries[tag] else { return }
+            entry.totalBytes = max(0, entry.totalBytes - bytes)
+            entry.count = max(0, entry.count - 1)
+            entries[tag] = entry
+            publish(tag: tag, entry: entry)
+        }
+
+        private func publish(tag: String, entry: Entry) {
+            MemoryLedger.set(
+                tag: tag,
+                bytes: entry.totalBytes,
+                count: entry.count,
+                unit: "requests",
+                function: entry.function,
+                kind: entry.kind,
+                note: entry.note
+            )
+        }
+
+        private func clampedAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+            if lhs > Int64.max - rhs {
+                return Int64.max
+            }
+            return lhs + rhs
+        }
+
+        private func clampedAdd(_ lhs: Int, _ rhs: Int) -> Int {
+            lhs.addingReportingOverflow(rhs).overflow ? Int.max : lhs + rhs
+        }
+    }
+}
 /// A frame paired with its preloaded video info for instant access
 public struct TimelineFrame: Identifiable, Equatable {
     public let frame: FrameReference
     public let videoInfo: FrameVideoInfo?
     /// Processing status: 0=pending, 1=processing, 2=completed, 3=failed, 4=not yet readable
     public let processingStatus: Int
+    /// Secondary display payloads associated with this frame's timestamp.
+    public let secondaryFrames: [SecondaryDisplayFrameInfo]
     public let videoCurrentTime: Double?
     public let scrollY: Double?
 
@@ -68,13 +315,15 @@ public struct TimelineFrame: Identifiable, Equatable {
         videoInfo: FrameVideoInfo?,
         processingStatus: Int,
         videoCurrentTime: Double? = nil,
-        scrollY: Double? = nil
+        scrollY: Double? = nil,
+        secondaryFrames: [SecondaryDisplayFrameInfo] = []
     ) {
         self.frame = frame
         self.videoInfo = videoInfo
         self.processingStatus = processingStatus
         self.videoCurrentTime = videoCurrentTime
         self.scrollY = scrollY
+        self.secondaryFrames = secondaryFrames
     }
 
     public init(frameWithVideoInfo: FrameWithVideoInfo) {
@@ -272,18 +521,23 @@ public struct OCRHyperlinkMatch: Identifiable, Equatable, Sendable {
     /// Normalized X origin for the linked word span (falls back to full node).
     public var highlightX: CGFloat {
         let range = clampedHighlightRange
-        let textCount = max(nodeText.count, 1)
-        let startFraction = CGFloat(range.start) / CGFloat(textCount)
-        return x + (width * startFraction)
+        let fractions = OCRTextLayoutEstimator.spanFractions(
+            in: nodeText,
+            start: range.start,
+            end: range.end
+        )
+        return x + (width * fractions.start)
     }
 
     /// Normalized width for the linked word span (falls back to full node).
     public var highlightWidth: CGFloat {
         let range = clampedHighlightRange
-        let textCount = max(nodeText.count, 1)
-        let minimumFraction = 1.0 / CGFloat(textCount)
-        let spanFraction = max(CGFloat(range.end - range.start) / CGFloat(textCount), minimumFraction)
-        return width * min(spanFraction, 1.0)
+        let fractions = OCRTextLayoutEstimator.spanFractions(
+            in: nodeText,
+            start: range.start,
+            end: range.end
+        )
+        return width * max(fractions.end - fractions.start, 0)
     }
 
     private var clampedHighlightRange: (start: Int, end: Int) {
@@ -378,7 +632,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     nonisolated private static let captureMousePositionKey = "captureMousePosition"
 
     private static func isInPageURLCollectionEnabled() -> Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         guard defaults.object(forKey: inPageURLCollectionExperimentalKey) != nil else {
             return false
         }
@@ -386,7 +640,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     private static func isMousePositionCaptureEnabled() -> Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         guard defaults.object(forKey: captureMousePositionKey) != nil else {
             return true
         }
@@ -398,6 +652,10 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// All loaded frames with their preloaded video info
     @Published public var frames: [TimelineFrame] = [] {
         didSet {
+            if oldValue.indices.contains(currentIndex),
+               oldValue[currentIndex].frame != currentTimelineFrame?.frame {
+                resetFrameTextScan()
+            }
             let didChangeIdentity = frames.count != oldValue.count
                 || frames.first?.frame.id != oldValue.first?.frame.id
                 || frames.last?.frame.id != oldValue.last?.frame.id
@@ -438,11 +696,18 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     /// Current index in the frames array - THE SINGLE SOURCE OF TRUTH
-    /// Everything else (currentFrame, currentVideoInfo, currentTimestamp) derives from this
+    /// Selects the tape anchor; pinned presentation resolves one complete frame at that timestamp.
     @Published public var currentIndex: Int = 0 {
         didSet {
             if currentIndex != oldValue {
+                if isPrimaryDisplayPinned {
+                    invalidatePinnedPrimaryFrame()
+                    schedulePIPUpdate()
+                }
+                resetFrameTextScan()
                 endInPageURLHoverTracking()
+                cancelPresentationOverlayTasks()
+                clearCurrentFrameOverlayPresentation()
                 frameMousePositionTask?.cancel()
                 frameMousePositionTask = nil
                 frameMousePosition = nil
@@ -453,9 +718,19 @@ public class SimpleTimelineViewModel: ObservableObject {
                     }
                 }
 
+                let previousTimelineFrame: TimelineFrame?
+                if oldValue >= 0 && oldValue < frames.count {
+                    previousTimelineFrame = frames[oldValue]
+                } else {
+                    previousTimelineFrame = nil
+                }
+
                 // CRITICAL: Clear previous frame state IMMEDIATELY to prevent old frame from showing.
                 // Preserve the last visible frame only as a temporary overlay while video catches up.
-                prepareCurrentFramePresentationState(for: currentTimelineFrame)
+                prepareCurrentFramePresentationState(
+                    for: currentTimelineFrame,
+                    previousTimelineFrame: previousTimelineFrame
+                )
 
                 // Pre-check if frame will have loading issues (synchronous check)
                 // This prevents showing a fallback frame before the async error is detected
@@ -471,6 +746,9 @@ public class SimpleTimelineViewModel: ObservableObject {
                     }
                 }
 
+                // Keep primary display selection aligned with segment boundaries
+                // for all index changes (including direct index assignment paths).
+                syncPrimaryDisplaySelection()
                 updateDeferredTrimAnchorForCurrentSelectionIfNeeded()
             }
         }
@@ -480,16 +758,21 @@ public class SimpleTimelineViewModel: ObservableObject {
     @Published public var currentImage: NSImage?
     @Published private(set) var currentImageFrameID: FrameID?
     @Published private(set) var waitingFallbackImage: NSImage?
+    @Published private(set) var waitingFallbackImageFrameID: FrameID?
     @Published private(set) var pendingVideoPresentationFrameID: FrameID?
     @Published private(set) var isPendingVideoPresentationReady = false
 
     /// Whether the timeline is in "live mode" showing a live screenshot
     /// When true, the liveScreenshot is displayed instead of historical frames
     /// Exits to historical frames on first scroll/navigation
-    @Published public var isInLiveMode: Bool = false
+    @Published public var isInLiveMode: Bool = false {
+        didSet { if isInLiveMode != oldValue { resetFrameTextScan() } }
+    }
 
     /// The live screenshot captured at timeline launch (only used when isInLiveMode == true)
-    @Published public var liveScreenshot: NSImage?
+    @Published public var liveScreenshot: NSImage? {
+        didSet { if liveScreenshot !== oldValue { resetFrameTextScan() } }
+    }
 
     /// Whether live OCR is currently being processed on the live screenshot
     @Published public var isLiveOCRProcessing: Bool = false
@@ -539,7 +822,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Selected hour (0-23) when keyboard focus is on the time grid
     @Published public var selectedCalendarHour: Int? = nil
 
-    /// Zoom level (0.0 to 1.0, where 1.0 is max detail/zoomed in)
+    /// Zoom level (0.0 to TimelineConfig.maxZoomLevel).
+    /// 1.0 preserves the legacy max-detail stop; the upper bound is derived from TimelineZoomSettings.maxPercent.
     @Published public var zoomLevel: CGFloat = TimelineConfig.defaultZoomLevel
 
     /// Whether the zoom slider is expanded/visible
@@ -563,6 +847,10 @@ public class SimpleTimelineViewModel: ObservableObject {
             applyDeferredTrimIfNeeded(trigger: "scroll-ended")
         }
     }
+
+    /// Whether the pointer is currently over the floating multi-display stack.
+    /// Used by the window controller to avoid hijacking stack scroll events.
+    @Published public var isDisplayStackHovering = false
 
     /// Currently selected frame index (for deletion, etc.) - nil means no selection
     @Published public var selectedFrameIndex: Int? = nil
@@ -605,30 +893,49 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Temporary in-memory overlays for revealed redacted OCR nodes (keyed by node ID).
     @Published public var revealedRedactedNodePatches: [Int: NSImage] = [:]
+    @Published public var hidingRedactedNodePatches: [Int: NSImage] = [:]
     private var revealedRedactedFrameID: FrameID?
     @Published public var activeRedactionTooltipNodeID: Int?
+    private var pendingRedactedNodeHideRemovalTasks: [Int: Task<Void, Never>] = [:]
+    private static let phraseLevelRedactionHideAnimationDuration: Duration = .milliseconds(520)
 
     enum PhraseLevelRedactionTooltipState: Equatable {
         case queued
+        case permanent
         case reveal
-        case copyText
+        case hide
 
         var title: String {
             switch self {
+            case .permanent:
+                return "Permanently redacted"
             case .queued:
                 return "Queued..."
             case .reveal:
                 return "Reveal"
-            case .copyText:
-                return "Copy text"
+            case .hide:
+                return "Hide"
+            }
+        }
+
+        var tooltipText: String {
+            switch self {
+            case .permanent:
+                return "Permanently redacted"
+            case .queued:
+                return "Queued..."
+            case .reveal:
+                return "Reveal"
+            case .hide:
+                return "Hide"
             }
         }
 
         var isInteractive: Bool {
             switch self {
-            case .queued:
+            case .queued, .permanent:
                 return false
-            case .reveal, .copyText:
+            case .reveal, .hide:
                 return true
             }
         }
@@ -733,6 +1040,9 @@ public class SimpleTimelineViewModel: ObservableObject {
     @Published public var shiftDragDisplaySnapshot: NSImage?
     @Published public var shiftDragDisplaySnapshotFrameID: Int64?
     private var shiftDragDisplayRequestID: Int = 0
+    private var shiftDragDisplayGenerator: AVAssetImageGenerator?
+    private var zoomCopyRequestID: Int = 0
+    private var zoomCopyGenerator: AVAssetImageGenerator?
 
     // MARK: - Text Selection Hint Banner State
 
@@ -744,6 +1054,32 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Whether the hint banner has already been shown for the current drag session
     private var hasShownHintThisDrag: Bool = false
+
+    // MARK: - Timeline HUD Toast State
+
+    /// Global top-center HUD toast message (shared feedback channel).
+    @Published public var timelineHUDToastMessage: String?
+
+    /// Controls visibility of the global top-center HUD toast.
+    @Published public var showTimelineHUDToast: Bool = false
+
+    /// Auto-dismiss task for global HUD toast.
+    private var timelineHUDToastDismissTask: Task<Void, Never>?
+    // MARK: - Controls Hidden Restore Guidance State
+
+    /// Whether to show the top-center restore guidance after hiding controls with Cmd+H.
+    @Published public private(set) var showControlsHiddenRestoreHintBanner: Bool = false
+
+    /// Whether the frame context menu should guide the user to the Show Controls row.
+    @Published public private(set) var highlightShowControlsContextMenuRow: Bool = false
+
+    // MARK: - Timeline Position Recovery Hint State
+
+    /// Whether to show the top-center hint for returning to the pre-cache-bust playhead position.
+    @Published public private(set) var showPositionRecoveryHintBanner: Bool = false
+
+    /// Auto-dismiss task for the position recovery hint banner.
+    private var positionRecoveryHintDismissTask: Task<Void, Never>?
 
     // MARK: - Scroll Orientation Hint Banner State
 
@@ -783,10 +1119,10 @@ public class SimpleTimelineViewModel: ObservableObject {
     @Published public var frameZoomOffset: CGSize = .zero
 
     /// Minimum zoom scale (frame smaller than display)
-    public static let minFrameZoomScale: CGFloat = 0.25
+    public static let minFrameZoomScale: CGFloat = TimelineZoomSettings.minFrameScale
 
     /// Maximum zoom scale (zoomed in)
-    public static let maxFrameZoomScale: CGFloat = 10.0
+    public static let maxFrameZoomScale: CGFloat = TimelineZoomSettings.maxFrameScale
 
     /// Whether the frame is currently zoomed (not at 100%)
     public var isFrameZoomed: Bool {
@@ -870,7 +1206,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Incremented to request keyboard focus for the in-frame search field.
     @Published public var focusInFrameSearchFieldSignal: Int = 0
 
-    private static let inFrameSearchDebounceNanoseconds: UInt64 = 300_000_000
+    // Keep a tiny debounce so rapid typing coalesces, but the highlight still feels immediate.
+    private static let inFrameSearchDebounceNanoseconds: UInt64 = 20_000_000
     private var inFrameSearchDebounceTask: Task<Void, Never>?
 
     /// Persistent SearchViewModel that survives overlay open/close
@@ -884,14 +1221,14 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Whether to show frame IDs in debug mode (read from UserDefaults)
     public var showFrameIDs: Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         return defaults.bool(forKey: "showFrameIDs")
     }
 
     /// Whether to show OCR debug overlay (bounding boxes and tile grid) in timeline (read from UserDefaults)
     public var showOCRDebugOverlay: Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
-        return defaults.bool(forKey: "showOCRDebugOverlay")
+        // Temporarily disabled while overlay diffing behavior is under investigation.
+        false
     }
 
     /// Whether to show video segment boundaries on the timeline tape
@@ -915,6 +1252,12 @@ public class SimpleTimelineViewModel: ObservableObject {
     @Published public var toastVisible: Bool = false
     private var toastDismissTask: Task<Void, Never>?
 
+    private static var positionRecoveryHintDismissedForSession = false
+#if DEBUG
+    static func resetPositionRecoveryHintDismissalForTesting() {
+        positionRecoveryHintDismissedForSession = false
+    }
+#endif
     /// Show a brief toast notification overlay
     public func showToast(_ message: String, icon: String? = nil) {
         toastDismissTask?.cancel()
@@ -1010,7 +1353,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Whether video controls are enabled (read from UserDefaults)
     public var showVideoControls: Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         return defaults.bool(forKey: "showVideoControls")
     }
 
@@ -1051,6 +1394,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         guard previousSpeed != speed else { return }
 
         playbackSpeed = speed
+        presentTimelineHUDToast(message: "Speed \(speed == 1 ? "1x" : "\(Int(speed))x")")
         if isPlaying {
             // Reschedule timer with new interval
             playbackTimer?.invalidate()
@@ -1092,7 +1436,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     public func toggleFrameIDBadgeVisibilityFromDevMenu() {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let isEnabled = !defaults.bool(forKey: "showFrameIDs")
         defaults.set(isEnabled, forKey: "showFrameIDs")
         DashboardViewModel.recordDeveloperSettingToggle(
@@ -1102,6 +1446,179 @@ public class SimpleTimelineViewModel: ObservableObject {
             isEnabled: isEnabled
         )
     }
+
+    enum FrameTextScanState: Equatable {
+        case idle, scanning, ready, empty, failed, protected
+    }
+
+    @Published private(set) var frameTextScanState: FrameTextScanState = .idle
+    private var frameTextScanTask: Task<Void, Never>?
+    private var frameTextScanRequestID = UUID()
+    private var manualScanHasOverlay = false
+
+    var canScanCurrentFrameText: Bool {
+        isInLiveMode ? liveScreenshot != nil : currentTimelineFrame != nil
+    }
+
+    private func resetFrameTextScan() {
+        frameTextScanTask?.cancel()
+        frameTextScanTask = nil
+        frameTextScanRequestID = UUID()
+        frameTextScanState = .idle
+        manualScanHasOverlay = false
+    }
+
+    private var frameTextScanProtectionEnabled: Bool {
+#if DEBUG
+        if let override = test_dragStartStillOCRHooks.phraseProtectionEnabled { return override() }
+#endif
+        return PhraseRedactionMode.isEnabled(
+            in: UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        )
+    }
+
+    private func canPublishUnprotectedFrameTextScan(_ frame: TimelineFrame) async throws -> Bool {
+        // A native frame's pixels are unsafe until its privacy rewrite has settled.
+        if frame.frame.source == .native, frameTextScanProtectionEnabled {
+            let status = try await fetchOCRStatusForPresentation(frameID: frame.frame.id)
+            guard status.state == .completed else { return false }
+        }
+        let nodes = try await fetchAllOCRNodesForPresentation(
+            frameID: frame.frame.id, source: frame.frame.source
+        )
+        return !nodes.contains(where: \.isRedacted)
+    }
+
+    private func blockFrameTextScanForProtection(source: String) {
+        if manualScanHasOverlay {
+            manualScanHasOverlay = false
+            clearTextSelection()
+            clearHyperlinkMatches()
+            setOCRNodes([])
+            loadOCRNodes()
+        }
+        frameTextScanState = .protected
+        recordFrameTextScan(source: source, outcome: "protected")
+    }
+
+    /// On-demand, session-only OCR. Saved nodes and the search index are never changed.
+    func scanCurrentFrameText(source: String = "button") {
+        guard canScanCurrentFrameText, frameTextScanState != .scanning else { return }
+        stopPlayback()
+        frameTextScanTask?.cancel()
+        cancelDragStartStillFrameOCR(reason: "manual scan")
+        liveOCRDebounceTask?.cancel()
+        let requestID = UUID()
+        frameTextScanRequestID = requestID
+        let frame = currentTimelineFrame
+        let live = isInLiveMode
+        let image = live ? liveScreenshot : displayableCurrentImage
+        frameTextScanState = .scanning
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        recordFrameTextScan(source: source, outcome: "started")
+
+        frameTextScanTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                if !live, let frame {
+                    // Consult saved metadata even when the timeline overlay has not loaded yet.
+                    let allowed = try await self.canPublishUnprotectedFrameTextScan(frame)
+                    guard self.frameTextScanRequestID == requestID, !Task.isCancelled else { return }
+                    if !allowed {
+                        self.blockFrameTextScanForProtection(source: source)
+                        return
+                    }
+                }
+                let cgImage: CGImage
+                if let image {
+                    let snapshot = FrameTextScanImage(image: image)
+                    cgImage = try await Task.detached(priority: .userInitiated) {
+                        guard let result = snapshot.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                            throw CocoaError(.fileReadCorruptFile)
+                        }
+                        return result
+                    }.value
+                } else if let frame {
+                    let data = try await self.loadFrameData(frame)
+                    cgImage = try await Task.detached(priority: .userInitiated) {
+                        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                              let result = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                            throw CocoaError(.fileReadCorruptFile)
+                        }
+                        return result
+                    }.value
+                } else {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+                guard self.frameTextScanRequestID == requestID, !Task.isCancelled else { return }
+                let regions = try await self.recognizeTextFromCGImageForDragStartStillOCR(cgImage)
+                guard self.frameTextScanRequestID == requestID, !Task.isCancelled else { return }
+                if !live, let frame {
+                    // Protection may have changed while decoding or recognizing earlier pixels.
+                    let allowed = try await self.canPublishUnprotectedFrameTextScan(frame)
+                    guard self.frameTextScanRequestID == requestID, !Task.isCancelled else { return }
+                    if !allowed {
+                        self.blockFrameTextScanForProtection(source: source)
+                        return
+                    }
+                }
+                let resultFrameID = live ? Int64(-1) : frame?.frame.id.value ?? -1
+                if !regions.isEmpty {
+                    self.ocrNodesLoadTask?.cancel()
+                    self.ocrStatusPollingTask?.cancel()
+                    self.clearTextSelection()
+                    self.clearHyperlinkMatches()
+                    self.manualScanHasOverlay = true
+                    self.setOCRNodes(regions.enumerated().map { index, region in
+                        OCRNodeWithText(
+                            id: index, frameId: resultFrameID,
+                            x: region.bounds.minX, y: region.bounds.minY,
+                            width: region.bounds.width, height: region.bounds.height, text: region.text
+                        )
+                    })
+                    self.ocrStatus = .completed
+                }
+                self.frameTextScanState = regions.isEmpty ? .empty : .ready
+                self.recordFrameTextScan(source: source, outcome: regions.isEmpty ? "no_text" : "succeeded")
+                Log.recordLatency(
+                    "timeline.manual_ocr.total_ms", valueMs: (CFAbsoluteTimeGetCurrent() - startedAt) * 1000,
+                    category: .ui, summaryEvery: 10, warningThresholdMs: 500, criticalThresholdMs: 1500
+                )
+                // Keep the result legible before returning the button to its normal action.
+                try await Task.sleep(for: .seconds(2), clock: .continuous)
+                guard self.frameTextScanRequestID == requestID else { return }
+                self.frameTextScanState = .idle
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.frameTextScanRequestID == requestID, !Task.isCancelled else { return }
+                self.frameTextScanState = .failed
+                self.recordFrameTextScan(source: source, outcome: "failed")
+                Log.error("[Timeline-OCR] Manual scan failed: \(error)", category: .ui)
+            }
+        }
+    }
+
+    // NSImage is captured once and only read by the background conversion task.
+    private struct FrameTextScanImage: @unchecked Sendable {
+        let image: NSImage
+    }
+
+    private func recordFrameTextScan(source: String, outcome: String) {
+        UIMetricsRecorder.recordDictionary(
+            coordinator: coordinator, type: .timelineTextScan,
+            payload: ["source": source, "outcome": outcome, "live": isInLiveMode]
+        )
+    }
+
+#if DEBUG
+    func waitForFrameTextScan() async {
+        // Await recognition, leaving the brief success feedback visible to assertions.
+        for _ in 0..<1000 where frameTextScanState == .scanning {
+            try? await Task.sleep(for: .milliseconds(10), clock: .continuous)
+        }
+    }
+#endif
 
     /// Reprocess OCR for the current frame (developer tool)
     /// Clears existing OCR data and re-enqueues the frame for processing
@@ -1130,11 +1647,44 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Whether search highlight is currently being displayed
     @Published public var isShowingSearchHighlight: Bool = false
 
-    /// Timer to auto-dismiss search highlight
-    private var searchHighlightTimer: Timer?
+    public var isSearchResultNavigationModeActive: Bool {
+        searchHighlightMode == .matchedNodes &&
+        normalizedRestorableSearchHighlightQuery(searchHighlightQuery) != nil
+    }
+
+    private var pendingSearchHighlightRevealTask: Task<Void, Never>?
+    private var pendingSearchHighlightResetTask: Task<Void, Never>?
+    private var searchResultNavigationGeneration: UInt64 = 0
+
+    enum SearchResultNavigationTrigger {
+        case button
+        case keyboard
+
+        var metricTrigger: String {
+            switch self {
+            case .button:
+                return "button"
+            case .keyboard:
+                return "keyboard"
+            }
+        }
+    }
+
+    var searchResultHighlightNavigationState: SearchViewModel.ResultNavigationState? {
+        guard isSearchResultNavigationModeActive,
+              !hasActiveInFrameSearchQuery else {
+            return nil
+        }
+        return searchViewModel.selectedResultNavigationState
+    }
 
     private var hasActiveInFrameSearchQuery: Bool {
         !inFrameSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private enum FrameNavigationContext: Equatable {
+        case manual
+        case searchResult
     }
 
     /// Timer for periodic processing status refresh while timeline is open
@@ -1167,6 +1717,16 @@ public class SimpleTimelineViewModel: ObservableObject {
         isMoreOptionsMenuVisible = false
     }
 
+    enum TimelineContextMenuPresentationSource {
+        case secondaryClick
+        case actionBubble
+    }
+
+    enum TimelineContextMenuDismissReason {
+        case standard
+        case scroll
+    }
+
     // MARK: - Timeline Context Menu State (for right-click on timeline tape)
 
     /// Whether the timeline context menu is visible
@@ -1177,6 +1737,9 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// The segment index that was right-clicked on the timeline
     @Published public var timelineContextMenuSegmentIndex: Int? = nil
+
+    /// Whether to show the top hint teaching that the tape also supports right-click.
+    @Published public private(set) var showTimelineTapeRightClickHintBanner: Bool = false
 
     /// Whether the tag submenu is visible
     @Published public var showTagSubmenu: Bool = false
@@ -1203,16 +1766,23 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Draft file attachments for the pending comment
     @Published public var newCommentAttachmentDrafts: [CommentAttachmentDraft] = []
 
-    /// Existing comments linked to the selected timeline block (deduplicated by comment ID)
+    /// Metrics source for actions taken from the currently open comment composer session.
+    private var currentCommentMetricsSource = "timeline_comment_submenu"
+
+    /// Existing comments linked to the currently selected timeline block thread.
     @Published public var selectedBlockComments: [SegmentComment] = []
 
-    /// Preferred fallback segment context for each selected-block comment.
+    /// Preferred fallback segment context for each selected-thread comment.
     private var selectedBlockCommentPreferredSegmentByID: [Int64: SegmentID] = [:]
 
-    /// Whether existing comments are loading for the selected timeline block
+    private var activeBlockCommentsLoadSegmentIDValues: [Int64]?
+    private var blockCommentsLoadTask: Task<Void, Never>?
+    private var blockCommentsLoadVersion: UInt64 = 0
+
+    /// Whether existing comments are loading for the currently selected segment thread.
     @Published public var isLoadingBlockComments: Bool = false
 
-    /// Optional error surfaced when loading selected block comments fails
+    /// Optional error surfaced when loading selected segment comments fails
     @Published public var blockCommentsLoadError: String? = nil
 
     /// Flattened timeline rows for "All Comments" browsing.
@@ -1288,10 +1858,25 @@ public class SimpleTimelineViewModel: ObservableObject {
     @Published public var hidingSegmentBlockRange: ClosedRange<Int>? = nil
 
     private static let timelineMenuDismissAnimationDuration: TimeInterval = 0.15
+    private var timelineContextMenuPresentationSource: TimelineContextMenuPresentationSource?
+    private var timelineTapeRightClickHintDismissTask: Task<Void, Never>?
 
     /// Dismiss the timeline context menu
     public func dismissTimelineContextMenu() {
+        dismissTimelineContextMenu(reason: .standard)
+    }
+
+    func dismissTimelineContextMenu(reason: TimelineContextMenuDismissReason) {
+        let shouldShowRightClickHint =
+            reason == .scroll &&
+            timelineContextMenuPresentationSource == .actionBubble &&
+            showTimelineContextMenu &&
+            !showTagSubmenu &&
+            !showCommentSubmenu &&
+            !showNewTagInput
+
         let resetMenuState = {
+            self.cancelSelectedBlockCommentsLoad()
             self.showTimelineContextMenu = false
             self.showTagSubmenu = false
             self.showCommentSubmenu = false
@@ -1311,6 +1896,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             self.isAllCommentsBrowserActive = false
             self.returnToThreadCommentsSignal = 0
             self.selectedSegmentTags = []
+            self.timelineContextMenuPresentationSource = nil
             self.resetCommentTimelineState()
             self.resetCommentSearchState()
         }
@@ -1323,6 +1909,10 @@ public class SimpleTimelineViewModel: ObservableObject {
         } else {
             resetMenuState()
         }
+
+        if shouldShowRightClickHint {
+            showTimelineTapeRightClickHint()
+        }
     }
 
     /// Dismiss only the comment submenu with an explicit fade-out phase.
@@ -1331,6 +1921,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         guard showCommentSubmenu else { return }
 
         withAnimation(.easeOut(duration: Self.timelineMenuDismissAnimationDuration)) {
+            self.cancelSelectedBlockCommentsLoad()
             self.showCommentSubmenu = false
             self.isCommentLinkPopoverPresented = false
             self.showTagSubmenu = false
@@ -1354,8 +1945,10 @@ public class SimpleTimelineViewModel: ObservableObject {
             self.isAddingComment = false
             self.isAllCommentsBrowserActive = false
             self.returnToThreadCommentsSignal = 0
+            self.timelineContextMenuPresentationSource = nil
             self.resetCommentTimelineState()
             self.resetCommentSearchState()
+            self.currentCommentMetricsSource = "timeline_comment_submenu"
         }
     }
 
@@ -1423,6 +2016,9 @@ public class SimpleTimelineViewModel: ObservableObject {
         filterDropdownAnchorFrame = anchorFrame
         filterAnchorFrames[type] = anchorFrame
         activeFilterDropdown = type
+        if type == .apps {
+            startAvailableAppsForFilterLoadIfNeeded()
+        }
         // `.advanced` is rendered inline in the panel, not as a popover.
         isFilterDropdownOpen = type != .none && type != .advanced
         if type != .dateRange {
@@ -1452,6 +2048,24 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Whether apps for filter are currently being loaded
     @Published public var isLoadingAppsForFilter = false
+
+    /// Whether the timeline app filter is waiting on a live Rewind refresh.
+    @Published public var isRefreshingRewindAppsForFilter = false
+
+    /// Prevent repeated installed-app scans when the loaded result is legitimately empty.
+    private var hasLoadedInstalledAppsForFilter = false
+
+    /// Prevent repeated historical-app scans when the loaded result is legitimately empty.
+    private var hasLoadedHistoricalAppsForFilter = false
+
+    /// Tracks which effective Rewind context produced `otherAppsForFilter`.
+    private var lastHistoricalAppsForFilterContext: RewindAppBundleIDCacheContext?
+
+    /// Coalesced task for loading app-filter data.
+    private var availableAppsForFilterLoadTask: Task<Void, Never>?
+
+    /// Delayed task for loading non-app filter support data after the panel animation.
+    private var filterPanelSupportingDataLoadTask: Task<Void, Never>?
 
     /// Map of segment IDs to their tag IDs (for efficient tag filtering)
     @Published public var segmentTagsMap: [Int64: Set<Int64>] = [:] {
@@ -1498,6 +2112,9 @@ public class SimpleTimelineViewModel: ObservableObject {
     private static let commentSearchPageSize = 10
     /// Debounce delay for comment search input.
     private static let commentSearchDebounceNanoseconds: UInt64 = 250_000_000
+    /// Latest-wins tape-indicator refresh task triggered by external mutations.
+    private var tapeIndicatorRefreshTask: Task<Void, Never>?
+    private var tapeIndicatorRefreshVersion: UInt64 = 0
 
     /// Number of active filters (for badge display)
     public var activeFilterCount: Int {
@@ -1507,6 +2124,868 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Whether pending filters differ from applied filters
     public var hasPendingFilterChanges: Bool {
         pendingFilterCriteria != filterCriteria
+    }
+
+    /// Timeline loads should default to focused stream in native multi-display mode.
+    /// Rewind remains visible because it aliases frames as focused.
+    ///
+    /// In pinned mode we intentionally keep a union timeline (do NOT force displayID)
+    /// so scrubbing span is not reduced to the pinned display's sparse frame count.
+    /// The pinned primary view is resolved via carry-forward nearest-frame logic.
+    private func applyingDisplayPolicy(to filters: FilterCriteria?) -> FilterCriteria {
+        var result = filters ?? FilterCriteria()
+        guard isMultiDisplayEnabled || availableDisplayIDs.count > 1 else { return result }
+        if isPrimaryDisplayPinned, primaryDisplayID != 0 {
+            result.displayID = nil
+            result.focusedOnly = nil
+        } else if result.focusedOnly == nil {
+            result.focusedOnly = true
+        }
+        return result
+    }
+
+    private var effectiveTimelineFilters: FilterCriteria {
+        var effective = filterCriteria
+        if isPrimaryDisplayPinned, primaryDisplayID != 0 {
+            // Keep union tape while pinned, otherwise sparse displays collapse timeline length.
+            // Clearing displayID preserves full scrubbing range across active displays.
+            effective.displayID = nil
+            // Show full stream while pinned (not only globally-focused frames).
+            effective.focusedOnly = nil
+        } else if isMultiDisplayEnabled, effective.focusedOnly == nil {
+            // Default tape remains focused stream only in active multi-display mode.
+            effective.focusedOnly = true
+        }
+        return effective
+    }
+
+    // MARK: - Multi-Display State (PIP for secondary displays)
+
+    /// Display IDs that have frames in the current time range
+    @Published public var availableDisplayIDs: [UInt32] = []
+
+    /// The display ID currently shown fullscreen.
+    /// Default: follows active display for current segment.
+    /// Override: per-segment swap or global pin.
+    @Published public var primaryDisplayID: UInt32 = 0
+
+    /// Whether primary display selection is pinned by user swap (persistent until changed).
+    @Published public var isPrimaryDisplayPinned: Bool = false
+
+    /// Resolve pixels and every frame-scoped action together. The tape keeps its
+    /// union timestamp; a sparse pinned display may carry an older frame forward.
+    @Published private var pinnedPrimaryFrame: TimelineFrame?
+    private var pinnedPrimaryAnchorID: FrameID?
+    private var pinnedPrimaryResolutionGeneration: UInt64 = 0
+
+    private func invalidatePinnedPrimaryFrame() {
+        presentationWorkGeneration &+= 1
+        pinnedPrimaryResolutionGeneration &+= 1
+        pinnedPrimaryFrame = nil
+        pinnedPrimaryAnchorID = nil
+        resetFrameTextScan()
+        cancelPresentationOverlayTasks()
+        cancelForegroundFrameLoad(reason: "primary display changed")
+        clearCurrentFrameOverlayPresentation()
+        clearCurrentImagePresentation()
+        clearWaitingFallbackImage()
+    }
+
+    private func resolvePinnedPrimaryFrame() async {
+        guard isPrimaryDisplayPinned, let anchor = currentTapeFrame else { return }
+        let displayID = primaryDisplayID
+        guard anchor.frame.metadata.displayID != displayID else { return }
+        let generation = pinnedPrimaryResolutionGeneration
+        let resolved: FrameWithVideoInfo?
+        #if DEBUG
+        if let lookup = test_frameOverlayLoadHooks.getNearestDisplayFrame {
+            resolved = try? await lookup(displayID, anchor.frame.timestamp)
+        } else {
+            resolved = try? await coordinator.getNearestFrame(displayID: displayID, before: anchor.frame.timestamp)
+        }
+        #else
+        resolved = try? await coordinator.getNearestFrame(displayID: displayID, before: anchor.frame.timestamp)
+        #endif
+        guard !Task.isCancelled, generation == pinnedPrimaryResolutionGeneration,
+              isPrimaryDisplayPinned, primaryDisplayID == displayID,
+              currentTapeFrame?.frame.id == anchor.frame.id else { return }
+        let next = resolved.flatMap { deletedFrameIDs.contains($0.frame.id) ? nil : TimelineFrame(frameWithVideoInfo: $0) }
+        let changed = pinnedPrimaryAnchorID != anchor.frame.id || pinnedPrimaryFrame != next
+        pinnedPrimaryAnchorID = anchor.frame.id
+        pinnedPrimaryFrame = next
+        if changed {
+            resetFrameTextScan()
+            cancelPresentationOverlayTasks()
+            clearCurrentFrameOverlayPresentation()
+            prepareCurrentFramePresentationState(for: next, previousTimelineFrame: nil)
+            loadImageIfNeeded()
+        }
+    }
+
+    /// Secondary display frames for PIP overlay (one per non-primary display)
+    @Published public var secondaryDisplayFrames: [(displayID: UInt32, videoInfo: FrameVideoInfo?)] = []
+
+    /// Persisted display names loaded from database (fallback when display is currently disconnected).
+    private var persistedDisplayNames: [UInt32: String] = [:]
+
+    /// Signature for the in-memory PIP cache over the current loaded timeline window.
+    private struct PIPDisplayCacheSignature: Equatable {
+        let rangeStartMs: Int64
+        let rangeEndMs: Int64
+        let displayIDs: [UInt32]
+    }
+
+    /// Cached per-display frame stream for PIP carry-forward.
+    private struct PIPDisplayCacheEntry {
+        /// Frames inside the current loaded window, sorted ascending by timestamp.
+        let frames: [FrameWithVideoInfo]
+        /// Seed frame before window start for carry-forward.
+        let frameBeforeWindow: FrameWithVideoInfo?
+        /// True when the range query hit the configured limit.
+        let isTruncated: Bool
+        /// True when the build failed and runtime fallback should be used.
+        let buildFailed: Bool
+    }
+
+    /// Full in-memory cache for all active displays over the loaded window.
+    private struct PIPDisplayFrameCache {
+        let signature: PIPDisplayCacheSignature
+        let rangeStart: Date
+        let rangeEnd: Date
+        let entriesByDisplay: [UInt32: PIPDisplayCacheEntry]
+    }
+
+    /// Result of resolving a display frame from cache.
+    private struct PIPDisplayResolution {
+        let videoInfo: FrameVideoInfo?
+        /// If true, caller should fallback to DB nearest-frame query for correctness.
+        let needsFallbackQuery: Bool
+    }
+
+    /// Whether multi-display recording is enabled (read from settings)
+    private var isMultiDisplayEnabled: Bool {
+        UserDefaults(suiteName: AppPaths.settingsSuiteName)?.bool(forKey: "recordAllDisplays") ?? false
+    }
+
+    /// Last observed multi-display setting value. Used to detect runtime flips while timeline is cached.
+    private var lastKnownMultiDisplayEnabled: Bool
+
+    /// Lower bound for per-display cache build query size.
+    private static let pipPerDisplayQueryMinLimit = WindowConfig.maxFrames
+
+    /// Upper bound for per-display cache build query size.
+    private static let pipPerDisplayQueryMaxLimit = 5_000
+
+    /// Capture cadence estimate used to size cache build queries.
+    private static let pipCaptureIntervalEstimateSeconds: TimeInterval = 2.0
+
+    /// Safety buffer appended to estimated per-display query size.
+    private static let pipPerDisplayQuerySafetyBuffer = 120
+
+    /// A frame is display-identifiable when native multi-display metadata resolved a non-zero display ID.
+    /// Rewind frames are exempt because that source does not carry per-display metadata.
+    private func hasIdentifiableDisplay(_ frame: FrameReference) -> Bool {
+        guard isMultiDisplayEnabled, frame.source == .native else { return true }
+        return frame.metadata.displayID != 0
+    }
+
+    /// Drop native payload rows that do not map to a concrete display in multi-display mode.
+    private func filterTimelinePayloadsWithoutIdentifiableDisplay(
+        _ payloads: [TimelineFramePayload],
+        context: String
+    ) -> [TimelineFramePayload] {
+        let filtered = payloads.filter { hasIdentifiableDisplay($0.frame) }
+        let droppedCount = payloads.count - filtered.count
+        if droppedCount > 0 {
+            Log.warning(
+                "[MultiDisplay] Dropped \(droppedCount) timeline payload(s) without identifiable display in \(context)",
+                category: .ui
+            )
+        }
+        return filtered
+    }
+
+    /// Convert one-query timeline payloads into view-model timeline frames.
+    /// Secondary display payloads are already attached in each payload row.
+    private func makeTimelineFrames(
+        from payloads: [TimelineFramePayload],
+        reverseOrder: Bool = false,
+        context: String
+    ) async -> [TimelineFrame] {
+        let filtered = filterTimelinePayloadsWithoutIdentifiableDisplay(payloads, context: context)
+        let ordered = reverseOrder ? Array(filtered.reversed()) : filtered
+
+        guard !ordered.isEmpty else { return [] }
+
+        return ordered.map {
+            TimelineFrame(
+                frame: $0.frame,
+                videoInfo: $0.videoInfo,
+                processingStatus: $0.processingStatus,
+                secondaryFrames: $0.secondaryFrames
+            )
+        }
+    }
+
+    /// Remove unknown/null display IDs from multi-display UI state.
+    private func filterIdentifiableDisplayIDs(_ displayIDs: [UInt32], context: String) -> [UInt32] {
+        let filtered = displayIDs.filter { $0 != 0 }
+        let droppedCount = displayIDs.count - filtered.count
+        if droppedCount > 0 {
+            Log.warning(
+                "[MultiDisplay] Dropped \(droppedCount) unknown display ID(s) in \(context)",
+                category: .ui
+            )
+        }
+        return filtered
+    }
+
+    /// Current primary display label for UI badges/buttons.
+    public var primaryDisplayLabel: String {
+        displayLabel(for: primaryDisplayID)
+    }
+
+    /// Resolve which display should be shown in the primary area.
+    /// Priority:
+    /// 1) pinned display (global)
+    /// 2) active display from current frame segment
+    /// 3) first available display fallback
+    private func resolvePrimaryDisplayID(for frame: FrameReference?, displayIDs: [UInt32]? = nil) -> UInt32? {
+        let available = displayIDs ?? availableDisplayIDs
+
+        func isAvailable(_ id: UInt32) -> Bool {
+            available.isEmpty || available.contains(id)
+        }
+
+        // User pin is authoritative. Do not auto-remap pinned primary to another
+        // display just because the currently loaded window doesn't include it yet.
+        if isPrimaryDisplayPinned, primaryDisplayID != 0 {
+            return primaryDisplayID
+        }
+
+        if let activeDisplay = frame?.metadata.displayID, activeDisplay != 0, isAvailable(activeDisplay) {
+            return activeDisplay
+        }
+
+        if let first = available.first {
+            return first
+        }
+
+        return primaryDisplayID != 0 ? primaryDisplayID : nil
+    }
+
+    /// Apply resolved primary display selection for current timeline position.
+    private func syncPrimaryDisplaySelection() {
+        guard let resolved = resolvePrimaryDisplayID(for: currentTapeFrame?.frame) else { return }
+        if primaryDisplayID != resolved {
+            primaryDisplayID = resolved
+        }
+    }
+
+    /// Reload the timeline tape after display policy changes (pin/unpin).
+    /// Keeps user near current context when possible.
+    private func reloadTimelineForDisplayPolicyChange() {
+        let anchorTimestamp = currentTimestamp
+        Task { @MainActor in
+            if let anchorTimestamp {
+                await reloadFramesAroundTimestamp(anchorTimestamp)
+            } else {
+                await loadMostRecentFrame()
+            }
+            await updateMultiDisplayState()
+        }
+    }
+
+    /// Pin a specific display globally across the timeline.
+    private func recordMultiDisplayAction(_ action: String) {
+        Task {
+            try? await coordinator.recordMetricEvent(
+                metricType: .multiDisplayAction,
+                metadata: "{\"action\":\"\(action)\"}"
+            )
+        }
+    }
+
+    public func swapToDisplay(_ displayID: UInt32, preferredVideoInfo: FrameVideoInfo? = nil) {
+        recordMultiDisplayAction("switch")
+        guard displayID != 0 else { return }
+        let oldPrimary = primaryDisplayID
+        let wasPinned = isPrimaryDisplayPinned
+        primaryDisplayID = displayID
+        isPrimaryDisplayPinned = true
+        presentTimelineHUDToast(message: "Pinned \(displayLabel(for: displayID))")
+
+        invalidatePinnedPrimaryFrame()
+
+        Log.info(
+            "[MultiDisplay] Pinned display globally: \(oldPrimary) -> \(displayID), wasPinned=\(wasPinned)",
+            category: .ui
+        )
+        reloadTimelineForDisplayPolicyChange()
+    }
+
+    /// Pin the currently shown display globally.
+    /// Kept as a compatibility wrapper for existing UI call sites.
+    public func pinCurrentDisplayAcrossSegments() {
+        guard primaryDisplayID != 0 else { return }
+        swapToDisplay(primaryDisplayID, preferredVideoInfo: currentVideoInfo)
+    }
+
+    /// Pin a specific display globally.
+    /// Kept as a compatibility wrapper for existing UI call sites.
+    public func pinDisplayAcrossSegments(_ displayID: UInt32) {
+        recordMultiDisplayAction("pin")
+        swapToDisplay(displayID)
+    }
+
+    /// Remove global pin and return to active display mode.
+    public func unpinPrimaryDisplay() {
+        recordMultiDisplayAction("unpin")
+        guard isPrimaryDisplayPinned else { return }
+        isPrimaryDisplayPinned = false
+        invalidatePinnedPrimaryFrame()
+        syncPrimaryDisplaySelection()
+        presentTimelineHUDToast(message: "Showing Active Display")
+        Log.info("[MultiDisplay] Unpinned primary display; returning to active display mode", category: .ui)
+        reloadTimelineForDisplayPolicyChange()
+    }
+
+    /// Show a global top-center HUD toast and auto-dismiss shortly after.
+    public func presentTimelineHUDToast(message: String, duration: TimeInterval = 1.4) {
+        timelineHUDToastDismissTask?.cancel()
+
+        timelineHUDToastMessage = message
+        withAnimation(.easeInOut(duration: 0.35)) {
+            showTimelineHUDToast = true
+        }
+
+        timelineHUDToastDismissTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(for: .seconds(max(duration, 0)), clock: .continuous)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.45)) {
+                self.showTimelineHUDToast = false
+            }
+            // Keep the view mounted through fade-out, then clear message.
+            try? await Task.sleep(for: .milliseconds(500), clock: .continuous)
+            guard !Task.isCancelled else { return }
+            if !self.showTimelineHUDToast {
+                self.timelineHUDToastMessage = nil
+            }
+        }
+    }
+
+    /// Update primary override + secondary display frames for the current timestamp (PIP carry-forward).
+    func updateSecondaryDisplayFrames() async {
+        let anchorID = currentTapeFrame?.frame.id
+        let generation = pinnedPrimaryResolutionGeneration
+        await resolvePinnedPrimaryFrame()
+        guard !Task.isCancelled, currentTapeFrame?.frame.id == anchorID,
+              pinnedPrimaryResolutionGeneration == generation else { return }
+        guard availableDisplayIDs.count > 1 else {
+            secondaryDisplayFrames = []
+            clearPIPDisplayFrameCache()
+            return
+        }
+
+        guard let timestamp = currentTapeFrame?.frame.timestamp else {
+            secondaryDisplayFrames = []
+            return
+        }
+
+        syncPrimaryDisplaySelection()
+        let effectivePrimaryDisplayID = primaryDisplayID
+        let allDisplayIDs = availableDisplayIDs.sorted()
+        let connectedDisplayIDs: Set<UInt32>
+        do {
+            connectedDisplayIDs = Set(try await coordinator.getConnectedDisplayIDs(at: timestamp))
+        } catch {
+            Log.error("[MultiDisplay] Failed to resolve connected displays at \(timestamp): \(error)", category: .ui)
+            connectedDisplayIDs = Set(allDisplayIDs)
+        }
+
+        let displayIDs = allDisplayIDs.filter { displayID in
+            // Fallback behavior: if no display segments exist yet, use all displays found in frame data.
+            if connectedDisplayIDs.isEmpty {
+                return true
+            }
+            // Always keep the effective primary display to avoid blank primary playback if metadata lags.
+            return connectedDisplayIDs.contains(displayID) || displayID == effectivePrimaryDisplayID
+        }
+
+        if displayIDs.count <= 1 {
+            secondaryDisplayFrames = []
+            clearPIPDisplayFrameCache()
+            return
+        }
+
+        let cacheSignature = makePIPDisplayCacheSignature(displayIDs: displayIDs)
+
+        if let signature = cacheSignature {
+            schedulePIPDisplayFrameCacheBuildIfNeeded(signature: signature)
+        }
+
+        var resolvedByDisplay: [UInt32: PIPDisplayResolution] = [:]
+        var displaysNeedingDBLookup = Set(displayIDs)
+
+        if let signature = cacheSignature,
+           let cache = pipDisplayFrameCache,
+           cache.signature == signature {
+            for displayID in displayIDs {
+                let resolution = resolvePIPDisplayVideoInfo(
+                    displayID: displayID,
+                    at: timestamp,
+                    cache: cache
+                )
+                if resolution.needsFallbackQuery {
+                    continue
+                }
+                resolvedByDisplay[displayID] = resolution
+                displaysNeedingDBLookup.remove(displayID)
+            }
+        }
+
+        if !displaysNeedingDBLookup.isEmpty {
+            let fallbackOrder = displayIDs.filter { displaysNeedingDBLookup.contains($0) }
+            let fallbackResults = await fetchNearestVideoInfoForDisplays(
+                fallbackOrder,
+                before: timestamp
+            )
+            for displayID in fallbackOrder {
+                resolvedByDisplay[displayID] = fallbackResults[displayID] ??
+                    PIPDisplayResolution(videoInfo: nil, needsFallbackQuery: false)
+            }
+        }
+
+        var newSecondaryFrames: [(displayID: UInt32, videoInfo: FrameVideoInfo?)] = []
+
+        for displayID in displayIDs {
+            let videoInfo = resolvedByDisplay[displayID]?.videoInfo
+
+            if displayID == effectivePrimaryDisplayID {
+                continue
+            } else {
+                newSecondaryFrames.append((displayID: displayID, videoInfo: videoInfo))
+            }
+        }
+
+        guard !Task.isCancelled, currentTapeFrame?.frame.id == anchorID,
+              pinnedPrimaryResolutionGeneration == generation else { return }
+        secondaryDisplayFrames = newSecondaryFrames
+    }
+
+    /// Build a compact signature for the currently loaded timeline window + active displays.
+    private func makePIPDisplayCacheSignature(displayIDs: [UInt32]) -> PIPDisplayCacheSignature? {
+        guard let rangeStart = oldestLoadedTimestamp, let rangeEnd = newestLoadedTimestamp else {
+            return nil
+        }
+
+        return PIPDisplayCacheSignature(
+            rangeStartMs: Int64((rangeStart.timeIntervalSince1970 * 1000).rounded()),
+            rangeEndMs: Int64((rangeEnd.timeIntervalSince1970 * 1000).rounded()),
+            displayIDs: displayIDs.sorted()
+        )
+    }
+
+    /// Estimate a per-display query limit for building the in-memory PIP cache.
+    private func estimatePIPPerDisplayQueryLimit(rangeStart: Date, rangeEnd: Date) -> Int {
+        let durationSeconds = max(0, rangeEnd.timeIntervalSince(rangeStart))
+        let estimatedFrames = Int(ceil(durationSeconds / Self.pipCaptureIntervalEstimateSeconds))
+        let baseLimit = max(
+            Self.pipPerDisplayQueryMinLimit,
+            estimatedFrames + Self.pipPerDisplayQuerySafetyBuffer
+        )
+        return min(baseLimit, Self.pipPerDisplayQueryMaxLimit)
+    }
+
+    /// Start a background cache build if we don't already have a valid one for this signature.
+    private func schedulePIPDisplayFrameCacheBuildIfNeeded(signature: PIPDisplayCacheSignature) {
+        if pipDisplayFrameCache?.signature == signature {
+            return
+        }
+
+        if pipDisplayFrameCacheBuildSignature == signature {
+            return
+        }
+
+        pipDisplayFrameCacheBuildTask?.cancel()
+        pipDisplayFrameCacheBuildSignature = signature
+
+        pipDisplayFrameCacheBuildTask = Task { [weak self] in
+            guard let self else { return }
+
+            let cache = await self.buildPIPDisplayFrameCache(for: signature)
+            guard !Task.isCancelled else { return }
+
+            guard self.pipDisplayFrameCacheBuildSignature == signature else { return }
+
+            self.pipDisplayFrameCache = cache
+            self.pipDisplayFrameCacheBuildTask = nil
+            self.pipDisplayFrameCacheBuildSignature = nil
+
+            // Apply freshly built cache on the next coalesced update.
+            self.schedulePIPUpdate()
+        }
+    }
+
+    /// Build per-display frame streams for the loaded window so scrubbing can resolve in-memory.
+    private func buildPIPDisplayFrameCache(for signature: PIPDisplayCacheSignature) async -> PIPDisplayFrameCache {
+        let rangeStart = Date(timeIntervalSince1970: Double(signature.rangeStartMs) / 1000.0)
+        let rangeEnd = Date(timeIntervalSince1970: Double(signature.rangeEndMs) / 1000.0)
+        let perDisplayLimit = estimatePIPPerDisplayQueryLimit(rangeStart: rangeStart, rangeEnd: rangeEnd)
+
+        typealias BuildResult = (
+            displayID: UInt32,
+            frames: [FrameWithVideoInfo],
+            frameBeforeWindow: FrameWithVideoInfo?,
+            isTruncated: Bool,
+            buildFailed: Bool,
+            errorDescription: String?
+        )
+
+        let coordinator = self.coordinator
+        let buildResults = await withTaskGroup(
+            of: BuildResult.self,
+            returning: [UInt32: BuildResult].self
+        ) { group in
+            for displayID in signature.displayIDs {
+                group.addTask { [coordinator] in
+                    do {
+                        let displayFilter = FilterCriteria(
+                            selectedApps: nil,
+                            appFilterMode: .include,
+                            selectedSources: Set([.native]),
+                            hiddenFilter: .showAll,
+                            selectedTags: nil,
+                            tagFilterMode: .include,
+                            windowNameFilter: nil,
+                            browserUrlFilter: nil,
+                            startDate: nil,
+                            endDate: nil,
+                            displayID: displayID,
+                            focusedOnly: nil
+                        )
+
+                        let framesInRange = try await coordinator.getFramesWithVideoInfo(
+                            from: rangeStart,
+                            to: rangeEnd,
+                            limit: perDisplayLimit,
+                            filters: displayFilter
+                        ).sorted { $0.frame.timestamp < $1.frame.timestamp }
+
+                        let frameBeforeWindow = try? await coordinator.getNearestFrame(
+                            displayID: displayID,
+                            before: rangeStart
+                        )
+
+                        return (
+                            displayID: displayID,
+                            frames: framesInRange,
+                            frameBeforeWindow: frameBeforeWindow,
+                            isTruncated: framesInRange.count >= perDisplayLimit,
+                            buildFailed: false,
+                            errorDescription: nil
+                        )
+                    } catch {
+                        return (
+                            displayID: displayID,
+                            frames: [],
+                            frameBeforeWindow: nil,
+                            isTruncated: false,
+                            buildFailed: true,
+                            errorDescription: String(describing: error)
+                        )
+                    }
+                }
+            }
+
+            var results: [UInt32: BuildResult] = [:]
+            for await result in group {
+                results[result.displayID] = result
+            }
+            return results
+        }
+
+        var entriesByDisplay: [UInt32: PIPDisplayCacheEntry] = [:]
+        for displayID in signature.displayIDs {
+            if let result = buildResults[displayID] {
+                if let errorDescription = result.errorDescription {
+                    Log.error(
+                        "[MultiDisplay] Failed to build PIP cache for display \(displayID): \(errorDescription)",
+                        category: .ui
+                    )
+                }
+
+                entriesByDisplay[displayID] = PIPDisplayCacheEntry(
+                    frames: result.frames,
+                    frameBeforeWindow: result.frameBeforeWindow,
+                    isTruncated: result.isTruncated,
+                    buildFailed: result.buildFailed
+                )
+            } else {
+                entriesByDisplay[displayID] = PIPDisplayCacheEntry(
+                    frames: [],
+                    frameBeforeWindow: nil,
+                    isTruncated: false,
+                    buildFailed: true
+                )
+            }
+        }
+
+        if Self.isVerboseTimelineLoggingEnabled {
+            let totalCachedFrames = entriesByDisplay.values.reduce(0) { $0 + $1.frames.count }
+            Log.debug(
+                "[MultiDisplay] Built PIP cache: displays=\(signature.displayIDs.count), totalFrames=\(totalCachedFrames), range=\(rangeStart)→\(rangeEnd)",
+                category: .ui
+            )
+        }
+
+        return PIPDisplayFrameCache(
+            signature: signature,
+            rangeStart: rangeStart,
+            rangeEnd: rangeEnd,
+            entriesByDisplay: entriesByDisplay
+        )
+    }
+
+    /// Resolve a display's carry-forward frame from the in-memory cache.
+    private func resolvePIPDisplayVideoInfo(
+        displayID: UInt32,
+        at timestamp: Date,
+        cache: PIPDisplayFrameCache
+    ) -> PIPDisplayResolution {
+        guard let entry = cache.entriesByDisplay[displayID] else {
+            return PIPDisplayResolution(videoInfo: nil, needsFallbackQuery: true)
+        }
+
+        if entry.buildFailed {
+            return PIPDisplayResolution(videoInfo: nil, needsFallbackQuery: true)
+        }
+
+        let frames = entry.frames
+        guard !frames.isEmpty else {
+            return PIPDisplayResolution(
+                videoInfo: entry.frameBeforeWindow?.videoInfo,
+                needsFallbackQuery: false
+            )
+        }
+
+        if timestamp < frames[0].frame.timestamp {
+            return PIPDisplayResolution(
+                videoInfo: entry.frameBeforeWindow?.videoInfo,
+                needsFallbackQuery: false
+            )
+        }
+
+        // Upper-bound binary search for the last frame with timestamp <= current timestamp.
+        var low = 0
+        var high = frames.count
+        while low < high {
+            let mid = (low + high) / 2
+            if frames[mid].frame.timestamp <= timestamp {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+
+        let resolvedIndex = max(0, low - 1)
+        let resolvedVideoInfo = frames[resolvedIndex].videoInfo
+        let isAtTail = resolvedIndex == frames.count - 1
+        let needsFallbackQuery = isAtTail && entry.isTruncated && timestamp < cache.rangeEnd
+
+        return PIPDisplayResolution(
+            videoInfo: resolvedVideoInfo,
+            needsFallbackQuery: needsFallbackQuery
+        )
+    }
+
+    /// Fallback path: fetch nearest frame per display directly from the DB.
+    private func fetchNearestVideoInfoForDisplays(
+        _ displayIDs: [UInt32],
+        before timestamp: Date
+    ) async -> [UInt32: PIPDisplayResolution] {
+        typealias SecondaryFetchResult = (displayID: UInt32, videoInfo: FrameVideoInfo?, errorDescription: String?)
+        let coordinator = self.coordinator
+        let fetchResults = await withTaskGroup(
+            of: SecondaryFetchResult.self,
+            returning: [UInt32: SecondaryFetchResult].self
+        ) { group in
+            for displayID in displayIDs {
+                group.addTask { [coordinator] in
+                    do {
+                        let nearestFrame = try await coordinator.getNearestFrame(
+                            displayID: displayID,
+                            before: timestamp
+                        )
+                        return (displayID: displayID, videoInfo: nearestFrame?.videoInfo, errorDescription: nil)
+                    } catch {
+                        return (
+                            displayID: displayID,
+                            videoInfo: nil,
+                            errorDescription: String(describing: error)
+                        )
+                    }
+                }
+            }
+
+            var results: [UInt32: SecondaryFetchResult] = [:]
+            for await result in group {
+                results[result.displayID] = result
+            }
+            return results
+        }
+
+        var resolved: [UInt32: PIPDisplayResolution] = [:]
+        for displayID in displayIDs {
+            guard let result = fetchResults[displayID] else {
+                resolved[displayID] = PIPDisplayResolution(videoInfo: nil, needsFallbackQuery: false)
+                continue
+            }
+
+            if let errorDescription = result.errorDescription {
+                Log.error(
+                    "[MultiDisplay] Failed to get nearest frame for display \(displayID): \(errorDescription)",
+                    category: .ui
+                )
+            }
+
+            resolved[displayID] = PIPDisplayResolution(
+                videoInfo: result.videoInfo,
+                needsFallbackQuery: false
+            )
+        }
+
+        return resolved
+    }
+
+    /// Clear PIP cache state (called when multi-display mode/window state changes).
+    private func clearPIPDisplayFrameCache() {
+        pinnedPrimaryResolutionGeneration &+= 1
+        secondaryDisplayFrames = []
+        pipDisplayFrameCacheBuildTask?.cancel()
+        pipDisplayFrameCacheBuildTask = nil
+        pipDisplayFrameCacheBuildSignature = nil
+        pipDisplayFrameCache = nil
+    }
+
+    /// Discover which displays are active in the loaded timeline range and auto-set primary.
+    /// This is data-driven from stored frames and should not depend on current capture settings.
+    func updateMultiDisplayState() async {
+        guard let oldest = oldestLoadedTimestamp, let newest = newestLoadedTimestamp else {
+            return
+        }
+
+        do {
+            let displays = try await coordinator.getDistinctDisplaysWithNames(from: oldest, to: newest)
+            let rawDisplayIDs = displays.map(\.displayID)
+            let displayIDs = filterIdentifiableDisplayIDs(rawDisplayIDs, context: "updateMultiDisplayState")
+            availableDisplayIDs = displayIDs
+            persistedDisplayNames = Dictionary(
+                uniqueKeysWithValues: displays.compactMap { entry in
+                    guard displayIDs.contains(entry.displayID),
+                          let name = entry.displayName,
+                          !name.isEmpty else { return nil }
+                    return (entry.displayID, name)
+                }
+            )
+
+            if displayIDs.count <= 1 {
+                secondaryDisplayFrames = []
+                clearPIPDisplayFrameCache()
+                // Keep explicit pin stable; only auto-select when unpinned.
+                if !isPrimaryDisplayPinned {
+                    if let onlyDisplay = displayIDs.first {
+                        primaryDisplayID = onlyDisplay
+                    } else {
+                        primaryDisplayID = 0
+                    }
+                }
+                return
+            }
+
+            syncPrimaryDisplaySelection()
+            await updateSecondaryDisplayFrames()
+        } catch {
+            Log.error("[MultiDisplay] Failed to update display state: \(error)", category: .ui)
+        }
+    }
+
+    /// User-facing display label with stable ordinal ordering.
+    public func displayLabel(for displayID: UInt32) -> String {
+        if let namedLabel = resolvedDisplayName(for: displayID) {
+            return namedLabel
+        }
+        if let persisted = persistedDisplayNames[displayID], !persisted.isEmpty {
+            return persisted
+        }
+
+        let sortedDisplays = availableDisplayIDs.sorted()
+        if let index = sortedDisplays.firstIndex(of: displayID) {
+            return "Display \(index + 1)"
+        }
+        return "Display"
+    }
+
+    /// Resolve a display label from NSScreen metadata, disambiguating duplicate monitor names.
+    private func resolvedDisplayName(for displayID: UInt32) -> String? {
+        let namedDisplays: [(displayID: UInt32, name: String)] = availableDisplayIDs.compactMap { id in
+            guard let name = systemDisplayName(for: id) else { return nil }
+            return (displayID: id, name: name)
+        }
+
+        guard !namedDisplays.isEmpty else { return nil }
+
+        let groupedByName = Dictionary(grouping: namedDisplays, by: { $0.name })
+        guard let entry = namedDisplays.first(where: { $0.displayID == displayID }) else {
+            return nil
+        }
+
+        guard let group = groupedByName[entry.name], group.count > 1 else {
+            return entry.name
+        }
+
+        let sortedIDs = group.map(\.displayID).sorted()
+        guard let duplicateIndex = sortedIDs.firstIndex(of: displayID) else {
+            return entry.name
+        }
+
+        return "\(entry.name) \(duplicateIndex + 1)"
+    }
+
+    /// System-provided display name for a CGDirectDisplayID when available.
+    private func systemDisplayName(for displayID: UInt32) -> String? {
+        for screen in NSScreen.screens {
+            guard
+                let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                screenNumber.uint32Value == displayID
+            else {
+                continue
+            }
+
+            let trimmed = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+
+            // For built-in displays, prefer the user's configured computer name.
+            if CGDisplayIsBuiltin(CGDirectDisplayID(displayID)) != 0 {
+                return computerDisplayName() ?? trimmed
+            }
+
+            return trimmed
+        }
+
+        return nil
+    }
+
+    /// User-assigned Mac name from system settings (used for the built-in display label).
+    private func computerDisplayName() -> String? {
+        guard
+            let rawName = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !rawName.isEmpty
+        else {
+            return nil
+        }
+        return rawName
     }
 
     // MARK: - Peek Mode State (view full timeline context while filtered)
@@ -1530,8 +3009,16 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Current pixels per frame based on zoom level
     public var pixelsPerFrame: CGFloat {
-        let range = TimelineConfig.basePixelsPerFrame - TimelineConfig.minPixelsPerFrame
-        return TimelineConfig.minPixelsPerFrame + (range * zoomLevel)
+        let clampedZoomLevel = zoomLevel.clamped(to: 0...TimelineConfig.maxZoomLevel)
+        let legacyRange = TimelineConfig.basePixelsPerFrame - TimelineConfig.minPixelsPerFrame
+
+        if clampedZoomLevel <= 1.0 {
+            return TimelineConfig.minPixelsPerFrame + (legacyRange * clampedZoomLevel)
+        }
+
+        let extendedRange = TimelineConfig.maxPixelsPerFrame - TimelineConfig.basePixelsPerFrame
+        let extendedProgress = (clampedZoomLevel - 1.0) / (TimelineConfig.maxZoomLevel - 1.0)
+        return TimelineConfig.basePixelsPerFrame + (extendedRange * extendedProgress)
     }
 
     /// Frame skip factor - how many frames to skip when displaying
@@ -1563,15 +3050,55 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     // MARK: - Derived Properties (computed from currentIndex)
 
-    /// Current timeline frame (frame + video info) - derived from currentIndex
-    public var currentTimelineFrame: TimelineFrame? {
+    /// Union-tape anchor for navigation and pagination, independent of a pinned display.
+    public var currentTapeFrame: TimelineFrame? {
         guard currentIndex >= 0 && currentIndex < frames.count else { return nil }
         return frames[currentIndex]
+    }
+
+    /// The frame actually displayed, including its metadata, OCR identity and video.
+    /// While a different pinned display is resolving, expose no actionable frame.
+    public var currentTimelineFrame: TimelineFrame? {
+        guard let anchor = currentTapeFrame else { return nil }
+        guard isPrimaryDisplayPinned, primaryDisplayID != 0,
+              anchor.frame.metadata.displayID != primaryDisplayID else { return anchor }
+        guard pinnedPrimaryAnchorID == anchor.frame.id,
+              pinnedPrimaryFrame?.frame.metadata.displayID == primaryDisplayID,
+              let frameID = pinnedPrimaryFrame?.frame.id, !deletedFrameIDs.contains(frameID) else { return nil }
+        return pinnedPrimaryFrame
     }
 
     /// Current frame reference - derived from currentIndex
     public var currentFrame: FrameReference? {
         currentTimelineFrame?.frame
+    }
+
+    var currentFrameHasInMemoryJPEGCache: Bool {
+        guard let frameID = currentTimelineFrame?.frame.id else { return false }
+        return hasInMemoryJPEGFrameData(frameID: frameID)
+    }
+
+    public var selectedCommentTargetTimelineFrame: TimelineFrame? {
+        guard let index = selectedCommentTargetIndex else {
+            return nil
+        }
+        return frames[index]
+    }
+
+    public var selectedCommentComposerTarget: CommentComposerTargetDisplayInfo? {
+        guard let index = selectedCommentTargetIndex,
+              index >= 0,
+              index < frames.count else { return nil }
+
+        let timelineFrame = frames[index]
+        let block = getBlock(forFrameAt: index)
+
+        return Self.makeCommentComposerTargetDisplayInfo(
+            timelineFrame: timelineFrame,
+            block: block,
+            availableTagsByID: availableTagsByID,
+            selectedSegmentTagIDs: Set(selectedSegmentTags.map { $0.value })
+        )
     }
 
     var displayableCurrentImage: NSImage? {
@@ -1624,6 +3151,26 @@ public class SimpleTimelineViewModel: ObservableObject {
         )
     }
 
+    var currentFrameStillUsesFreshCaptureSource: Bool {
+        switch currentFrameStillDisplayMode {
+        case .currentImage:
+            guard let currentFrameID = currentTimelineFrame?.frame.id,
+                  currentImage != nil,
+                  currentImageFrameID == currentFrameID else {
+                return false
+            }
+            return hasExternalCaptureStillInDiskFrameBuffer(frameID: currentFrameID)
+        case .waitingFallback:
+            guard let fallbackFrameID = waitingFallbackImageFrameID,
+                  waitingFallbackImage != nil else {
+                return false
+            }
+            return hasExternalCaptureStillInDiskFrameBuffer(frameID: fallbackFrameID)
+        case .none:
+            return false
+        }
+    }
+
     static func resolveCurrentFrameStillDisplayMode(
         currentFrameID: FrameID?,
         currentImageFrameID: FrameID?,
@@ -1651,46 +3198,23 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Video info for displaying the current frame - derived from currentIndex
     public var currentVideoInfo: FrameVideoInfo? {
-        guard let timelineFrame = currentTimelineFrame else {
-            // Only log if we haven't logged this state recently
-            if _lastLoggedVideoInfoFrameID != -1 {
-                Log.debug("[SimpleTimelineViewModel] currentVideoInfo: no currentTimelineFrame at index \(currentIndex)", category: .ui)
-                _lastLoggedVideoInfoFrameID = -1
-            }
+        guard let timelineFrame = currentTimelineFrame,
+              let info = timelineFrame.videoInfo,
+              info.frameIndex >= 0 else {
             return nil
-        }
-        guard let info = timelineFrame.videoInfo else {
-            if _lastLoggedVideoInfoFrameID != -2 {
-                Log.debug(
-                    "[SimpleTimelineViewModel] currentVideoInfo: frame \(timelineFrame.frame.id.value) has nil videoInfo, source=\(timelineFrame.frame.source), processingStatus=\(timelineFrame.processingStatus)",
-                    category: .ui
-                )
-                _lastLoggedVideoInfoFrameID = -2
-            }
-            return nil
-        }
-        guard info.frameIndex >= 0 else {
-            if _lastLoggedVideoInfoFrameID != -3 {
-                Log.debug("[SimpleTimelineViewModel] currentVideoInfo: frame \(timelineFrame.frame.id.value) has invalid frameIndex=\(info.frameIndex)", category: .ui)
-                _lastLoggedVideoInfoFrameID = -3
-            }
-            return nil
-        }
-        // Only log when frame ID changes
-        let frameID = timelineFrame.frame.id.value
-        if _lastLoggedVideoInfoFrameID != frameID {
-            Log.debug(
-                "[SimpleTimelineViewModel] currentVideoInfo: frame \(frameID) videoPath=\(info.videoPath), frameIndex=\(info.frameIndex), processingStatus=\(timelineFrame.processingStatus)",
-                category: .ui
-            )
-            _lastLoggedVideoInfoFrameID = frameID
         }
         return info
     }
 
-    /// Current timestamp - ALWAYS derived from the current frame
+    /// Video info currently shown in the primary/fullscreen area.
+    /// Uses pinned override when display is pinned; otherwise follows active timeline frame.
+    public var displayedPrimaryVideoInfo: FrameVideoInfo? {
+        currentVideoInfo
+    }
+
+    /// Scrub timestamp comes from the tape, even when a sparse display carries forward.
     public var currentTimestamp: Date? {
-        currentTimelineFrame?.frame.timestamp
+        currentTapeFrame?.frame.timestamp
     }
 
     // MARK: - Computed Properties for Timeline Tape
@@ -1872,7 +3396,10 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     deinit {
+        frameTextScanTask?.cancel()
         commentSearchTask?.cancel()
+        blockCommentsLoadTask?.cancel()
+        tapeIndicatorRefreshTask?.cancel()
         diskFrameBufferMemoryLogTask?.cancel()
         diskFrameBufferInactivityCleanupTask?.cancel()
         foregroundFrameLoadTask?.cancel()
@@ -1880,30 +3407,14 @@ public class SimpleTimelineViewModel: ObservableObject {
         cacheExpansionTask?.cancel()
         appBlockSnapshotBuildTask?.cancel()
         appBlockSnapshotApplyTask?.cancel()
+        availableAppsForFilterLoadTask?.cancel()
+        filterPanelSupportingDataLoadTask?.cancel()
         pendingDeleteCommitTask?.cancel()
-
-        MemoryLedger.set(
-            tag: Self.memoryLedgerDiskBufferTag,
-            bytes: 0,
-            count: 0,
-            unit: "frames",
-            function: "ui.timeline",
-            kind: "disk-frame-buffer"
-        )
-        MemoryLedger.set(
-            tag: Self.memoryLedgerFrameWindowTag,
-            bytes: 0,
-            count: 0,
-            unit: "frames",
-            function: "ui.timeline",
-            kind: "frame-window"
-        )
+        positionRecoveryHintDismissTask?.cancel()
+        Self.clearTimelineMemoryLedger()
     }
 
     // MARK: - Private State
-
-    /// Last logged frame ID for currentVideoInfo (prevents duplicate logs from SwiftUI view updates)
-    private var _lastLoggedVideoInfoFrameID: Int64?
 
     /// Sub-frame pixel offset for continuous tape scrolling.
     /// Represents how far the tape has moved beyond the current frame center.
@@ -1912,8 +3423,13 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Task for debouncing scroll end detection
     private var scrollDebounceTask: Task<Void, Never>?
 
+    /// Once the user scrubs during a visible timeline session, background refreshes should stop
+    /// auto-advancing the playhead until the next show cycle.
+    private var hasStartedScrubbingThisVisibleSession = false
+
     /// Task for tape drag momentum animation
     private var tapeDragMomentumTask: Task<Void, Never>?
+    private var presentationOverlayIdleTask: Task<Void, Never>?
 
     /// Task for polling OCR status when processing is in progress
     private var ocrStatusPollingTask: Task<Void, Never>?
@@ -1956,22 +3472,11 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     /// Disk-backed timeline frame buffer metadata (payload bytes are stored in Library/Caches).
-    private var diskFrameBufferIndex: [FrameID: DiskFrameBufferEntry] = [:] {
-        didSet {
-            let oldCount = oldValue.count
-            let newCount = diskFrameBufferIndex.count
-            diskFrameBufferBytes = Self.estimatedDiskFrameBufferBytes(diskFrameBufferIndex)
-            if oldCount != newCount {
-                if Self.isVerboseTimelineLoggingEnabled {
-                    Log.debug(
-                        "[Memory] diskFrameBuffer changed: \(oldCount) → \(newCount) frames (\(Self.formatBytes(diskFrameBufferBytes)))",
-                        category: .ui
-                    )
-                }
-            }
-        }
-    }
-    private var diskFrameBufferBytes: Int64 = 0
+    private var diskFrameBufferIndex = ByteCountedCacheIndex<FrameID, DiskFrameBufferEntry>(cost: { $0.sizeBytes })
+    private var diskFrameBufferBytes: Int64 { diskFrameBufferIndex.totalBytes }
+    private var diskFrameBufferGeneration: UInt64 = 0
+    private let diskFrameBufferEpoch = PreviewCacheEpoch()
+    private var diskFrameBufferEntryEpochs = PreviewCacheEntryEpochs<FrameID>()
     private var diskFrameBufferAccessSequence: UInt64 = 0
     private let diskFrameBufferDirectoryURL: URL
 
@@ -1985,10 +3490,22 @@ public class SimpleTimelineViewModel: ObservableObject {
     private static let diskFrameBufferInactivityTTLSeconds: TimeInterval = 60
     private static let diskFrameBufferUnindexedPruneAgeSeconds: TimeInterval = 20 * 60
     nonisolated private static let diskFrameBufferFilenameExtension = "jpg"
+    private static let inMemoryJPEGFrameCacheCountLimit = 192
     private static let diskFrameBufferMemoryLogIntervalNs: UInt64 = 5_000_000_000
     nonisolated private static let memoryLedgerSummaryIntervalSeconds: TimeInterval = 30
     nonisolated private static let memoryLedgerDiskBufferTag = "ui.timeline.diskFrameBuffer"
     nonisolated private static let memoryLedgerFrameWindowTag = "ui.timeline.frameWindow"
+    nonisolated private static let memoryLedgerCurrentImageTag = "ui.timeline.currentImage"
+    nonisolated private static let memoryLedgerWaitingFallbackTag = "ui.timeline.waitingFallbackImage"
+    nonisolated private static let memoryLedgerLiveScreenshotTag = "ui.timeline.liveScreenshot"
+    nonisolated private static let memoryLedgerShiftDragSnapshotTag = "ui.timeline.shiftDragSnapshot"
+    nonisolated private static let memoryLedgerOCRNodesTag = "ui.timeline.ocrNodes"
+    nonisolated private static let memoryLedgerPreviousOCRNodesTag = "ui.timeline.previousOcrNodes"
+    nonisolated private static let memoryLedgerHyperlinkMatchesTag = "ui.timeline.hyperlinkMatches"
+    nonisolated private static let memoryLedgerAppBlockSnapshotTag = "ui.timeline.appBlockSnapshot"
+    nonisolated private static let memoryLedgerTagCatalogTag = "ui.timeline.tagCatalog"
+    nonisolated private static let memoryLedgerNodeSelectionCacheTag = "ui.timeline.nodeSelectionCache"
+    nonisolated private static let memoryLedgerPendingExpansionTag = "ui.timeline.cacheExpansionQueue"
     private var diskFrameBufferInitializationTask: Task<Void, Never>?
     nonisolated private static let appLaunchDate = Date(timeIntervalSinceNow: -ProcessInfo.processInfo.systemUptime)
     private var diskFrameBufferMemoryLogTask: Task<Void, Never>?
@@ -2002,6 +3519,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     private var pendingCacheExpansionQueue: [CacheMoreFrameDescriptor] = []
     private var pendingCacheExpansionReadIndex = 0
     private var queuedOrInFlightCacheExpansionFrameIDs: Set<FrameID> = []
+    private let inMemoryJPEGFrameCache = SimpleTimelineViewModel.makeInMemoryJPEGFrameCache()
     private var cacheMoreOlderEdgeArmed = true
     private var cacheMoreNewerEdgeArmed = true
     private var diskFrameBufferInactivityCleanupTask: Task<Void, Never>?
@@ -2040,6 +3558,13 @@ public class SimpleTimelineViewModel: ObservableObject {
         let index: Int
     }
 
+    private static func makeInMemoryJPEGFrameCache() -> NSCache<NSNumber, NSData> {
+        let cache = NSCache<NSNumber, NSData>()
+        cache.countLimit = inMemoryJPEGFrameCacheCountLimit
+        cache.totalCostLimit = 64 * 1024 * 1024
+        return cache
+    }
+
     /// App quick-filter latency trace payload carried across async reload/boundary paths.
     private struct CmdFQuickFilterLatencyTrace: Sendable {
         let id: String
@@ -2067,6 +3592,9 @@ public class SimpleTimelineViewModel: ObservableObject {
     private var loadingStateStartedAt: CFAbsoluteTime?
     /// Reason associated with the currently active loading state.
     private var activeLoadingReason: String = "idle"
+    private var criticalTimelineFetchDepth = 0
+    private var criticalTimelineFetchWaiters: [CheckedContinuation<Void, Never>] = []
+    private var deferredPresentationOverlayRefreshNeeded = false
     /// Whether async image/OCR/URL presentation work is allowed to publish results.
     private var presentationWorkEnabled = false
     /// Monotonic generation used to invalidate stale presentation tasks across hide/show.
@@ -2091,9 +3619,16 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Flag to prevent concurrent loads in the "newer" direction
     private var isLoadingNewer = false
 
+    /// Monotonic generation used to invalidate stale boundary-pagination responses after view-context changes.
+    private var boundaryLoadContextGeneration: UInt64 = 0
+
     /// In-flight boundary load tasks. Cancel these when a jump/reload replaces the frame window.
     private var olderBoundaryLoadTask: Task<Void, Never>?
     private var newerBoundaryLoadTask: Task<Void, Never>?
+    private var blockBoundaryLookupTask: Task<Bool, Never>?
+    private var blockBoundaryLookupRequestID: UInt64 = 0
+    private var urlBoundingBoxTask: Task<Void, Never>?
+    private var ocrNodesLoadTask: Task<Void, Never>?
 
     /// Flag to prevent duplicate initial frame loading (set synchronously to avoid race conditions)
     private var isInitialLoadInProgress = false
@@ -2125,6 +3660,31 @@ public class SimpleTimelineViewModel: ObservableObject {
     private static let cachedFilterSavedAtKey = "timeline.cachedFilterSavedAt"
     /// How long the cached filter criteria remains valid (2 minutes)
     private static let filterCacheExpirationSeconds: TimeInterval = 120
+    nonisolated private static let rewindAppBundleIDCacheVersion = 1
+
+    struct RewindAppBundleIDCacheContext: Codable, Equatable {
+        let cutoffDate: Date
+        let effectiveRewindDatabasePath: String
+        let useRewindData: Bool
+    }
+
+    private struct RewindAppBundleIDCachePayload: Codable {
+        let version: Int
+        let bundleIDs: [String]
+        let context: RewindAppBundleIDCacheContext
+    }
+
+    private enum RewindAppBundleIDCacheReadResult {
+        case cacheHit([String])
+        case cacheMiss
+        case invalidate(String)
+    }
+
+    /// File path for cached Rewind app bundle IDs used by the timeline filter.
+    nonisolated static var cachedRewindAppBundleIDsPath: URL {
+        let cacheDir = AppPaths.cacheDirectory
+        return cacheDir.appendingPathComponent("timeline_rewind_app_bundle_ids.json")
+    }
 
     // MARK: - Background Refresh Throttling
 
@@ -2163,6 +3723,27 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Time threshold (in seconds) for considering playhead as "stopped"
     private static let stoppedThresholdSeconds: TimeInterval = 0.35
 
+    /// Debounce task for PIP secondary display frame updates
+    private var pipUpdateTask: Task<Void, Never>?
+
+    /// In-memory carry-forward cache for secondary display PIP frames.
+    private var pipDisplayFrameCache: PIPDisplayFrameCache?
+
+    /// Cache build task (kept separate from scrub update task so it can complete).
+    private var pipDisplayFrameCacheBuildTask: Task<Void, Never>?
+
+    /// Signature currently being built for the PIP cache.
+    private var pipDisplayFrameCacheBuildSignature: PIPDisplayCacheSignature?
+
+    /// Coalesce rapid navigation into latest-only PIP refresh (no artificial delay).
+    private func schedulePIPUpdate() {
+        pipUpdateTask?.cancel()
+        pipUpdateTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            await self?.updateSecondaryDisplayFrames()
+        }
+    }
+
     // MARK: - Dependencies
 
     private let coordinator: AppCoordinator
@@ -2185,6 +3766,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         var getFramesWithVideoInfo: ((Date, Date, Int, FilterCriteria, String) async throws -> [FrameWithVideoInfo])?
         var getFramesWithVideoInfoBefore: ((Date, Int, FilterCriteria, String) async throws -> [FrameWithVideoInfo])?
         var getFramesWithVideoInfoAfter: ((Date, Int, FilterCriteria, String) async throws -> [FrameWithVideoInfo])?
+        var getVisibleBlockBoundary: ((FrameReference, FilterCriteria, VisibleBlockBoundaryDirection) async throws -> VisibleBlockBoundaryHit?)?
     }
 
     struct ForegroundFrameLoadTestHooks {
@@ -2194,12 +3776,37 @@ public class SimpleTimelineViewModel: ObservableObject {
         var getFrameWithVideoInfoByID: ((FrameID) async throws -> FrameWithVideoInfo?)?
     }
     struct FrameOverlayLoadTestHooks {
+        var getNearestDisplayFrame: ((UInt32, Date) async throws -> FrameWithVideoInfo?)?
         var getURLBoundingBox: ((Date, FrameSource) async throws -> URLBoundingBox?)?
         var getOCRStatus: ((FrameID) async throws -> OCRProcessingStatus)?
         var getAllOCRNodes: ((FrameID, FrameSource) async throws -> [OCRNodeWithText])?
     }
     struct DragStartStillOCRTestHooks {
         var recognizeTextFromCGImage: ((CGImage) async throws -> [TextRegion])?
+        var phraseProtectionEnabled: (() -> Bool)?
+    }
+    struct BlockCommentsTestHooks {
+        var getCommentsForSegments: (([SegmentID]) async throws -> [AppCoordinator.LinkedSegmentComment])?
+        var createCommentForSegments: ((
+            _ body: String,
+            _ segmentIDs: [SegmentID],
+            _ attachments: [SegmentCommentAttachment],
+            _ frameID: FrameID?,
+            _ author: String?
+        ) async throws -> AppCoordinator.SegmentCommentCreateResult)?
+    }
+    struct TapeIndicatorRefreshTestHooks {
+        var fetchIndicatorData: (() async throws -> (
+            tags: [Tag],
+            segmentTagsMap: [Int64: Set<Int64>],
+            segmentCommentCountsMap: [Int64: Int]
+        ))?
+    }
+    struct AvailableAppsForFilterTestHooks {
+        var getInstalledApps: (() -> [AppInfo])?
+        var getDistinctAppBundleIDs: ((FrameSource?) async throws -> [String])?
+        var resolveAllBundleIDs: (([String]) -> [AppInfo])?
+        var skipSupportingPanelDataLoad = false
     }
     var test_refreshProcessingStatusesHooks = RefreshProcessingStatusesTestHooks()
     var test_refreshFrameDataHooks = RefreshFrameDataTestHooks()
@@ -2208,12 +3815,16 @@ public class SimpleTimelineViewModel: ObservableObject {
     var test_frameLookupHooks = FrameLookupTestHooks()
     var test_frameOverlayLoadHooks = FrameOverlayLoadTestHooks()
     var test_dragStartStillOCRHooks = DragStartStillOCRTestHooks()
+    var test_blockCommentsHooks = BlockCommentsTestHooks()
+    var test_tapeIndicatorRefreshHooks = TapeIndicatorRefreshTestHooks()
+    var test_availableAppsForFilterHooks = AvailableAppsForFilterTestHooks()
 #endif
 
     // MARK: - Initialization
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
+        self.lastKnownMultiDisplayEnabled = UserDefaults(suiteName: AppPaths.settingsSuiteName)?.bool(forKey: "recordAllDisplays") ?? false
         self.diskFrameBufferDirectoryURL = Self.defaultDiskFrameBufferDirectoryURL()
 
         // Restore search overlay visibility from last session
@@ -2229,6 +3840,46 @@ public class SimpleTimelineViewModel: ObservableObject {
             // without opening the recent-entries popover by default.
             searchViewModel.suppressRecentEntriesForNextOverlayOpen()
         }
+
+        NotificationCenter.default.addObserver(
+            forName: PhraseRedactionMode.didFinishNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                Log.debug("[Timeline-OCR] Invalidating transient scan after redaction", category: .ui)
+                self.invalidatePinnedPrimaryFrame()
+                self.clearPIPDisplayFrameCache()
+                self.schedulePIPUpdate()
+                self.resetFrameTextScan()
+                self.cancelForegroundFrameLoad(reason: "redaction completed")
+                self.cancelCacheExpansion(reason: "redaction completed")
+                self.unavailableFrameDiskLookupTask?.cancel()
+                self.unavailableFrameDiskLookupTask = nil
+                self.diskFrameBufferGeneration &+= 1
+                self.diskFrameBufferEpoch.invalidate()
+                self.diskFrameBufferEntryEpochs.invalidateAll()
+                self.diskFrameBufferIndex.removeAll()
+                self.inMemoryJPEGFrameCache.removeAllObjects()
+                self.hotWindowRange = nil
+                self.clearCurrentFrameOverlayPresentation()
+                self.clearCurrentImagePresentation()
+                self.loadImageIfNeeded()
+            }
+        }
+
+        NotificationCenter.default.publisher(for: FrameDeletionNotification.didDelete)
+            .sink { [weak self] notification in
+                // The coordinator publishes on MainActor after the DB transaction.
+                MainActor.assumeIsolated {
+                    guard let self,
+                          let source = notification.object as? AppCoordinator,
+                          source === self.coordinator,
+                          let ids = notification.userInfo?[FrameDeletionNotification.frameIDsKey] as? Set<FrameID>
+                    else { return }
+                    self.invalidatePersistedDeletions(ids)
+                }
+            }
+            .store(in: &cancellables)
 
         // Listen for data source changes (e.g., Rewind data toggled)
         Log.debug("[SimpleTimelineViewModel] Setting up dataSourceDidChange observer", category: .ui)
@@ -2250,12 +3901,49 @@ public class SimpleTimelineViewModel: ObservableObject {
         startDiskFrameBufferMemoryReporting()
     }
 
+    private func invalidatePersistedDeletions(_ ids: Set<FrameID>) {
+        let anchorID = currentTapeFrame?.frame.id
+        let removed = frames.filter { ids.contains($0.frame.id) }
+        invalidatePinnedPrimaryFrame()
+        clearPIPDisplayFrameCache()
+        cancelCacheExpansion(reason: "frames deleted")
+        cancelBoundaryLoadTasks(reason: "frames deleted")
+        cancelBlockBoundaryLookup(reason: "frames deleted")
+        unavailableFrameDiskLookupTask?.cancel()
+        unavailableFrameDiskLookupTask = nil
+        diskFrameBufferGeneration &+= 1
+        diskFrameBufferEpoch.invalidate()
+        diskFrameBufferEntryEpochs.invalidateAll()
+        diskFrameBufferIndex.removeAll()
+        inMemoryJPEGFrameCache.removeAllObjects()
+        hotWindowRange = nil
+        frames.removeAll { ids.contains($0.frame.id) }
+        currentIndex = anchorID.flatMap { id in frames.firstIndex { $0.frame.id == id } }
+            ?? min(currentIndex, max(0, frames.count - 1))
+        selectedFrameIndex = nil
+        forceVideoReload = true
+        refreshAppBlockSnapshotImmediately(reason: "frames deleted")
+        schedulePIPUpdate()
+        loadImageIfNeeded()
+        scheduleWindowRefillAfterOptimisticDelete(removedFrames: removed, reason: "frames deleted")
+    }
+
     /// Persist search overlay visibility state across app launches
     private func setupSearchOverlayPersistence() {
         $isSearchOverlayVisible
             .dropFirst() // Skip initial value from restoration
-            .sink { isVisible in
+            .sink { [weak self] isVisible in
                 UserDefaults.standard.set(isVisible, forKey: "searchOverlayVisible")
+                // However the overlay comes back (Cmd+K, Escape out of a result, the timeline being shown
+                // again), its results are still there; if hiding it cut their check short, finish it. And
+                // however it goes away (another dialog taking its place included), the check stops with it.
+                // (The timeline itself has to be on screen too: at launch this flag is only a saved preference.
+                // `TimelineWindowController` resumes the check when the timeline is shown.)
+                if isVisible {
+                    if TimelineWindowController.shared.isVisible { self?.searchViewModel.resumeResultCheckIfNeeded() }
+                } else {
+                    self?.searchViewModel.pauseResultCheck()
+                }
             }
             .store(in: &cancellables)
     }
@@ -2272,31 +3960,150 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     private func logDiskFrameBufferMemorySnapshot() {
-        Log.info(
-            "[Timeline-Memory] diskFrameBufferCount=\(diskFrameBufferIndex.count) diskFrameBufferBytes=\(Self.formatBytes(diskFrameBufferBytes)) frameWindowCount=\(frames.count)",
-            category: .ui
-        )
         updateTimelineMemoryLedger()
         logAndResetDiskFrameBufferTelemetry()
     }
 
     private func updateTimelineMemoryLedger() {
+        let frameWindowBytes = TimelineMemoryEstimator.frameWindowBytes(frames)
+        let currentImageBytes = UIMemoryEstimator.imageBytes(for: currentImage)
+        let waitingFallbackBytes = UIMemoryEstimator.imageBytes(for: waitingFallbackImage)
+        let liveScreenshotBytes = UIMemoryEstimator.imageBytes(for: liveScreenshot)
+        let shiftDragSnapshotBytes = UIMemoryEstimator.imageBytes(for: shiftDragDisplaySnapshot)
+        let ocrNodeBytes = TimelineMemoryEstimator.ocrNodeBytes(ocrNodes)
+        let previousOCRNodeBytes = TimelineMemoryEstimator.ocrNodeBytes(previousOcrNodes)
+        let hyperlinkBytes = TimelineMemoryEstimator.hyperlinkBytes(hyperlinkMatches)
+        let appBlockSnapshotBytes = TimelineMemoryEstimator.appBlockSnapshotBytes(
+            blocks: _cachedAppBlockSnapshot?.blocks ?? [],
+            frameToBlockIndexCount: _cachedAppBlockSnapshot?.frameToBlockIndex.count ?? 0,
+            videoBoundaryCount: _cachedAppBlockSnapshot?.videoBoundaryIndices.count ?? 0,
+            segmentBoundaryCount: _cachedAppBlockSnapshot?.segmentBoundaryIndices.count ?? 0
+        )
+        let tagCatalogBytes = TimelineMemoryEstimator.tagCatalogBytes(cachedAvailableTagsByID)
+        let nodeSelectionCacheBytes = TimelineMemoryEstimator.nodeSelectionCacheBytes(
+            sortedNodes: cachedSortedNodes,
+            indexMapCount: cachedNodeIndexMap?.count ?? 0
+        )
+        let pendingExpansionBytes = TimelineMemoryEstimator.pendingExpansionBytes(
+            queuedVideoPaths: pendingCacheExpansionQueue.map(\.videoPath),
+            queuedOrInFlightCount: queuedOrInFlightCacheExpansionFrameIDs.count
+        )
+
         MemoryLedger.set(
             tag: Self.memoryLedgerDiskBufferTag,
             bytes: diskFrameBufferBytes,
             count: diskFrameBufferIndex.count,
             unit: "frames",
-            function: "ui.timeline",
+            function: "ui.timeline.state",
             kind: "disk-frame-buffer"
         )
         MemoryLedger.set(
             tag: Self.memoryLedgerFrameWindowTag,
-            bytes: 0,
+            bytes: frameWindowBytes,
             count: frames.count,
             unit: "frames",
-            function: "ui.timeline",
+            function: "ui.timeline.state",
             kind: "frame-window",
-            note: "count-only"
+            note: "estimated"
+        )
+        MemoryLedger.set(
+            tag: Self.memoryLedgerCurrentImageTag,
+            bytes: currentImageBytes,
+            count: currentImage == nil ? 0 : 1,
+            unit: "images",
+            function: "ui.timeline.images",
+            kind: "current-frame",
+            note: "estimated"
+        )
+        MemoryLedger.set(
+            tag: Self.memoryLedgerWaitingFallbackTag,
+            bytes: waitingFallbackBytes,
+            count: waitingFallbackImage == nil ? 0 : 1,
+            unit: "images",
+            function: "ui.timeline.images",
+            kind: "waiting-fallback",
+            note: "estimated"
+        )
+        MemoryLedger.set(
+            tag: Self.memoryLedgerLiveScreenshotTag,
+            bytes: liveScreenshotBytes,
+            count: liveScreenshot == nil ? 0 : 1,
+            unit: "images",
+            function: "ui.timeline.images",
+            kind: "live-screenshot",
+            note: "estimated"
+        )
+        MemoryLedger.set(
+            tag: Self.memoryLedgerShiftDragSnapshotTag,
+            bytes: shiftDragSnapshotBytes,
+            count: shiftDragDisplaySnapshot == nil ? 0 : 1,
+            unit: "images",
+            function: "ui.timeline.images",
+            kind: "zoom-snapshot",
+            note: "estimated"
+        )
+        MemoryLedger.set(
+            tag: Self.memoryLedgerOCRNodesTag,
+            bytes: ocrNodeBytes,
+            count: ocrNodes.count,
+            unit: "nodes",
+            function: "ui.timeline.ocr_overlay",
+            kind: "ocr-nodes",
+            note: "estimated"
+        )
+        MemoryLedger.set(
+            tag: Self.memoryLedgerPreviousOCRNodesTag,
+            bytes: previousOCRNodeBytes,
+            count: previousOcrNodes.count,
+            unit: "nodes",
+            function: "ui.timeline.ocr_overlay",
+            kind: "previous-ocr-nodes",
+            note: "estimated"
+        )
+        MemoryLedger.set(
+            tag: Self.memoryLedgerHyperlinkMatchesTag,
+            bytes: hyperlinkBytes,
+            count: hyperlinkMatches.count,
+            unit: "matches",
+            function: "ui.timeline.ocr_overlay",
+            kind: "hyperlink-overlay",
+            note: "estimated"
+        )
+        MemoryLedger.set(
+            tag: Self.memoryLedgerAppBlockSnapshotTag,
+            bytes: appBlockSnapshotBytes,
+            count: _cachedAppBlockSnapshot?.blocks.count ?? 0,
+            unit: "blocks",
+            function: "ui.timeline.state",
+            kind: "app-block-snapshot",
+            note: "estimated"
+        )
+        MemoryLedger.set(
+            tag: Self.memoryLedgerTagCatalogTag,
+            bytes: tagCatalogBytes,
+            count: cachedAvailableTagsByID.count,
+            unit: "tags",
+            function: "ui.timeline.state",
+            kind: "tag-catalog",
+            note: "estimated"
+        )
+        MemoryLedger.set(
+            tag: Self.memoryLedgerNodeSelectionCacheTag,
+            bytes: nodeSelectionCacheBytes,
+            count: cachedSortedNodes?.count ?? 0,
+            unit: "nodes",
+            function: "ui.timeline.state",
+            kind: "node-selection-cache",
+            note: "estimated"
+        )
+        MemoryLedger.set(
+            tag: Self.memoryLedgerPendingExpansionTag,
+            bytes: pendingExpansionBytes,
+            count: queuedOrInFlightCacheExpansionFrameIDs.count,
+            unit: "frames",
+            function: "ui.timeline.state",
+            kind: "cache-expansion-queue",
+            note: "estimated"
         )
         MemoryLedger.emitSummary(
             reason: "ui.timeline.memory",
@@ -2340,12 +4147,55 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
     }
 
-    private static func defaultDiskFrameBufferDirectoryURL() -> URL {
+    nonisolated static func timelineDiskFrameBufferDirectoryURL() -> URL {
         let cachesDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return cachesDirectory
-            .appendingPathComponent("io.retrace.app", isDirectory: true)
+            .appendingPathComponent(AppPaths.settingsSuiteName, isDirectory: true)
             .appendingPathComponent("TimelineFrameBuffer", isDirectory: true)
+    }
+
+    private static func defaultDiskFrameBufferDirectoryURL() -> URL {
+        timelineDiskFrameBufferDirectoryURL()
+    }
+
+    nonisolated static func timelineDiskFrameBufferFileURL(for frameID: FrameID) -> URL {
+        timelineDiskFrameBufferDirectoryURL()
+            .appendingPathComponent("\(frameID.value)")
+            .appendingPathExtension(Self.diskFrameBufferFilenameExtension)
+    }
+
+    nonisolated static func loadTimelineDiskFrameBufferPreviewImage(
+        for frameID: FrameID,
+        logPrefix: String
+    ) async -> NSImage? {
+        let fileURL = timelineDiskFrameBufferFileURL(for: frameID)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return nil
+        }
+
+        do {
+            let data = try await Task.detached(priority: .userInitiated) {
+                try Data(contentsOf: fileURL, options: [.mappedIfSafe])
+            }.value
+
+            guard !Task.isCancelled else { return nil }
+            guard let image = NSImage(data: data) else {
+                Log.warning(
+                    "\(logPrefix) Failed to decode timeline disk-buffer preview for frame \(frameID.value)",
+                    category: .ui
+                )
+                return nil
+            }
+
+            return image
+        } catch {
+            Log.warning(
+                "\(logPrefix) Failed to read timeline disk-buffer preview for frame \(frameID.value): \(error)",
+                category: .ui
+            )
+            return nil
+        }
     }
 
     nonisolated private static func frameID(fromDiskFrameFileURL url: URL) -> FrameID? {
@@ -2363,7 +4213,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     private func initializeDiskFrameBuffer() {
         diskFrameBufferAccessSequence = 0
-        diskFrameBufferIndex = [:]
+        diskFrameBufferIndex.removeAll()
         diskFrameBufferInitializationTask?.cancel()
 
         let directoryURL = diskFrameBufferDirectoryURL
@@ -2457,26 +4307,29 @@ public class SimpleTimelineViewModel: ObservableObject {
         removeExternalFiles: Bool = false
     ) -> (removedFromIndex: Int, removedFromDisk: Int, preservedExternal: Int) {
         guard !frameIDs.isEmpty else { return (0, 0, 0) }
+        diskFrameBufferEntryEpochs.invalidate(frameIDs)
 
         var removedFromIndex = 0
         var removedFromDisk = 0
         var preservedExternal = 0
+        var removals: [URL] = []
+        removeInMemoryJPEGFrameData(frameIDs)
         for frameID in frameIDs {
             if let entry = diskFrameBufferIndex.removeValue(forKey: frameID) {
                 removedFromIndex += 1
-                let shouldRemoveFile = removeExternalFiles || entry.origin == .timelineManaged
-                if shouldRemoveFile {
-                    try? FileManager.default.removeItem(at: entry.fileURL)
+                if removeExternalFiles || entry.origin == .timelineManaged {
+                    removals.append(entry.fileURL)
                     removedFromDisk += 1
                 } else {
                     preservedExternal += 1
                 }
             }
         }
+        PreviewCacheDiskWorker.shared.removeFiles(removals)
 
         if Self.isVerboseTimelineLoggingEnabled {
             Log.info(
-                "[Memory] Removed frame-buffer entries reason=\(reason) removedFromIndex=\(removedFromIndex) removedFromDisk=\(removedFromDisk) preservedExternal=\(preservedExternal)",
+                "[Memory] Removed frame-buffer entries reason=\(reason) removedFromIndex=\(removedFromIndex) queuedForDiskRemoval=\(removedFromDisk) preservedExternal=\(preservedExternal)",
                 category: .ui
             )
         }
@@ -2484,11 +4337,15 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     private func clearDiskFrameBuffer(reason: String) {
+        diskFrameBufferGeneration &+= 1
+        diskFrameBufferEpoch.invalidate()
+        diskFrameBufferEntryEpochs.invalidateAll()
         unavailableFrameDiskLookupTask?.cancel()
         unavailableFrameDiskLookupTask = nil
         cancelForegroundFrameLoad(reason: "clearDiskFrameBuffer.\(reason)")
         cancelCacheExpansion(reason: "clearDiskFrameBuffer.\(reason)")
         hotWindowRange = nil
+        inMemoryJPEGFrameCache.removeAllObjects()
         resetCacheMoreEdgeHysteresis()
         let indexedBefore = diskFrameBufferIndex.count
         var removedIndexedFiles = 0
@@ -2506,14 +4363,14 @@ public class SimpleTimelineViewModel: ObservableObject {
             preservedExternalIndexed = result.preservedExternal
         }
         let removeAllUnindexedFiles = shouldRemoveAllUnindexedDiskFrameBufferFiles(for: reason)
-        let removedUnindexedFiles = clearUnindexedDiskFrameBufferFiles(
+        clearUnindexedDiskFrameBufferFiles(
             reason: reason,
             removeAll: removeAllUnindexedFiles
         )
-        if removedIndexedFiles > 0 || removedUnindexedFiles > 0 || removeAllUnindexedFiles || preservedExternalIndexed > 0 {
+        if removedIndexedFiles > 0 || removeAllUnindexedFiles || preservedExternalIndexed > 0 {
             let mode = removeAllUnindexedFiles ? "all" : "prune-old"
             Log.info(
-                "[Timeline-DiskBuffer] clear reason=\(reason) indexedBefore=\(indexedBefore) removedIndexed=\(removedIndexedFiles) removedIndexedFromDisk=\(removedIndexedFromDisk) preservedExternalIndexed=\(preservedExternalIndexed) removedUnindexed=\(removedUnindexedFiles) mode=\(mode)",
+                "[Timeline-DiskBuffer] clear reason=\(reason) indexedBefore=\(indexedBefore) removedIndexed=\(removedIndexedFiles) queuedIndexedDiskRemoval=\(removedIndexedFromDisk) preservedExternalIndexed=\(preservedExternalIndexed) unindexedCleanupQueued=true mode=\(mode)",
                 category: .ui
             )
         }
@@ -2523,47 +4380,9 @@ public class SimpleTimelineViewModel: ObservableObject {
         reason == "data source reload"
     }
 
-    private func clearUnindexedDiskFrameBufferFiles(
-        reason: String,
-        removeAll: Bool
-    ) -> Int {
-        do {
-            let resourceKeys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
-            let files = try FileManager.default.contentsOfDirectory(
-                at: diskFrameBufferDirectoryURL,
-                includingPropertiesForKeys: Array(resourceKeys),
-                options: [.skipsHiddenFiles]
-            )
-            let cutoffDate = removeAll
-                ? nil
-                : Date().addingTimeInterval(-Self.diskFrameBufferUnindexedPruneAgeSeconds)
-            var removedCount = 0
-            for fileURL in files {
-                let values = try? fileURL.resourceValues(forKeys: resourceKeys)
-                guard values?.isRegularFile == true else { continue }
-                guard Self.frameID(fromDiskFrameFileURL: fileURL) != nil else { continue }
-                if let cutoffDate,
-                   let contentModifiedAt = values?.contentModificationDate,
-                   contentModifiedAt >= cutoffDate {
-                    continue
-                }
-                try? FileManager.default.removeItem(at: fileURL)
-                removedCount += 1
-            }
-            if removedCount > 0, Self.isVerboseTimelineLoggingEnabled {
-                Log.info(
-                    "[Timeline-DiskBuffer] Removed \(removedCount) unindexed disk-buffer files (\(reason))",
-                    category: .ui
-                )
-            }
-            return removedCount
-        } catch {
-            Log.warning(
-                "[Timeline-DiskBuffer] Failed to clear unindexed disk-buffer files (\(reason)): \(error)",
-                category: .ui
-            )
-            return 0
-        }
+    private func clearUnindexedDiskFrameBufferFiles(reason: String, removeAll: Bool) {
+        let cutoff = removeAll ? Date() : Date().addingTimeInterval(-Self.diskFrameBufferUnindexedPruneAgeSeconds)
+        PreviewCacheDiskWorker.shared.pruneTimelineFiles(in: diskFrameBufferDirectoryURL, olderThan: cutoff)
     }
 
     private func describeHotWindowRange() -> String {
@@ -2602,6 +4421,10 @@ public class SimpleTimelineViewModel: ObservableObject {
         presentationWorkEnabled = enabled
         if didChange {
             presentationWorkGeneration &+= 1
+        }
+        if !enabled {
+            resetFrameTextScan()
+            cancelPresentationOverlayTasks()
         }
         if Self.isVerboseTimelineLoggingEnabled {
             Log.debug(
@@ -2676,23 +4499,37 @@ public class SimpleTimelineViewModel: ObservableObject {
         scheduleDiskFrameBufferInactivityCleanup()
     }
 
+    public func resetVisibleSessionScrubTracking(reason: String = "timeline shown") {
+        hasStartedScrubbingThisVisibleSession = false
+    }
+
+    func markVisibleSessionScrubStarted(source: String) {
+        guard !hasStartedScrubbingThisVisibleSession else { return }
+        hasStartedScrubbingThisVisibleSession = true
+    }
+
     private func readFrameDataFromDiskFrameBuffer(frameID: FrameID) async -> Data? {
         await awaitDiskFrameBufferInitializationIfNeeded()
         let existingEntry = diskFrameBufferIndex[frameID]
         let fileURL = existingEntry?.fileURL ?? diskFrameBufferURL(for: frameID)
 
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        if let cachedData = cachedInMemoryJPEGFrameData(frameID: frameID) {
             if existingEntry != nil {
-                removeDiskFrameBufferEntries([frameID], reason: "read missing file")
+                touchDiskFrameBufferEntry(frameID)
             }
-            return nil
+            return cachedData
         }
 
+        let generation = diskFrameBufferGeneration
+        let entryEpoch = diskFrameBufferEntryEpochs.epoch(for: frameID)
+        let entryToken = entryEpoch.current
+        defer { diskFrameBufferEntryEpochs.finish(frameID, epoch: entryEpoch, keep: diskFrameBufferIndex[frameID] != nil) }
         do {
             let data = try await Task.detached(priority: .userInitiated) {
                 try Data(contentsOf: fileURL, options: [.mappedIfSafe])
             }.value
 
+            guard !Task.isCancelled, generation == diskFrameBufferGeneration, entryEpoch.matches(entryToken) else { return nil }
             if existingEntry != nil {
                 touchDiskFrameBufferEntry(frameID)
             } else {
@@ -2705,36 +4542,72 @@ public class SimpleTimelineViewModel: ObservableObject {
                 )
             }
 
+            storeInMemoryJPEGFrameData(data, frameID: frameID)
             return data
         } catch {
-            removeDiskFrameBufferEntries([frameID], reason: "read failure")
+            guard generation == diskFrameBufferGeneration, entryEpoch.matches(entryToken) else { return nil }
+            if existingEntry != nil {
+                removeDiskFrameBufferEntries([frameID], reason: "read failure")
+            }
             return nil
         }
     }
 
     private func storeFrameDataInDiskFrameBuffer(frameID: FrameID, data: Data) async {
+        guard !Task.isCancelled else { return }
         await awaitDiskFrameBufferInitializationIfNeeded()
+        guard !Task.isCancelled else { return }
         let fileURL = diskFrameBufferURL(for: frameID)
-        do {
-            try await Task.detached(priority: .utility) {
-                try FileManager.default.createDirectory(
-                    at: fileURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                try data.write(to: fileURL, options: [.atomic])
-            }.value
+        let generation = diskFrameBufferGeneration
+        let epoch = diskFrameBufferEpoch
+        let token = epoch.current
+        let entryEpoch = diskFrameBufferEntryEpochs.epoch(for: frameID)
+        let entryToken = entryEpoch.current
+        defer { diskFrameBufferEntryEpochs.finish(frameID, epoch: entryEpoch, keep: diskFrameBufferIndex[frameID] != nil) }
+        let wrote = await withCheckedContinuation { continuation in
+            PreviewCacheDiskWorker.shared.enqueueWrite(data, to: fileURL, allowed: {
+                epoch.matches(token) && entryEpoch.matches(entryToken)
+            }, completion: { continuation.resume(returning: $0) })
+        }
+        guard wrote, !Task.isCancelled, generation == diskFrameBufferGeneration, entryEpoch.matches(entryToken) else { return }
 
-            diskFrameBufferAccessSequence &+= 1
-            let entry = DiskFrameBufferEntry(
-                fileURL: fileURL,
-                sizeBytes: Int64(data.count),
-                lastAccessSequence: diskFrameBufferAccessSequence,
-                origin: .timelineManaged
-            )
-            diskFrameBufferIndex[frameID] = entry
+        diskFrameBufferAccessSequence &+= 1
+        let entry = DiskFrameBufferEntry(
+            fileURL: fileURL,
+            sizeBytes: Int64(data.count),
+            lastAccessSequence: diskFrameBufferAccessSequence,
+            origin: .timelineManaged
+        )
+        diskFrameBufferIndex[frameID] = entry
+        storeInMemoryJPEGFrameData(data, frameID: frameID)
+    }
 
-        } catch {
-            Log.warning("[Timeline-DiskBuffer] Failed to write frame \(frameID.value) to disk buffer: \(error)", category: .ui)
+    private func inMemoryJPEGFrameCacheKey(for frameID: FrameID) -> NSNumber {
+        NSNumber(value: frameID.value)
+    }
+
+    private func cachedInMemoryJPEGFrameData(frameID: FrameID) -> Data? {
+        guard let data = inMemoryJPEGFrameCache.object(forKey: inMemoryJPEGFrameCacheKey(for: frameID)) else {
+            return nil
+        }
+        return data as Data
+    }
+
+    private func hasInMemoryJPEGFrameData(frameID: FrameID) -> Bool {
+        inMemoryJPEGFrameCache.object(forKey: inMemoryJPEGFrameCacheKey(for: frameID)) != nil
+    }
+
+    private func storeInMemoryJPEGFrameData(_ data: Data, frameID: FrameID) {
+        inMemoryJPEGFrameCache.setObject(
+            data as NSData,
+            forKey: inMemoryJPEGFrameCacheKey(for: frameID),
+            cost: data.count
+        )
+    }
+
+    private func removeInMemoryJPEGFrameData(_ frameIDs: [FrameID]) {
+        for frameID in frameIDs {
+            inMemoryJPEGFrameCache.removeObject(forKey: inMemoryJPEGFrameCacheKey(for: frameID))
         }
     }
 
@@ -2745,6 +4618,35 @@ public class SimpleTimelineViewModel: ObservableObject {
         formatter.includesUnit = true
         formatter.isAdaptive = true
         return formatter.string(fromByteCount: max(0, bytes))
+    }
+
+    nonisolated private static func clearTimelineMemoryLedger() {
+        let zeroCountTags: [(tag: String, unit: String, function: String, kind: String)] = [
+            (Self.memoryLedgerDiskBufferTag, "frames", "ui.timeline.state", "disk-frame-buffer"),
+            (Self.memoryLedgerFrameWindowTag, "frames", "ui.timeline.state", "frame-window"),
+            (Self.memoryLedgerCurrentImageTag, "images", "ui.timeline.images", "current-frame"),
+            (Self.memoryLedgerWaitingFallbackTag, "images", "ui.timeline.images", "waiting-fallback"),
+            (Self.memoryLedgerLiveScreenshotTag, "images", "ui.timeline.images", "live-screenshot"),
+            (Self.memoryLedgerShiftDragSnapshotTag, "images", "ui.timeline.images", "zoom-snapshot"),
+            (Self.memoryLedgerOCRNodesTag, "nodes", "ui.timeline.ocr_overlay", "ocr-nodes"),
+            (Self.memoryLedgerPreviousOCRNodesTag, "nodes", "ui.timeline.ocr_overlay", "previous-ocr-nodes"),
+            (Self.memoryLedgerHyperlinkMatchesTag, "matches", "ui.timeline.ocr_overlay", "hyperlink-overlay"),
+            (Self.memoryLedgerAppBlockSnapshotTag, "blocks", "ui.timeline.state", "app-block-snapshot"),
+            (Self.memoryLedgerTagCatalogTag, "tags", "ui.timeline.state", "tag-catalog"),
+            (Self.memoryLedgerNodeSelectionCacheTag, "nodes", "ui.timeline.state", "node-selection-cache"),
+            (Self.memoryLedgerPendingExpansionTag, "frames", "ui.timeline.state", "cache-expansion-queue")
+        ]
+
+        for entry in zeroCountTags {
+            MemoryLedger.set(
+                tag: entry.tag,
+                bytes: 0,
+                count: 0,
+                unit: entry.unit,
+                function: entry.function,
+                kind: entry.kind
+            )
+        }
     }
 
     private func summarizeFiltersForLog(_ filters: FilterCriteria) -> String {
@@ -2758,16 +4660,11 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     private func logCmdFPlayheadState(
-        _ stage: String,
-        trace: CmdFQuickFilterLatencyTrace?,
-        targetTimestamp: Date? = nil,
-        extra: String? = nil
-    ) {
-        _ = stage
-        _ = trace
-        _ = targetTimestamp
-        _ = extra
-    }
+        _ _: String,
+        trace _: CmdFQuickFilterLatencyTrace?,
+        targetTimestamp _: Date? = nil,
+        extra _: String? = nil
+    ) {}
 
     private func setLoadingState(_ loading: Bool, reason: String) {
         if loading {
@@ -2784,6 +4681,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             activeLoadingReason = reason
             loadingStateStartedAt = CFAbsoluteTimeGetCurrent()
             isLoading = true
+            beginCriticalTimelineFetch()
             Log.info(
                 "[TIMELINE-LOADING][\(loadingTransitionID)] START reason='\(reason)' frames=\(frames.count) index=\(currentIndex) filters={\(summarizeFiltersForLog(filterCriteria))}",
                 category: .ui
@@ -2803,6 +4701,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         isLoading = false
         loadingStateStartedAt = nil
         activeLoadingReason = "idle"
+        endCriticalTimelineFetch()
 
         Log.recordLatency(
             "timeline.loading.overlay_visible_ms",
@@ -2819,6 +4718,132 @@ public class SimpleTimelineViewModel: ObservableObject {
         } else {
             Log.info(message, category: .ui)
         }
+    }
+
+    private var isCriticalTimelineFetchActive: Bool {
+        criticalTimelineFetchDepth > 0
+    }
+
+    private func beginCriticalTimelineFetch() {
+        criticalTimelineFetchDepth += 1
+        deferredPresentationOverlayRefreshNeeded = true
+        cancelPresentationOverlayTasks()
+    }
+
+    private func endCriticalTimelineFetch() {
+        guard criticalTimelineFetchDepth > 0 else { return }
+
+        criticalTimelineFetchDepth -= 1
+        guard criticalTimelineFetchDepth == 0 else { return }
+
+        let waiters = criticalTimelineFetchWaiters
+        criticalTimelineFetchWaiters.removeAll(keepingCapacity: false)
+        waiters.forEach { $0.resume() }
+
+        if deferredPresentationOverlayRefreshNeeded {
+            deferredPresentationOverlayRefreshNeeded = false
+            scheduleDeferredPresentationOverlayRefresh()
+        }
+    }
+
+    private func scheduleDeferredPresentationOverlayRefresh() {
+        guard presentationWorkEnabled, !isActivelyScrolling else { return }
+        let generation = currentPresentationWorkGeneration()
+        guard canPublishPresentationResult(expectedGeneration: generation) else { return }
+        refreshStaticPresentationIfNeeded()
+    }
+
+    @discardableResult
+    private func prioritizeBoundaryLoadOverPresentationOverlays() -> Bool {
+        guard presentationWorkEnabled, !isActivelyScrolling else { return false }
+        let boundaryLoad = checkAndLoadMoreFrames(reason: "presentationOverlay")
+        guard boundaryLoad.any else { return false }
+
+        deferredPresentationOverlayRefreshNeeded = true
+        cancelPresentationOverlayTasks()
+        return true
+    }
+
+    private func schedulePresentationOverlayRefresh(expectedGeneration: UInt64 = 0) {
+        guard presentationWorkEnabled, !isInLiveMode else { return }
+        guard let frame = currentTimelineFrame?.frame else {
+            presentationOverlayIdleTask?.cancel()
+            presentationOverlayIdleTask = nil
+            return
+        }
+
+        let generation = expectedGeneration == 0
+            ? currentPresentationWorkGeneration()
+            : expectedGeneration
+        guard canPublishPresentationResult(
+            frameID: frame.id,
+            expectedGeneration: generation
+        ) else { return }
+
+        if isCriticalTimelineFetchActive {
+            deferredPresentationOverlayRefreshNeeded = true
+            return
+        }
+
+        if prioritizeBoundaryLoadOverPresentationOverlays() {
+            return
+        }
+
+        presentationOverlayIdleTask?.cancel()
+        presentationOverlayIdleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(
+                for: .nanoseconds(WindowConfig.presentationOverlayIdleDelayNanoseconds),
+                clock: .continuous
+            )
+            guard let self else { return }
+            guard !Task.isCancelled else { return }
+            guard self.presentationWorkEnabled, !self.isInLiveMode, !self.isActivelyScrolling else {
+                self.deferredPresentationOverlayRefreshNeeded = true
+                return
+            }
+            guard self.canPublishPresentationResult(
+                frameID: frame.id,
+                expectedGeneration: generation
+            ) else { return }
+            guard !self.isCriticalTimelineFetchActive else {
+                self.deferredPresentationOverlayRefreshNeeded = true
+                return
+            }
+            if self.prioritizeBoundaryLoadOverPresentationOverlays() {
+                return
+            }
+
+            self.loadURLBoundingBox(expectedGeneration: generation)
+            self.loadOCRNodes(expectedGeneration: generation)
+        }
+    }
+
+    private func cancelPresentationOverlayTasks() {
+        presentationOverlayIdleTask?.cancel()
+        presentationOverlayIdleTask = nil
+        urlBoundingBoxTask?.cancel()
+        urlBoundingBoxTask = nil
+        ocrNodesLoadTask?.cancel()
+        ocrNodesLoadTask = nil
+        ocrStatusPollingTask?.cancel()
+        ocrStatusPollingTask = nil
+    }
+
+    private func waitForCriticalTimelineFetchToFinishIfNeeded(
+        frameID: FrameID,
+        expectedGeneration: UInt64
+    ) async -> Bool {
+        guard isCriticalTimelineFetchActive else {
+            return canPublishPresentationResult(frameID: frameID, expectedGeneration: expectedGeneration)
+        }
+
+        deferredPresentationOverlayRefreshNeeded = true
+        await withCheckedContinuation { continuation in
+            criticalTimelineFetchWaiters.append(continuation)
+        }
+
+        guard !Task.isCancelled else { return false }
+        return canPublishPresentationResult(frameID: frameID, expectedGeneration: expectedGeneration)
     }
 
     private func nextFetchTraceID(prefix: String) -> String {
@@ -2873,6 +4898,8 @@ public class SimpleTimelineViewModel: ObservableObject {
         filters: FilterCriteria,
         reason: String
     ) async throws -> [FrameWithVideoInfo] {
+        let filters = applyingDisplayPolicy(to: filters)
+
         let requestedLimit = max(1, limit)
         let queryLimit = compensatedFetchLimitForPendingDeletes(requestedLimit)
         let traceID = nextFetchTraceID(prefix: "window")
@@ -2941,6 +4968,8 @@ public class SimpleTimelineViewModel: ObservableObject {
         filters: FilterCriteria,
         reason: String
     ) async throws -> [FrameWithVideoInfo] {
+        let filters = applyingDisplayPolicy(to: filters)
+
         let requestedLimit = max(1, limit)
         let queryLimit = compensatedFetchLimitForPendingDeletes(requestedLimit)
         let traceID = nextFetchTraceID(prefix: "before")
@@ -3010,6 +5039,8 @@ public class SimpleTimelineViewModel: ObservableObject {
         filters: FilterCriteria,
         reason: String
     ) async throws -> [FrameWithVideoInfo] {
+        let filters = applyingDisplayPolicy(to: filters)
+
         let requestedLimit = max(1, limit)
         let queryLimit = compensatedFetchLimitForPendingDeletes(requestedLimit)
         let traceID = nextFetchTraceID(prefix: "after")
@@ -3073,11 +5104,114 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
     }
 
+    private func fetchVisibleBlockBoundaryLogged(
+        anchorFrame: FrameReference,
+        filters: FilterCriteria,
+        direction: VisibleBlockBoundaryDirection,
+        reason: String
+    ) async throws -> VisibleBlockBoundaryHit? {
+        let tracePrefix = direction == .start ? "block-start" : "block-end"
+        let traceID = nextFetchTraceID(prefix: tracePrefix)
+        let fetchStart = CFAbsoluteTimeGetCurrent()
+        Log.info(
+            "[TIMELINE-FETCH][\(traceID)] START reason='\(reason)' direction=\(direction.rawValue) anchorFrameID=\(anchorFrame.id.value) anchorTimestamp=\(Log.timestamp(from: anchorFrame.timestamp)) source=\(anchorFrame.source.rawValue) filters={\(summarizeFiltersForLog(filters))}",
+            category: .ui
+        )
+
+        do {
+            let targetFrame: VisibleBlockBoundaryHit?
+#if DEBUG
+            if let override = test_windowFetchHooks.getVisibleBlockBoundary {
+                targetFrame = try await override(anchorFrame, filters, direction)
+            } else {
+                targetFrame = try await coordinator.getVisibleBlockBoundary(
+                    anchorFrame: anchorFrame,
+                    filters: filters,
+                    direction: direction
+                )
+            }
+#else
+            targetFrame = try await coordinator.getVisibleBlockBoundary(
+                anchorFrame: anchorFrame,
+                filters: filters,
+                direction: direction
+            )
+#endif
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - fetchStart) * 1000
+            let frameSummary = targetFrame.map {
+                "frameID=\($0.frameID.value) timestamp=\(Log.timestamp(from: $0.timestamp))"
+            } ?? "frame=nil"
+            Log.info(
+                "[TIMELINE-FETCH][\(traceID)] END reason='\(reason)' direction=\(direction.rawValue) \(frameSummary) elapsed=\(String(format: "%.1f", elapsedMs))ms",
+                category: .ui
+            )
+            return targetFrame
+        } catch {
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - fetchStart) * 1000
+            Log.error(
+                "[TIMELINE-FETCH][\(traceID)] FAIL reason='\(reason)' after \(String(format: "%.1f", elapsedMs))ms: \(error)",
+                category: .ui
+            )
+            throw error
+        }
+    }
+
+    @discardableResult
+    private func loadNavigationWindowAndNavigate(
+        to frameID: FrameID,
+        targetDate: Date,
+        filters: FilterCriteria,
+        reason: String,
+        clearDiskBufferReason: String,
+        memoryLogContext: String,
+        requestStillCurrent: (() -> Bool)? = nil
+    ) async throws -> Int? {
+        let calendar = Calendar.current
+        let startDate = calendar.date(byAdding: .minute, value: -10, to: targetDate) ?? targetDate
+        let endDate = calendar.date(byAdding: .minute, value: 10, to: targetDate) ?? targetDate
+        let framesWithVideoInfo = try await fetchFramesWithVideoInfoLogged(
+            from: startDate,
+            to: endDate,
+            limit: 1000,
+            filters: filters,
+            reason: reason
+        )
+        guard !Task.isCancelled else { return nil }
+        guard requestStillCurrent?() ?? true else { return nil }
+        guard !framesWithVideoInfo.isEmpty else { return nil }
+        guard requestStillCurrent?() ?? true else { return nil }
+
+        applyNavigationFrameWindow(
+            framesWithVideoInfo,
+            clearDiskBufferReason: clearDiskBufferReason,
+            memoryLogContext: memoryLogContext
+        )
+        clearPositionRecoveryHintForSupersedingNavigation()
+
+        let targetIndex: Int
+        if let exactIndex = frames.firstIndex(where: { $0.frame.id == frameID }) {
+            targetIndex = exactIndex
+        } else {
+            targetIndex = findClosestFrameIndex(to: targetDate)
+        }
+
+        // No staleness re-check here on purpose. `requestStillCurrent` asks whether the playhead
+        // still sits on the originally requested frame, and applyNavigationFrameWindow above has
+        // just replaced the window -- so by this point our own mutation has invalidated it. There
+        // is no await between the last check and here, so no request can have superseded us
+        // either. Re-checking could only abort a navigation that had already happened, leaving a
+        // freshly applied window with a stale index and reporting failure to the caller.
+        navigateToFrame(targetIndex)
+        return targetIndex
+    }
+
     private func fetchMostRecentFramesWithVideoInfoLogged(
         limit: Int,
         filters: FilterCriteria,
         reason: String
     ) async throws -> [FrameWithVideoInfo] {
+        let filters = applyingDisplayPolicy(to: filters)
+
         let requestedLimit = max(1, limit)
         let queryLimit = compensatedFetchLimitForPendingDeletes(requestedLimit)
         let traceID = nextFetchTraceID(prefix: "most-recent")
@@ -3143,6 +5277,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Called when data sources change (e.g., Rewind toggled on/off)
     @MainActor
     public func invalidateCachesAndReload() {
+        invalidatePinnedPrimaryFrame()
+        clearPIPDisplayFrameCache()
         Log.info("[DataSourceChange] invalidateCachesAndReload() called", category: .ui)
 
         // Clear disk frame buffer metadata/files
@@ -3192,7 +5328,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     private func reloadFramesAroundTimestamp(
         _ timestamp: Date,
         cmdFTrace: CmdFQuickFilterLatencyTrace? = nil,
-        refreshPresentation: Bool = true
+        refreshPresentation: Bool = true,
+        filterRevision: UInt64? = nil
     ) async {
         let reloadStart = CFAbsoluteTimeGetCurrent()
         Log.debug("[DataSourceChange] reloadFramesAroundTimestamp() starting for timestamp: \(timestamp)", category: .ui)
@@ -3205,7 +5342,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         logCmdFPlayheadState("reload.start", trace: cmdFTrace, targetTimestamp: timestamp)
         setLoadingState(true, reason: "reloadFramesAroundTimestamp")
         clearError()
-        cancelBoundaryLoadTasks(reason: "reloadFramesAroundTimestamp")
+        resetBoundaryLoads(reason: "reloadFramesAroundTimestamp")
 
         do {
             let calendar = Calendar.current
@@ -3222,6 +5359,10 @@ public class SimpleTimelineViewModel: ObservableObject {
                 filters: filterCriteria,
                 reason: "reloadFramesAroundTimestamp"
             )
+            guard isCurrentFilterReload(filterRevision) else {
+                setLoadingState(false, reason: "filterReload.superseded")
+                return
+            }
             let queryElapsedMs = (CFAbsoluteTimeGetCurrent() - queryStart) * 1000
             Log.debug("[DataSourceChange] Fetched \(framesWithVideoInfo.count) frames from data adapter", category: .ui)
 
@@ -3295,7 +5436,7 @@ public class SimpleTimelineViewModel: ObservableObject {
                 let fallbackStart = CFAbsoluteTimeGetCurrent()
                 // Hand off loading ownership so fallback can run loadMostRecentFrame instead of being skipped.
                 setLoadingState(false, reason: "reloadFramesAroundTimestamp.fallbackHandoff")
-                await loadMostRecentFrame(refreshPresentation: refreshPresentation)
+                await loadMostRecentFrame(refreshPresentation: refreshPresentation, filterRevision: filterRevision)
                 logCmdFPlayheadState("reload.fallbackComplete", trace: cmdFTrace, targetTimestamp: timestamp)
                 if let cmdFTrace {
                     let fallbackElapsedMs = (CFAbsoluteTimeGetCurrent() - fallbackStart) * 1000
@@ -3316,6 +5457,10 @@ public class SimpleTimelineViewModel: ObservableObject {
                 return
             }
         } catch {
+            guard isCurrentFilterReload(filterRevision) else {
+                setLoadingState(false, reason: "filterReload.supersededError")
+                return
+            }
             Log.error("[DataSourceChange] Failed to reload frames: \(error)", category: .ui)
             if let cmdFTrace {
                 let totalElapsedMs = (CFAbsoluteTimeGetCurrent() - cmdFTrace.startedAt) * 1000
@@ -3361,7 +5506,18 @@ public class SimpleTimelineViewModel: ObservableObject {
             return
         }
 
-        let frameToDelete = frames[index]
+        let frameToDelete: TimelineFrame
+        if isPrimaryDisplayPinned, index == currentIndex {
+            guard let displayed = currentTimelineFrame else {
+                showDeleteConfirmation = false
+                return
+            }
+            frameToDelete = displayed
+        } else {
+            frameToDelete = frames[index]
+        }
+        let removalIndex = frames.firstIndex { $0.frame.id == frameToDelete.frame.id }
+        let removedFrames = removalIndex.map { [frames[$0]] } ?? []
         let frameID = frameToDelete.frame.id
         let frameRef = frameToDelete.frame
         let previousCurrentIndex = currentIndex
@@ -3369,15 +5525,18 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         // Optimistically mark/delete in UI immediately.
         deletedFrameIDs.insert(frameID)
-        frames.remove(at: index)
+        if let removalIndex { frames.remove(at: removalIndex) }
+        invalidatePinnedPrimaryFrame()
+        clearPIPDisplayFrameCache()
+        schedulePIPUpdate()
 
         // Keep block grouping/navigation consistent immediately for optimistic UI.
         refreshAppBlockSnapshotImmediately(reason: "confirmDeleteSelectedFrame")
 
-        // Adjust current index if needed
+        // Adjust only for a frame actually removed from the union tape.
         if currentIndex >= frames.count {
             currentIndex = max(0, frames.count - 1)
-        } else if currentIndex > index {
+        } else if let removalIndex, currentIndex > removalIndex {
             currentIndex -= 1
         }
 
@@ -3388,25 +5547,19 @@ public class SimpleTimelineViewModel: ObservableObject {
         // Load image if needed for new current frame
         loadImageIfNeeded()
         scheduleWindowRefillAfterOptimisticDelete(
-            removedFrames: [frameToDelete],
+            removedFrames: removedFrames,
             reason: "confirmDeleteSelectedFrame"
         )
 
         Log.debug("[Delete] Frame \(frameID) removed from UI (optimistic deletion)", category: .ui)
 
-        DashboardViewModel.recordFrameDeleted(
-            coordinator: coordinator,
-            source: "timeline_delete",
-            frameID: frameID.value
-        )
-
         stagePendingDelete(
             PendingDeleteOperation(
                 id: UUID(),
                 payload: .frame(frameRef),
-                removedFrames: [frameToDelete],
+                removedFrames: removedFrames,
                 removedFrameIDs: [frameID],
-                restoreStartIndex: index,
+                restoreStartIndex: removalIndex ?? index,
                 previousCurrentIndex: previousCurrentIndex,
                 previousSelectedFrameIndex: previousSelectedFrameIndex,
                 undoMessage: "Frame deleted"
@@ -3425,6 +5578,9 @@ public class SimpleTimelineViewModel: ObservableObject {
         guard let operation = pendingDeleteOperation else { return }
         clearPendingDeleteState()
         restoreDeletedOperation(operation, reason: "undo")
+        invalidatePinnedPrimaryFrame()
+        clearPIPDisplayFrameCache()
+        schedulePIPUpdate()
         showToast("Deletion undone", icon: "arrow.uturn.backward.circle.fill")
     }
 
@@ -3440,6 +5596,9 @@ public class SimpleTimelineViewModel: ObservableObject {
     private func stagePendingDelete(_ operation: PendingDeleteOperation) {
         commitPendingDeleteIfNeeded(reason: "superseded")
 
+        invalidatePinnedPrimaryFrame()
+        clearPIPDisplayFrameCache()
+        schedulePIPUpdate()
         pendingDeleteOperation = operation
         pendingDeleteUndoMessage = operation.undoMessage
 
@@ -3478,19 +5637,30 @@ public class SimpleTimelineViewModel: ObservableObject {
         restoreOnFailure: Bool
     ) async {
         do {
+            let result: FrameDeletionResult
             switch operation.payload {
             case .frame(let frameRef):
-                try await coordinator.deleteFrame(
+                result = try await coordinator.deleteFrame(
                     frameID: frameRef.id,
                     timestamp: frameRef.timestamp,
-                    source: frameRef.source
+                    source: frameRef.source,
+                    metricSource: "timeline_delete"
                 )
                 Log.debug("[Delete] Committed frame deletion frameID=\(frameRef.id.value) reason=\(reason)", category: .ui)
             case .frames(let frameRefs):
-                try await coordinator.deleteFrames(frameRefs)
+                result = try await coordinator.deleteFrames(
+                    frameRefs,
+                    metricSource: "timeline_delete"
+                )
                 Log.debug("[Delete] Committed segment deletion frames=\(frameRefs.count) reason=\(reason)", category: .ui)
             }
+            invalidatePinnedPrimaryFrame()
+            clearPIPDisplayFrameCache()
+            schedulePIPUpdate()
             clearPendingDeletedFrameIDs(operation.removedFrameIDs, reason: "commit-success.\(reason)")
+            if result.hasQueuedFrames {
+                showToast(queuedDeletionToastMessage(for: result), icon: "clock.badge.exclamationmark.fill")
+            }
         } catch {
             Log.error("[Delete] Failed to persist deletion reason=\(reason): \(error)", category: .ui)
             if restoreOnFailure {
@@ -3501,6 +5671,13 @@ public class SimpleTimelineViewModel: ObservableObject {
                 showToast("Delete may not have persisted", icon: "exclamationmark.triangle.fill")
             }
         }
+    }
+
+    private func queuedDeletionToastMessage(for result: FrameDeletionResult) -> String {
+        if result.completedFrames > 0 {
+            return "Deleted \(result.completedFrames) frame\(result.completedFrames == 1 ? "" : "s"); queued \(result.queuedFrames) for disk rewrite"
+        }
+        return "Deletion queued for \(result.queuedFrames) frame\(result.queuedFrames == 1 ? "" : "s")"
     }
 
     private func clearPendingDeletedFrameIDs(_ frameIDs: [FrameID], reason: String) {
@@ -3567,6 +5744,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Get the selected frame (if any)
     public var selectedFrame: TimelineFrame? {
         guard let index = selectedFrameIndex, index >= 0 && index < frames.count else { return nil }
+        if isPrimaryDisplayPinned, index == currentIndex { return currentTimelineFrame }
         return frames[index]
     }
 
@@ -3591,18 +5769,36 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     /// Jump to the start of the previous consecutive app block.
-    /// Returns true when navigation occurred, false when already at the oldest block.
+    /// Returns true when navigation completed, false when no navigation occurred.
     @discardableResult
-    public func navigateToPreviousBlockStart() -> Bool {
+    @MainActor
+    public func navigateToPreviousBlockStart() async -> Bool {
         guard !frames.isEmpty else { return false }
         let snapshot = appBlockSnapshot
         let blocks = snapshot.blocks
         guard !blocks.isEmpty else { return false }
-        guard let currentBlockIndex = blockIndexForFrame(currentIndex),
-              currentBlockIndex > 0 else {
+        guard let currentBlockIndex = blockIndexForFrame(currentIndex) else {
             return false
         }
 
+        let currentBlock = blocks[currentBlockIndex]
+        if currentBlockIndex == 0, hasMoreOlder {
+            return await resolveBlockBoundaryFromDatabase(
+                direction: .start,
+                anchorFrame: frames[currentBlock.startIndex].frame,
+                requestedFrameID: frames[currentIndex].frame.id,
+                reason: "navigateToPreviousBlockStart",
+                clearDiskBufferReason: "previous block start navigation",
+                memoryLogContext: "previous block start navigation"
+            )
+        }
+
+        if currentIndex > currentBlock.startIndex {
+            navigateToFrame(currentBlock.startIndex)
+            return true
+        }
+
+        guard currentBlockIndex > 0 else { return false }
         navigateToFrame(blocks[currentBlockIndex - 1].startIndex)
         return true
     }
@@ -3626,9 +5822,10 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Jump to the start of the next consecutive app block.
     /// If already in the newest block, jump to the newest frame.
-    /// Returns true when navigation occurred, false when already at the newest frame.
+    /// Returns true when navigation completed, false when no navigation occurred.
     @discardableResult
-    public func navigateToNextBlockStartOrNewestFrame() -> Bool {
+    @MainActor
+    public func navigateToNextBlockStartOrNewestFrame() async -> Bool {
         guard !frames.isEmpty else { return false }
         let snapshot = appBlockSnapshot
         let blocks = snapshot.blocks
@@ -3642,22 +5839,198 @@ public class SimpleTimelineViewModel: ObservableObject {
             return true
         }
 
+        let currentBlock = blocks[currentBlockIndex]
+        if currentBlockIndex == blocks.count - 1, hasMoreNewer {
+            return await resolveBlockBoundaryFromDatabase(
+                direction: .end,
+                anchorFrame: frames[currentBlock.endIndex].frame,
+                requestedFrameID: frames[currentIndex].frame.id,
+                reason: "navigateToNextBlockStartOrNewestFrame",
+                clearDiskBufferReason: "next block end navigation",
+                memoryLogContext: "next block end navigation"
+            )
+        }
+
         let newestFrameIndex = frames.count - 1
         guard currentIndex < newestFrameIndex else { return false }
         navigateToFrame(newestFrameIndex)
         return true
     }
 
-    /// Get all unique segment IDs within a visible block
-    public func getSegmentIds(inBlock block: AppBlock) -> Set<SegmentID> {
-        var segmentIds = Set<SegmentID>()
+    @MainActor
+    private func resolveBlockBoundaryFromDatabase(
+        direction: VisibleBlockBoundaryDirection,
+        anchorFrame: FrameReference,
+        requestedFrameID: FrameID,
+        reason: String,
+        clearDiskBufferReason: String,
+        memoryLogContext: String
+    ) async -> Bool {
+        cancelBlockBoundaryLookup(reason: "restart")
+        blockBoundaryLookupRequestID &+= 1
+        let requestID = blockBoundaryLookupRequestID
+        let requestFilters = filterCriteria
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return false }
+            return await self.performBlockBoundaryLookup(
+                requestID: requestID,
+                direction: direction,
+                anchorFrame: anchorFrame,
+                requestedFrameID: requestedFrameID,
+                filters: requestFilters,
+                reason: reason,
+                clearDiskBufferReason: clearDiskBufferReason,
+                memoryLogContext: memoryLogContext
+            )
+        }
+        blockBoundaryLookupTask = task
+
+        let didNavigate = await task.value
+        if blockBoundaryLookupRequestID == requestID {
+            blockBoundaryLookupTask = nil
+        }
+        return didNavigate
+    }
+
+    @MainActor
+    private func isCurrentBlockBoundaryLookup(
+        requestID: UInt64,
+        requestedFrameID: FrameID,
+        filters: FilterCriteria,
+        reason: String
+    ) -> Bool {
+        guard blockBoundaryLookupRequestID == requestID else {
+            Log.info(
+                "[TimelineBlocks] Aborting stale lookup reason=\(reason) staleResult=requestSuperseded requestID=\(requestID) currentRequestID=\(blockBoundaryLookupRequestID)",
+                category: .ui
+            )
+            return false
+        }
+
+        guard filterCriteria == filters else {
+            Log.info(
+                "[TimelineBlocks] Aborting stale lookup reason=\(reason) staleResult=filtersChanged old={\(summarizeFiltersForLog(filters))} current={\(summarizeFiltersForLog(filterCriteria))}",
+                category: .ui
+            )
+            return false
+        }
+
+        guard currentTapeFrame?.frame.id == requestedFrameID else {
+            Log.info(
+                "[TimelineBlocks] Aborting stale lookup reason=\(reason) staleResult=playheadMoved requestedFrameID=\(requestedFrameID.value) currentFrameID=\(currentTimelineFrame?.frame.id.value ?? -1)",
+                category: .ui
+            )
+            return false
+        }
+
+        return true
+    }
+
+    @MainActor
+    private func navigateToLoadedBlockBoundaryIfNeeded(boundaryFrameID: FrameID) -> Bool {
+        guard let loadedIndex = frames.firstIndex(where: { $0.frame.id == boundaryFrameID }) else {
+            return false
+        }
+        guard loadedIndex != currentIndex else { return false }
+        navigateToFrame(loadedIndex)
+        return true
+    }
+
+    @MainActor
+    private func performBlockBoundaryLookup(
+        requestID: UInt64,
+        direction: VisibleBlockBoundaryDirection,
+        anchorFrame: FrameReference,
+        requestedFrameID: FrameID,
+        filters: FilterCriteria,
+        reason: String,
+        clearDiskBufferReason: String,
+        memoryLogContext: String
+    ) async -> Bool {
+        do {
+            let targetFrame = try await fetchVisibleBlockBoundaryLogged(
+                anchorFrame: anchorFrame,
+                filters: filters,
+                direction: direction,
+                reason: reason
+            )
+
+            guard !Task.isCancelled,
+                  isCurrentBlockBoundaryLookup(
+                      requestID: requestID,
+                      requestedFrameID: requestedFrameID,
+                      filters: filters,
+                      reason: reason
+                  ) else {
+                return false
+            }
+
+            guard let targetFrame else {
+                return navigateToLoadedBlockBoundaryIfNeeded(boundaryFrameID: anchorFrame.id)
+            }
+
+            guard targetFrame.frameID != anchorFrame.id else {
+                return navigateToLoadedBlockBoundaryIfNeeded(boundaryFrameID: anchorFrame.id)
+            }
+
+            if let loadedIndex = frames.firstIndex(where: { $0.frame.id == targetFrame.frameID }) {
+                navigateToFrame(loadedIndex)
+                return true
+            }
+
+            if blockBoundaryLookupRequestID == requestID {
+                blockBoundaryLookupTask = nil
+            }
+
+            setLoadingState(true, reason: "\(reason).lookup")
+            defer {
+                setLoadingState(false, reason: "\(reason).lookup.complete")
+            }
+
+            return try await loadNavigationWindowAndNavigate(
+                to: targetFrame.frameID,
+                targetDate: targetFrame.timestamp,
+                filters: filters,
+                reason: reason,
+                clearDiskBufferReason: clearDiskBufferReason,
+                memoryLogContext: memoryLogContext,
+                requestStillCurrent: { [weak self] in
+                    guard let self else { return false }
+                    return self.isCurrentBlockBoundaryLookup(
+                        requestID: requestID,
+                        requestedFrameID: requestedFrameID,
+                        filters: filters,
+                        reason: reason
+                    )
+                }
+            ) != nil
+        } catch {
+            Log.error(
+                "[TimelineBlocks] Failed to resolve \(direction.rawValue) block boundary: \(error)",
+                category: .ui
+            )
+            return false
+        }
+    }
+
+    /// Get all unique segment IDs within a visible block, preserving timeline order.
+    public func getOrderedSegmentIds(inBlock block: AppBlock) -> [SegmentID] {
+        var seen = Set<Int64>()
+        var orderedSegmentIDs: [SegmentID] = []
         for index in block.startIndex...block.endIndex {
             if index < frames.count {
-                let segmentId = SegmentID(value: frames[index].frame.segmentID.value)
-                segmentIds.insert(segmentId)
+                let segmentIDValue = frames[index].frame.segmentID.value
+                guard seen.insert(segmentIDValue).inserted else { continue }
+                orderedSegmentIDs.append(SegmentID(value: segmentIDValue))
             }
         }
-        return segmentIds
+        return orderedSegmentIDs
+    }
+
+    /// Get all unique segment IDs within a visible block.
+    public func getSegmentIds(inBlock block: AppBlock) -> Set<SegmentID> {
+        Set(getOrderedSegmentIds(inBlock: block))
     }
 
     /// Get the number of frames in the selected segment
@@ -3719,14 +6092,6 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         Log.debug("[Delete] Segment with \(deleteCount) frames removed from UI (optimistic deletion)", category: .ui)
 
-        let uniqueSegmentCount = Set(framesToDelete.map { $0.segmentID.value }).count
-        DashboardViewModel.recordSegmentDeleted(
-            coordinator: coordinator,
-            source: "timeline_delete",
-            segmentCount: uniqueSegmentCount,
-            frameCount: deleteCount
-        )
-
         stagePendingDelete(
             PendingDeleteOperation(
                 id: UUID(),
@@ -3748,6 +6113,69 @@ public class SimpleTimelineViewModel: ObservableObject {
         async let tagsTask: Void = loadTags()
         async let commentsTask: Void = loadCommentsForSelectedTimelineBlock()
         _ = await (tagsTask, commentsTask)
+    }
+
+    @discardableResult
+    func presentTimelineContextMenu(
+        at anchorIndex: Int,
+        menuLocation: CGPoint? = nil,
+        source: TimelineContextMenuPresentationSource
+    ) -> Bool {
+        guard anchorIndex >= 0, anchorIndex < frames.count else { return false }
+
+        clearTimelineTapeRightClickHint()
+        cancelSelectedBlockCommentsLoad()
+        timelineContextMenuSegmentIndex = anchorIndex
+        selectedFrameIndex = anchorIndex
+        showTagSubmenu = false
+        showCommentSubmenu = false
+        isHoveringAddTagButton = false
+        isHoveringAddCommentButton = false
+        selectedSegmentTags = []
+        showNewTagInput = false
+        newTagName = ""
+        newCommentText = ""
+        newCommentAttachmentDrafts = []
+        selectedBlockComments = []
+        selectedBlockCommentPreferredSegmentByID = [:]
+        blockCommentsLoadError = nil
+        isLoadingBlockComments = false
+        timelineContextMenuPresentationSource = source
+        resetCommentTimelineState()
+
+        if let resolvedLocation = menuLocation ?? currentMouseLocationInContentCoordinates() {
+            timelineContextMenuLocation = resolvedLocation
+        }
+
+        showTimelineContextMenu = true
+        return true
+    }
+
+    /// Opens the timeline action menu for a specific frame selection.
+    public func openTimelineContextMenu(at anchorIndex: Int, menuLocation: CGPoint? = nil) {
+        guard presentTimelineContextMenu(
+            at: anchorIndex,
+            menuLocation: menuLocation,
+            source: .secondaryClick
+        ) else { return }
+        Task { await loadTimelineContextMenuData() }
+    }
+
+    /// Opens the timeline action menu for a block using the best in-block anchor.
+    public func openTimelineContextMenuForTimelineBlock(_ block: AppBlock) {
+        guard block.frameCount > 0 else { return }
+
+        let anchorIndex = Self.resolvePreferredCommentTargetIndex(
+            in: block,
+            currentIndex: currentIndex,
+            selectedFrameIndex: selectedFrameIndex,
+            timelineContextMenuSegmentIndex: timelineContextMenuSegmentIndex
+        )
+        guard presentTimelineContextMenu(
+            at: anchorIndex,
+            source: .actionBubble
+        ) else { return }
+        Task { await loadTimelineContextMenuData() }
     }
 
     public func recordTagSubmenuOpen(source: String, block: AppBlock? = nil) {
@@ -3795,25 +6223,43 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Opens the timeline context menu directly into the tag submenu for a tape block.
     public func openTagSubmenuForTimelineBlock(_ block: AppBlock, source: String = "timeline_block") {
         guard block.frameCount > 0 else { return }
+        let anchorIndex = Self.resolveTagSubmenuAnchorIndex(
+            requestedIndex: block.startIndex,
+            in: block
+        )
+        openTagSubmenu(at: anchorIndex, in: block, source: source)
+    }
 
-        timelineContextMenuSegmentIndex = block.startIndex
-        selectedFrameIndex = block.startIndex
-        newCommentText = ""
-        newCommentAttachmentDrafts = []
-        selectedBlockComments = []
-        selectedBlockCommentPreferredSegmentByID = [:]
-        blockCommentsLoadError = nil
-        resetCommentTimelineState()
-        showTagSubmenu = true
-        showCommentSubmenu = false
-        isHoveringAddTagButton = false
-        isHoveringAddCommentButton = false
-
-        if let pointerLocation = currentMouseLocationInContentCoordinates() {
-            timelineContextMenuLocation = pointerLocation
+    public func openTagSubmenuForSelectedCommentTarget(source: String = "comment_target_add_tag") {
+        guard let selectionIndex = selectedCommentTargetIndex,
+              selectionIndex >= 0,
+              selectionIndex < frames.count,
+              let block = getBlock(forFrameAt: selectionIndex) else {
+            return
         }
 
-        showTimelineContextMenu = true
+        let anchorIndex = Self.resolveTagSubmenuAnchorIndex(
+            requestedIndex: selectionIndex,
+            in: block
+        )
+
+        timelineContextMenuSegmentIndex = anchorIndex
+        selectedFrameIndex = anchorIndex
+
+        if showTagSubmenu {
+            withAnimation(.easeOut(duration: Self.timelineMenuDismissAnimationDuration)) {
+                showTagSubmenu = false
+            }
+            return
+        }
+
+        clearTimelineTapeRightClickHint()
+        withAnimation(.easeOut(duration: Self.timelineMenuDismissAnimationDuration)) {
+            showTimelineContextMenu = false
+            showCommentSubmenu = true
+            showTagSubmenu = true
+        }
+        timelineContextMenuPresentationSource = nil
         recordTagSubmenuOpen(source: source, block: block)
 
         Task { await loadTags() }
@@ -3823,8 +6269,15 @@ public class SimpleTimelineViewModel: ObservableObject {
     public func openCommentSubmenuForTimelineBlock(_ block: AppBlock, source: String = "timeline_block") {
         guard block.frameCount > 0 else { return }
 
-        timelineContextMenuSegmentIndex = block.startIndex
-        selectedFrameIndex = block.startIndex
+        let anchorIndex = Self.resolvePreferredCommentTargetIndex(
+            in: block,
+            currentIndex: currentIndex,
+            selectedFrameIndex: selectedFrameIndex,
+            timelineContextMenuSegmentIndex: timelineContextMenuSegmentIndex
+        )
+        clearTimelineTapeRightClickHint()
+        timelineContextMenuSegmentIndex = anchorIndex
+        selectedFrameIndex = anchorIndex
         newCommentText = ""
         newCommentAttachmentDrafts = []
         selectedBlockComments = []
@@ -3833,8 +6286,10 @@ public class SimpleTimelineViewModel: ObservableObject {
         resetCommentTimelineState()
         showTagSubmenu = false
         showCommentSubmenu = true
+        currentCommentMetricsSource = source
         isHoveringAddTagButton = false
         isHoveringAddCommentButton = false
+        timelineContextMenuPresentationSource = nil
 
         if let pointerLocation = currentMouseLocationInContentCoordinates() {
             timelineContextMenuLocation = pointerLocation
@@ -3847,11 +6302,98 @@ public class SimpleTimelineViewModel: ObservableObject {
         Task { await loadCommentsForSelectedTimelineBlock() }
     }
 
+    private var selectedCommentTargetIndex: Int? {
+        guard let selectionIndex = timelineContextMenuSegmentIndex,
+              selectionIndex >= 0,
+              selectionIndex < frames.count else {
+            return nil
+        }
+
+        guard let block = getBlock(forFrameAt: selectionIndex) else {
+            return selectionIndex
+        }
+
+        return Self.resolvePreferredCommentTargetIndex(
+            in: block,
+            currentIndex: currentIndex,
+            selectedFrameIndex: selectedFrameIndex,
+            timelineContextMenuSegmentIndex: timelineContextMenuSegmentIndex
+        )
+    }
+
+    static func resolvePreferredCommentTargetIndex(
+        in block: AppBlock,
+        currentIndex: Int,
+        selectedFrameIndex: Int?,
+        timelineContextMenuSegmentIndex: Int?
+    ) -> Int {
+        let candidateIndices = [
+            currentIndex,
+            selectedFrameIndex,
+            timelineContextMenuSegmentIndex
+        ]
+
+        for candidateIndex in candidateIndices.compactMap({ $0 }) {
+            guard candidateIndex >= block.startIndex, candidateIndex <= block.endIndex else { continue }
+            return candidateIndex
+        }
+
+        return block.startIndex
+    }
+
+    static func resolveTagSubmenuAnchorIndex(
+        requestedIndex: Int?,
+        in block: AppBlock
+    ) -> Int {
+        guard let requestedIndex,
+              requestedIndex >= block.startIndex,
+              requestedIndex <= block.endIndex else {
+            return block.startIndex
+        }
+
+        return requestedIndex
+    }
+
+    private func openTagSubmenu(
+        at anchorIndex: Int,
+        in block: AppBlock,
+        source: String
+    ) {
+        guard anchorIndex >= 0, anchorIndex < frames.count else { return }
+
+        clearTimelineTapeRightClickHint()
+        timelineContextMenuSegmentIndex = anchorIndex
+        selectedFrameIndex = anchorIndex
+        newCommentText = ""
+        newCommentAttachmentDrafts = []
+        selectedBlockComments = []
+        selectedBlockCommentPreferredSegmentByID = [:]
+        blockCommentsLoadError = nil
+        resetCommentTimelineState()
+        showNewTagInput = false
+        newTagName = ""
+        showTagSubmenu = true
+        showCommentSubmenu = false
+        isHoveringAddTagButton = true
+        isHoveringAddCommentButton = false
+        timelineContextMenuPresentationSource = nil
+
+        if let pointerLocation = currentMouseLocationInContentCoordinates() {
+            timelineContextMenuLocation = pointerLocation
+        }
+
+        showTimelineContextMenu = true
+        recordTagSubmenuOpen(source: source, block: block)
+
+        Task { await loadTags() }
+    }
+
     /// Load existing comments linked anywhere in the currently selected timeline block.
-    /// Results are deduplicated by comment ID and sorted oldest → newest.
-    public func loadCommentsForSelectedTimelineBlock() async {
+    /// Results are sorted oldest → newest.
+    public func loadCommentsForSelectedTimelineBlock(forceRefresh: Bool = false) async {
         guard let index = timelineContextMenuSegmentIndex,
               let block = getBlock(forFrameAt: index) else {
+            cancelSelectedBlockCommentsLoad()
             selectedBlockComments = []
             selectedBlockCommentPreferredSegmentByID = [:]
             blockCommentsLoadError = nil
@@ -3859,8 +6401,9 @@ public class SimpleTimelineViewModel: ObservableObject {
             return
         }
 
-        let segmentIDs = getSegmentIds(inBlock: block).sorted { $0.value < $1.value }
-        guard !segmentIDs.isEmpty else {
+        let orderedSegmentIDs = getOrderedSegmentIds(inBlock: block)
+        guard !orderedSegmentIDs.isEmpty else {
+            cancelSelectedBlockCommentsLoad()
             selectedBlockComments = []
             selectedBlockCommentPreferredSegmentByID = [:]
             blockCommentsLoadError = nil
@@ -3868,37 +6411,101 @@ public class SimpleTimelineViewModel: ObservableObject {
             return
         }
 
+        let requestSegmentIDValues = orderedSegmentIDs.map(\.value)
+        if !forceRefresh,
+           activeBlockCommentsLoadSegmentIDValues == requestSegmentIDValues,
+           let loadTask = blockCommentsLoadTask {
+            await loadTask.value
+            return
+        }
+
+        blockCommentsLoadTask?.cancel()
+        activeBlockCommentsLoadSegmentIDValues = requestSegmentIDValues
+        blockCommentsLoadVersion &+= 1
+        let loadVersion = blockCommentsLoadVersion
         isLoadingBlockComments = true
         blockCommentsLoadError = nil
+        let loadStart = CFAbsoluteTimeGetCurrent()
 
-        do {
-            var commentsByID: [Int64: SegmentComment] = [:]
-            var preferredSegmentByCommentID: [Int64: SegmentID] = [:]
-            for segmentID in segmentIDs {
-                let comments = try await coordinator.getCommentsForSegment(segmentId: segmentID)
-                for comment in comments {
-                    if preferredSegmentByCommentID[comment.id.value] == nil {
-                        preferredSegmentByCommentID[comment.id.value] = segmentID
-                    }
-                    commentsByID[comment.id.value] = comment
+        let loadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.blockCommentsLoadVersion == loadVersion {
+                    self.blockCommentsLoadTask = nil
+                    self.activeBlockCommentsLoadSegmentIDValues = nil
+                    self.isLoadingBlockComments = false
                 }
             }
 
-            selectedBlockComments = commentsByID.values.sorted {
-                if $0.createdAt == $1.createdAt {
-                    return $0.id.value < $1.id.value
-                }
-                return $0.createdAt < $1.createdAt
+            do {
+                let linkedComments = try await fetchBlockCommentsForSegments(orderedSegmentIDs)
+                guard !Task.isCancelled, self.blockCommentsLoadVersion == loadVersion else { return }
+
+                selectedBlockComments = linkedComments.map(\.comment)
+                selectedBlockCommentPreferredSegmentByID = Dictionary(
+                    uniqueKeysWithValues: linkedComments.map { ($0.comment.id.value, $0.preferredSegmentID) }
+                )
+                let elapsedMs = (CFAbsoluteTimeGetCurrent() - loadStart) * 1000
+                Log.recordLatency(
+                    "timeline.comments.thread_load_ms",
+                    valueMs: elapsedMs,
+                    category: .ui,
+                    summaryEvery: 20,
+                    warningThresholdMs: 120,
+                    criticalThresholdMs: 300
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.blockCommentsLoadVersion == loadVersion else { return }
+
+                selectedBlockComments = []
+                selectedBlockCommentPreferredSegmentByID = [:]
+                blockCommentsLoadError = "Could not load comments."
+                Log.error("[Comments] Failed to load block comments: \(error)", category: .ui)
             }
-            selectedBlockCommentPreferredSegmentByID = preferredSegmentByCommentID
-            isLoadingBlockComments = false
-        } catch {
-            isLoadingBlockComments = false
-            selectedBlockComments = []
-            selectedBlockCommentPreferredSegmentByID = [:]
-            blockCommentsLoadError = "Could not load comments."
-            Log.error("[Comments] Failed to load block comments: \(error)", category: .ui)
         }
+
+        blockCommentsLoadTask = loadTask
+        await loadTask.value
+    }
+
+    private func fetchBlockCommentsForSegments(_ segmentIDs: [SegmentID]) async throws -> [AppCoordinator.LinkedSegmentComment] {
+#if DEBUG
+        if let override = test_blockCommentsHooks.getCommentsForSegments {
+            return try await override(segmentIDs)
+        }
+#endif
+        return try await coordinator.getCommentsForSegments(segmentIds: segmentIDs)
+    }
+
+    private func createCommentForSelectedTimelineBlock(
+        body: String,
+        segmentIDs: [SegmentID],
+        attachments: [SegmentCommentAttachment],
+        frameID: FrameID?,
+        author: String?
+    ) async throws -> AppCoordinator.SegmentCommentCreateResult {
+#if DEBUG
+        if let override = test_blockCommentsHooks.createCommentForSegments {
+            return try await override(body, segmentIDs, attachments, frameID, author)
+        }
+#endif
+        return try await coordinator.createCommentForSegments(
+            body: body,
+            segmentIds: segmentIDs,
+            attachments: attachments,
+            frameID: frameID,
+            author: author
+        )
+    }
+
+    private func cancelSelectedBlockCommentsLoad() {
+        blockCommentsLoadTask?.cancel()
+        blockCommentsLoadTask = nil
+        activeBlockCommentsLoadSegmentIDValues = nil
+        blockCommentsLoadVersion &+= 1
+        isLoadingBlockComments = false
     }
 
     /// Preferred segment context for a comment shown in the selected block thread.
@@ -3907,7 +6514,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     private func currentMouseLocationInContentCoordinates() -> CGPoint? {
-        guard let window = NSApp.keyWindow,
+        let application = NSApplication.shared
+        guard let window = application.keyWindow ?? application.mainWindow,
               let contentView = window.contentView else {
             return nil
         }
@@ -3996,6 +6604,62 @@ public class SimpleTimelineViewModel: ObservableObject {
                 }
             } catch {
                 Log.error("[Tags] Failed to load tape tag indicator data: \(error)", category: .ui)
+            }
+        }
+    }
+
+    func refreshTapeIndicatorsAfterExternalMutation(reason: String) {
+        refreshTapeIndicatorDataFromDatabase(reason: reason)
+    }
+
+    private func fetchTapeIndicatorRefreshData() async throws -> (
+        tags: [Tag],
+        segmentTagsMap: [Int64: Set<Int64>],
+        segmentCommentCountsMap: [Int64: Int]
+    ) {
+#if DEBUG
+        if let override = test_tapeIndicatorRefreshHooks.fetchIndicatorData {
+            return try await override()
+        }
+#endif
+
+        async let tagsTask = coordinator.getAllTags()
+        async let segmentTagsTask = coordinator.getSegmentTagsMap()
+        async let commentCountsTask = coordinator.getSegmentCommentCountsMap()
+        return try await (tagsTask, segmentTagsTask, commentCountsTask)
+    }
+
+    private func refreshTapeIndicatorDataFromDatabase(reason: String) {
+        guard !frames.isEmpty else { return }
+        tapeIndicatorRefreshTask?.cancel()
+        tapeIndicatorRefreshVersion &+= 1
+        let refreshVersion = tapeIndicatorRefreshVersion
+
+        Log.debug("[TimelineIndicatorSync] Refresh requested reason=\(reason)", category: .ui)
+        tapeIndicatorRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.tapeIndicatorRefreshVersion == refreshVersion {
+                    self.tapeIndicatorRefreshTask = nil
+                }
+            }
+
+            do {
+                let (tags, segmentTags, segmentCommentCounts) = try await fetchTapeIndicatorRefreshData()
+                guard !Task.isCancelled, self.tapeIndicatorRefreshVersion == refreshVersion else { return }
+
+                self.availableTags = tags
+                self.segmentTagsMap = segmentTags
+                self.segmentCommentCountsMap = segmentCommentCounts
+                Log.debug(
+                    "[TimelineIndicatorSync] Refreshed indicator data reason=\(reason) tags=\(tags.count) taggedSegments=\(segmentTags.count) commentSegments=\(segmentCommentCounts.count)",
+                    category: .ui
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.tapeIndicatorRefreshVersion == refreshVersion else { return }
+                Log.error("[TimelineIndicatorSync] Failed refreshing indicator data reason=\(reason): \(error)", category: .ui)
             }
         }
     }
@@ -4139,7 +6803,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         Task { @MainActor in
             try? await Task.sleep(for: .nanoseconds(Int64(160_000_000)), clock: .continuous)
 
-            let previousCurrentFrameID = currentTimelineFrame?.frame.id
+            let previousCurrentFrameID = currentTapeFrame?.frame.id
             let beforeCount = frames.count
             frames.removeAll { frame in
                 let segmentID = SegmentID(value: frame.frame.segmentID.value)
@@ -4249,7 +6913,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             Task { @MainActor in
                 try? await Task.sleep(for: .nanoseconds(Int64(160_000_000)), clock: .continuous)
 
-                let previousCurrentFrameID = currentTimelineFrame?.frame.id
+                let previousCurrentFrameID = currentTapeFrame?.frame.id
                 let beforeCount = frames.count
                 frames.removeAll { frame in
                     let segmentID = SegmentID(value: frame.frame.segmentID.value)
@@ -4339,7 +7003,10 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Toggle a tag on all segments in the visible block (add if not present, remove if present)
     /// This affects all consecutive frames with the same bundleID as shown in the UI
-    public func toggleTagOnSelectedSegment(tag: Tag) {
+    public func toggleTagOnSelectedSegment(
+        tag: Tag,
+        source: String = "timeline_tag_submenu"
+    ) {
         guard let index = timelineContextMenuSegmentIndex,
               let block = getBlock(forFrameAt: index) else {
             return
@@ -4359,7 +7026,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         DashboardViewModel.recordTagToggleOnBlock(
             coordinator: coordinator,
-            source: "timeline_tag_submenu",
+            source: source,
             tagID: tag.id.value,
             tagName: tag.name,
             action: action,
@@ -4451,7 +7118,6 @@ public class SimpleTimelineViewModel: ObservableObject {
                     tagName: newTag.name,
                     segmentCount: segmentIds.count
                 )
-
                 Log.debug("[Tags] Created tag '\(tagName)' and added to \(segmentIds.count) segments in block", category: .ui)
             } catch {
                 Log.error("[Tags] Failed to create tag: \(error)", category: .ui)
@@ -4485,7 +7151,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     public func selectCommentAttachmentFiles() {
         DashboardViewModel.recordCommentAttachmentPickerOpened(
             coordinator: coordinator,
-            source: "timeline_comment_submenu"
+            source: currentCommentMetricsSource
         )
 
         let panel = NSOpenPanel()
@@ -4536,7 +7202,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         NSWorkspace.shared.open(url)
         DashboardViewModel.recordCommentAttachmentOpened(
             coordinator: coordinator,
-            source: "timeline_comment_submenu",
+            source: currentCommentMetricsSource,
             fileExtension: url.pathExtension.lowercased()
         )
     }
@@ -4590,7 +7256,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             decrementCommentCountsForSegments(linkedSegmentIDs)
             DashboardViewModel.recordCommentDeletedFromBlock(
                 coordinator: coordinator,
-                source: "timeline_comment_submenu",
+                source: currentCommentMetricsSource,
                 linkedSegmentCount: linkedSegmentIDs.count,
                 hadFrameAnchor: comment.frameID != nil
             )
@@ -4640,9 +7306,9 @@ public class SimpleTimelineViewModel: ObservableObject {
                     try Self.persistCommentAttachmentDrafts(attachmentDrafts)
                 }.value
 
-                let createResult = try await coordinator.createCommentForSegments(
+                let createResult = try await createCommentForSelectedTimelineBlock(
                     body: commentBody,
-                    segmentIds: Array(segmentIds),
+                    segmentIDs: Array(segmentIds),
                     attachments: persistedAttachments,
                     frameID: selectedFrameID,
                     author: nil
@@ -4656,14 +7322,14 @@ public class SimpleTimelineViewModel: ObservableObject {
                 }
                 DashboardViewModel.recordCommentAdded(
                     coordinator: coordinator,
-                    source: "timeline_comment_submenu",
+                    source: currentCommentMetricsSource,
                     requestedSegmentCount: segmentIds.count,
                     linkedSegmentCount: createResult.linkedSegmentIDs.count,
                     bodyLength: commentBody.count,
                     attachmentCount: persistedAttachments.count,
                     hasFrameAnchor: selectedFrameID != nil
                 )
-                await loadCommentsForSelectedTimelineBlock()
+                await loadCommentsForSelectedTimelineBlock(forceRefresh: true)
             } catch {
                 Self.cleanupPersistedCommentAttachments(persistedAttachments)
                 Log.error("[Comments] Failed to add comment: \(error)", category: .ui)
@@ -4672,6 +7338,40 @@ public class SimpleTimelineViewModel: ObservableObject {
                     showToast("Failed to add comment", icon: "xmark.circle.fill")
                 }
             }
+        }
+    }
+
+    public func loadCommentPreviewImage(for frameID: FrameID) async -> NSImage? {
+        if currentImageFrameID == frameID, let currentImage {
+            return currentImage
+        }
+
+        if let currentFrame, currentFrame.id == frameID {
+            if isInLiveMode, let liveScreenshot {
+                return liveScreenshot
+            }
+
+            if let waitingFallbackImage {
+                return waitingFallbackImage
+            }
+        }
+
+        if let diskBufferedPreview = await Self.loadTimelineDiskFrameBufferPreviewImage(
+            for: frameID,
+            logPrefix: "[Comments]"
+        ) {
+            return diskBufferedPreview
+        }
+
+        guard let timelineFrame = frames.first(where: { $0.frame.id == frameID }) else {
+            return nil
+        }
+
+        do {
+            return try await loadForegroundPresentationImage(timelineFrame).image
+        } catch {
+            Log.error("[Comments] Failed to load target preview for frame \(frameID.value): \(error)", category: .ui)
+            return nil
         }
     }
 
@@ -4828,13 +7528,13 @@ public class SimpleTimelineViewModel: ObservableObject {
                     offset: offset
                 )
                 let results = entries.map { entry in
-                    commentTimelineRow(
+                    self.commentTimelineRow(
                         comment: entry.comment,
                         context: CommentTimelineSegmentContext(
                             segmentID: entry.segmentID,
-                            appBundleID: normalizedMetadataString(entry.appBundleID),
-                            appName: normalizedMetadataString(entry.appName),
-                            browserURL: normalizedMetadataString(entry.browserURL),
+                            appBundleID: self.normalizedMetadataString(entry.appBundleID),
+                            appName: self.normalizedMetadataString(entry.appName),
+                            browserURL: self.normalizedMetadataString(entry.browserURL),
                             referenceTimestamp: entry.referenceTimestamp
                         )
                     )
@@ -5354,56 +8054,47 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     // MARK: - Filter Operations
 
-    /// Apply or clear a single-app quick filter for the app in the selected timeline context-menu segment.
-    /// Mirrors app quick-filter behavior: first press applies app-only filter, second clears it.
-    public func toggleQuickAppFilterForSelectedTimelineSegment() {
-        guard let index = timelineContextMenuSegmentIndex,
-              index >= 0,
-              index < frames.count else {
+    /// Toggle only the clicked-frame filter category, preserving the other filters.
+    func applyQuickFilterForSelectedTimelineSegment(_ filter: TimelineQuickFilter) {
+        guard let index = timelineContextMenuSegmentIndex, frames.indices.contains(index) else {
             dismissTimelineContextMenu()
             return
         }
-
+        let frame = frames[index]
         dismissTimelineContextMenu()
-
-        let bundleID = frames[index].frame.metadata.appBundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !bundleID.isEmpty else {
-            return
-        }
-
-        if isSingleAppOnlyIncludeFilter(filterCriteria, matching: bundleID) {
-            clearAllFilters()
-            return
-        }
-
-        var criteria = FilterCriteria()
-        criteria.selectedApps = Set([bundleID])
-        criteria.appFilterMode = .include
-        pendingFilterCriteria = criteria
-        applyFilters()
+        applyQuickFilter(filter, for: frame, trigger: "context_menu")
     }
 
-    private func isSingleAppOnlyIncludeFilter(_ criteria: FilterCriteria, matching bundleID: String) -> Bool {
-        guard criteria.appFilterMode == .include,
-              let selectedApps = criteria.selectedApps,
-              selectedApps.count == 1,
-              selectedApps.contains(bundleID) else {
-            return false
+    var activeQuickFilters: [TimelineQuickFilter] {
+        TimelineQuickFilter.allCases.filter { $0.isActive(in: filterCriteria) }
+    }
+
+    var activeQuickFilterLabel: String {
+        activeQuickFilters.map(\.title).joined(separator: " · ")
+    }
+
+    func applyQuickFilter(_ filter: TimelineQuickFilter, for frame: TimelineFrame?, trigger: String) {
+        let removing = filter.isActive(in: filterCriteria)
+        let selected = frame.flatMap { filter.criteria(for: $0.frame.metadata) }
+        // Removal must work even when filtering leaves no current frame.
+        guard removing || selected != nil else { return }
+        var criteria = filterCriteria
+        switch filter {
+        case .app:
+            criteria.selectedApps = removing ? nil : selected?.selectedApps
+            criteria.appFilterMode = .include
+        case .url:
+            criteria.browserUrlFilter = removing ? nil : selected?.browserUrlFilter
+        case .windowTitle:
+            criteria.windowNameFilter = removing ? nil : selected?.windowNameFilter
         }
-
-        let hasNoSources = criteria.selectedSources == nil || criteria.selectedSources?.isEmpty == true
-        let hasNoTags = criteria.selectedTags == nil || criteria.selectedTags?.isEmpty == true
-        let hasNoWindowFilter = criteria.windowNameFilter?.isEmpty ?? true
-        let hasNoBrowserFilter = criteria.browserUrlFilter?.isEmpty ?? true
-
-        return hasNoSources &&
-            criteria.hiddenFilter == .hide &&
-            criteria.commentFilter == .allFrames &&
-            hasNoTags &&
-            criteria.tagFilterMode == .include &&
-            hasNoWindowFilter &&
-            hasNoBrowserFilter &&
-            criteria.effectiveDateRanges.isEmpty
+        Log.info(PrivacyLogMessage("[TimelineQuickFilter] toggle app=\(filter == .app) url=\(filter == .url) title=\(filter == .windowTitle) removing=\(removing)"), category: .ui)
+        if filter == .app, let frame {
+            beginCmdFQuickFilterLatencyTrace(bundleID: frame.frame.metadata.appBundleID ?? "",
+                action: removing ? "clear_app_filter" : "apply_app_filter", trigger: trigger, source: frame.frame.source)
+        }
+        pendingFilterCriteria = criteria
+        applyFilters()
     }
 
     /// Check if a frame at a given index is in a hidden segment
@@ -5560,43 +8251,280 @@ public class SimpleTimelineViewModel: ObservableObject {
             return
         }
 
-        // Skip if already loaded
-        guard availableAppsForFilter.isEmpty else {
+        let rewindCacheContext = Self.currentRewindAppBundleIDCacheContext()
+        let needsInstalledApps = !hasLoadedInstalledAppsForFilter
+        let needsHistoricalApps = !hasLoadedHistoricalAppsForFilter || lastHistoricalAppsForFilterContext != rewindCacheContext
+        guard needsInstalledApps || needsHistoricalApps else {
             Log.debug("[Filter] loadAvailableAppsForFilter skipped - already have \(availableAppsForFilter.count) apps", category: .ui)
             return
         }
 
         isLoadingAppsForFilter = true
+        isRefreshingRewindAppsForFilter = false
         let startTime = CFAbsoluteTimeGetCurrent()
+        defer {
+            isLoadingAppsForFilter = false
+            isRefreshingRewindAppsForFilter = false
+        }
 
-        // Phase 1: Instant - get installed apps from /Applications folder
-        let installed = AppNameResolver.shared.getInstalledApps()
+        if needsHistoricalApps, hasLoadedHistoricalAppsForFilter {
+            otherAppsForFilter = []
+        }
+
+        // Phase 1: Load installed apps off-main, then publish immediately.
+        let installed: [AppInfo]
+        if needsInstalledApps {
+            installed = await installedAppsForFilter()
+        } else {
+            installed = availableAppsForFilter.map { AppInfo(bundleID: $0.bundleID, name: $0.name) }
+        }
         let installedBundleIDs = Set(installed.map { $0.bundleID })
         let allApps = installed.map { (bundleID: $0.bundleID, name: $0.name) }
         Log.info("[Filter] Phase 1: Loaded \(allApps.count) installed apps in \(Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000))ms", category: .ui)
 
-        // Update UI immediately with installed apps
-        availableAppsForFilter = allApps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        guard !Task.isCancelled else { return }
 
-        // Phase 2: Load apps from DB that aren't installed (historical apps)
-        do {
-            let bundleIDs = try await coordinator.getDistinctAppBundleIDs()
-            let dbApps = AppNameResolver.shared.resolveAll(bundleIDs: bundleIDs)
-            let historicalApps = dbApps
-                .filter { !installedBundleIDs.contains($0.bundleID) }
-                .map { (bundleID: $0.bundleID, name: $0.name) }
+        // Update UI immediately with installed apps.
+        if needsInstalledApps {
+            availableAppsForFilter = allApps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            hasLoadedInstalledAppsForFilter = true
+        }
 
+        // Phase 2: Load historical apps after installed apps are already visible.
+        if needsHistoricalApps {
+            let historicalApps = await loadHistoricalAppsForFilter(
+                installedBundleIDs: installedBundleIDs,
+                rewindCacheContext: rewindCacheContext
+            )
+            guard !Task.isCancelled else { return }
+            otherAppsForFilter = historicalApps
+            hasLoadedHistoricalAppsForFilter = true
+            lastHistoricalAppsForFilterContext = rewindCacheContext
             if !historicalApps.isEmpty {
-                otherAppsForFilter = historicalApps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
                 Log.info("[Filter] Phase 2: Added \(historicalApps.count) historical apps to otherAppsForFilter", category: .ui)
             }
-        } catch {
-            Log.error("[Filter] Failed to load apps from DB: \(error)", category: .ui)
         }
 
         let totalTime = CFAbsoluteTimeGetCurrent() - startTime
         Log.info("[Filter] Total: \(availableAppsForFilter.count) installed + \(otherAppsForFilter.count) other apps loaded in \(Int(totalTime * 1000))ms", category: .ui)
-        isLoadingAppsForFilter = false
+    }
+
+    private func loadHistoricalAppsForFilter(
+        installedBundleIDs: Set<String>,
+        rewindCacheContext: RewindAppBundleIDCacheContext
+    ) async -> [(bundleID: String, name: String)] {
+        async let nativeBundleIDsTask = distinctAppBundleIDsForFilter(source: .native)
+
+        var rewindBundleIDs: [String] = []
+        if rewindCacheContext.useRewindData {
+            if let cachedBundleIDs = await Self.loadCachedRewindAppBundleIDs(matching: rewindCacheContext) {
+                rewindBundleIDs = cachedBundleIDs
+                Log.info("[Filter] Loaded \(cachedBundleIDs.count) Rewind app bundle IDs from cache", category: .ui)
+            } else {
+                isRefreshingRewindAppsForFilter = true
+                defer { isRefreshingRewindAppsForFilter = false }
+                do {
+                    rewindBundleIDs = try await distinctAppBundleIDsForFilter(source: .rewind)
+                    await Self.saveCachedRewindAppBundleIDs(rewindBundleIDs, context: rewindCacheContext)
+                    Log.info("[Filter] Cached \(rewindBundleIDs.count) Rewind app bundle IDs", category: .ui)
+                } catch {
+                    Log.error("[Filter] Failed to load Rewind app bundle IDs: \(error)", category: .ui)
+                }
+            }
+        } else {
+            await Self.removeCachedRewindAppBundleIDs()
+        }
+
+        var nativeBundleIDs: [String] = []
+        do {
+            nativeBundleIDs = try await nativeBundleIDsTask
+        } catch {
+            Log.error("[Filter] Failed to load native app bundle IDs: \(error)", category: .ui)
+        }
+
+        let bundleIDs = Array(Set(nativeBundleIDs).union(rewindBundleIDs)).sorted()
+        guard !bundleIDs.isEmpty else {
+            return []
+        }
+
+        let dbApps = await resolveAppsForFilter(bundleIDs: bundleIDs)
+        return dbApps
+            .filter { !installedBundleIDs.contains($0.bundleID) }
+            .map { (bundleID: $0.bundleID, name: $0.name) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private func needsAvailableAppsForFilterLoad() -> Bool {
+        let rewindCacheContext = Self.currentRewindAppBundleIDCacheContext()
+        return !hasLoadedInstalledAppsForFilter
+            || !hasLoadedHistoricalAppsForFilter
+            || lastHistoricalAppsForFilterContext != rewindCacheContext
+    }
+
+    private func startAvailableAppsForFilterLoadIfNeeded() {
+        guard needsAvailableAppsForFilterLoad() else { return }
+        guard availableAppsForFilterLoadTask == nil else { return }
+
+        availableAppsForFilterLoadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.availableAppsForFilterLoadTask = nil }
+            await self.loadAvailableAppsForFilter()
+        }
+    }
+
+    private func scheduleFilterPanelSupportingDataLoad() {
+#if DEBUG
+        if test_availableAppsForFilterHooks.skipSupportingPanelDataLoad {
+            return
+        }
+#endif
+        filterPanelSupportingDataLoadTask?.cancel()
+        filterPanelSupportingDataLoadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.filterPanelSupportingDataLoadTask = nil }
+            try? await Task.sleep(for: .milliseconds(200), clock: .continuous)
+            guard !Task.isCancelled else { return }
+            await self.loadFilterPanelSupportingDataBatched()
+        }
+    }
+
+    private func installedAppsForFilter() async -> [AppInfo] {
+#if DEBUG
+        if let getInstalledApps = test_availableAppsForFilterHooks.getInstalledApps {
+            return getInstalledApps()
+        }
+#endif
+        return await Task.detached(priority: .utility) {
+            AppNameResolver.shared.getInstalledApps()
+        }.value
+    }
+
+    private func distinctAppBundleIDsForFilter(source: FrameSource?) async throws -> [String] {
+#if DEBUG
+        if let getDistinctAppBundleIDs = test_availableAppsForFilterHooks.getDistinctAppBundleIDs {
+            return try await getDistinctAppBundleIDs(source)
+        }
+#endif
+        return try await coordinator.getDistinctAppBundleIDs(source: source)
+    }
+
+    private func resolveAppsForFilter(bundleIDs: [String]) async -> [AppInfo] {
+#if DEBUG
+        if let resolveAllBundleIDs = test_availableAppsForFilterHooks.resolveAllBundleIDs {
+            return resolveAllBundleIDs(bundleIDs)
+        }
+#endif
+        return await Task.detached(priority: .utility) {
+            AppNameResolver.shared.resolveAll(bundleIDs: bundleIDs)
+        }.value
+    }
+
+    nonisolated private static func currentRewindAppBundleIDCacheContext() -> RewindAppBundleIDCacheContext {
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        return RewindAppBundleIDCacheContext(
+            cutoffDate: ServiceContainer.rewindCutoffDate(in: defaults),
+            effectiveRewindDatabasePath: normalizedFilesystemPath(AppPaths.rewindDBPath),
+            useRewindData: defaults.bool(forKey: "useRewindData")
+        )
+    }
+
+    nonisolated private static func normalizedFilesystemPath(_ path: String) -> String {
+        let expanded = NSString(string: path).expandingTildeInPath
+        let resolved = NSString(string: expanded).resolvingSymlinksInPath
+        return URL(fileURLWithPath: resolved).standardizedFileURL.path
+    }
+
+    nonisolated private static func normalizedRewindAppBundleIDs(_ bundleIDs: [String]) -> [String] {
+        Array(Set(bundleIDs)).sorted()
+    }
+
+    nonisolated static func loadCachedRewindAppBundleIDs(
+        matching context: RewindAppBundleIDCacheContext,
+        from fileURL: URL? = nil
+    ) async -> [String]? {
+        let url = fileURL ?? cachedRewindAppBundleIDsPath
+
+        let readResult = await Task.detached(priority: .utility) { () -> RewindAppBundleIDCacheReadResult in
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                return .cacheMiss
+            }
+
+            do {
+                let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+                let payload = try JSONDecoder().decode(RewindAppBundleIDCachePayload.self, from: data)
+
+                guard payload.version == Self.rewindAppBundleIDCacheVersion else {
+                    return .invalidate("version mismatch")
+                }
+
+                guard payload.context == context else {
+                    var mismatches: [String] = []
+                    if payload.context.cutoffDate != context.cutoffDate {
+                        mismatches.append("cutoffDate")
+                    }
+                    if payload.context.effectiveRewindDatabasePath != context.effectiveRewindDatabasePath {
+                        mismatches.append("effectiveRewindDatabasePath")
+                    }
+                    if payload.context.useRewindData != context.useRewindData {
+                        mismatches.append("useRewindData")
+                    }
+
+                    let mismatchDescription = mismatches.isEmpty ? "context mismatch" : "context mismatch: \(mismatches.joined(separator: ", "))"
+                    return .invalidate(mismatchDescription)
+                }
+
+                return .cacheHit(Self.normalizedRewindAppBundleIDs(payload.bundleIDs))
+            } catch {
+                return .invalidate("decode failed: \(error.localizedDescription)")
+            }
+        }.value
+
+        switch readResult {
+        case .cacheHit(let bundleIDs):
+            return bundleIDs
+        case .cacheMiss:
+            return nil
+        case .invalidate(let reason):
+            Log.info("[Filter] Invalidating Rewind app bundle ID cache (\(reason))", category: .ui)
+            await removeCachedRewindAppBundleIDs(at: url)
+            return nil
+        }
+    }
+
+    nonisolated static func saveCachedRewindAppBundleIDs(
+        _ bundleIDs: [String],
+        context: RewindAppBundleIDCacheContext,
+        to fileURL: URL? = nil
+    ) async {
+        let url = fileURL ?? cachedRewindAppBundleIDsPath
+        let payload = RewindAppBundleIDCachePayload(
+            version: rewindAppBundleIDCacheVersion,
+            bundleIDs: normalizedRewindAppBundleIDs(bundleIDs),
+            context: context
+        )
+
+        do {
+            try await Task.detached(priority: .utility) {
+                let directoryURL = url.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+                let data = try JSONEncoder().encode(payload)
+                try data.write(to: url, options: .atomic)
+            }.value
+        } catch {
+            Log.error("[Filter] Failed to save cached Rewind app bundle IDs: \(error)", category: .ui)
+        }
+    }
+
+    nonisolated static func removeCachedRewindAppBundleIDs(at fileURL: URL? = nil) async {
+        let url = fileURL ?? cachedRewindAppBundleIDsPath
+        do {
+            try await Task.detached(priority: .utility) {
+                guard FileManager.default.fileExists(atPath: url.path) else { return }
+                try FileManager.default.removeItem(at: url)
+            }.value
+        } catch {
+            Log.error("[Filter] Failed to remove cached Rewind app bundle IDs: \(error)", category: .ui)
+        }
     }
 
     /// Load segment-to-tags mapping for efficient tag filtering
@@ -5688,6 +8616,28 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
     }
 
+    public func recordKeyboardShortcut(_ shortcut: String) {
+        DashboardViewModel.recordKeyboardShortcut(coordinator: coordinator, shortcut: shortcut)
+    }
+
+    private func recordSearchResultNavigation(
+        direction: String,
+        trigger: SearchResultNavigationTrigger,
+        state: SearchViewModel.ResultNavigationState,
+        didMove: Bool,
+        didRequestMore: Bool
+    ) {
+        TimelineMetrics.recordSearchResultNavigation(
+            coordinator: coordinator,
+            direction: direction,
+            trigger: trigger.metricTrigger,
+            position: state.currentPosition,
+            loadedCount: state.loadedCount,
+            didMove: didMove,
+            didRequestMore: didRequestMore
+        )
+    }
+
     /// Starts a latency trace for app quick-filter execution.
     /// The trace is consumed by the next filter reload path.
     public func beginCmdFQuickFilterLatencyTrace(
@@ -5696,10 +8646,6 @@ public class SimpleTimelineViewModel: ObservableObject {
         trigger: String,
         source: FrameSource
     ) {
-        _ = bundleID
-        _ = action
-        _ = trigger
-        _ = source
         pendingCmdFQuickFilterLatencyTrace = nil
     }
 
@@ -5748,9 +8694,10 @@ public class SimpleTimelineViewModel: ObservableObject {
             extra: "applied={\(summarizeFiltersForLog(filterCriteria))}"
         )
 
-        // Record timeline filter metric with JSON of applied filters
-        let filterJson = buildTimelineFilterJson()
-        DashboardViewModel.recordTimelineFilter(coordinator: coordinator, filterJson: filterJson)
+        DashboardViewModel.recordTimelineFilter(
+            coordinator: coordinator,
+            metadata: buildTimelineFilterMetricMetadata()
+        )
 
         if dismissPanel {
             dismissFilterPanel()
@@ -5759,34 +8706,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         // Save filter criteria to cache immediately
         saveFilterCriteria()
 
-        // Reload timeline with filters, preserving current position if possible
-        Task {
-            if let timestamp = timestampToPreserve {
-                // Try to reload frames around the same timestamp (with new filters)
-                // If no frames match, reloadFramesAroundTimestamp will fall back to loadMostRecentFrame
-                logCmdFPlayheadState("applyFilters.reloadDispatch", trace: cmdFTrace, targetTimestamp: timestamp)
-                await reloadFramesAroundTimestamp(timestamp, cmdFTrace: cmdFTrace)
-            } else {
-                // No current position, fall back to most recent
-                if let cmdFTrace {
-                    Log.warning("[CmdFPerf][\(cmdFTrace.id)] No current timestamp available after action=\(cmdFTrace.action), falling back to loadMostRecentFrame()", category: .ui)
-                }
-                await loadMostRecentFrame()
-                logCmdFPlayheadState("applyFilters.fallbackComplete", trace: cmdFTrace)
-                if let cmdFTrace {
-                    let totalElapsedMs = (CFAbsoluteTimeGetCurrent() - cmdFTrace.startedAt) * 1000
-                    Log.recordLatency(
-                        "timeline.cmdf.quick_filter.fallback_total_ms",
-                        valueMs: totalElapsedMs,
-                        category: .ui,
-                        summaryEvery: 5,
-                        warningThresholdMs: 300,
-                        criticalThresholdMs: 700
-                    )
-                    Log.info("[CmdFPerf][\(cmdFTrace.id)] Fallback loadMostRecentFrame() complete total=\(String(format: "%.1f", totalElapsedMs))ms", category: .ui)
-                }
-            }
-        }
+        scheduleFilterReload(at: timestampToPreserve, trace: cmdFTrace)
     }
 
     /// Clear all pending filters
@@ -5814,34 +8734,46 @@ public class SimpleTimelineViewModel: ObservableObject {
         clearFilterState()
         logCmdFPlayheadState("clearFilters.cleared", trace: cmdFTrace, targetTimestamp: timestampToPreserve)
 
-        // Reload timeline without filters, preserving current position
-        Task {
-            if let timestamp = timestampToPreserve {
-                // Reload frames around the same timestamp (without filters)
-                logCmdFPlayheadState("clearFilters.reloadDispatch", trace: cmdFTrace, targetTimestamp: timestamp)
-                await reloadFramesAroundTimestamp(timestamp, cmdFTrace: cmdFTrace)
-            } else {
-                // No current position, fall back to most recent
-                if let cmdFTrace {
-                    Log.warning("[CmdFPerf][\(cmdFTrace.id)] No current timestamp available after action=\(cmdFTrace.action), falling back to loadMostRecentFrame()", category: .ui)
+        scheduleFilterReload(at: timestampToPreserve, trace: cmdFTrace)
+    }
+
+    private var filterReloadRevision: UInt64 = 0
+    private var pendingFilterReload: (revision: UInt64, timestamp: Date?, trace: CmdFQuickFilterLatencyTrace?, startedAt: CFAbsoluteTime)?
+    private var filterReloadTask: Task<Void, Never>?
+
+    /// Join one serial worker and replace its pending request with the latest selection.
+    private func scheduleFilterReload(at timestamp: Date?, trace: CmdFQuickFilterLatencyTrace?) {
+        filterReloadRevision &+= 1
+        pendingFilterReload = (filterReloadRevision, timestamp, trace, CFAbsoluteTimeGetCurrent())
+        guard filterReloadTask == nil else { return }
+        filterReloadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.filterReloadTask = nil }
+            while let request = self.pendingFilterReload {
+                self.pendingFilterReload = nil
+                if self.isInitialLoadInProgress { await self.waitForInFlightMostRecentLoad() }
+                guard request.revision == self.filterReloadRevision else { continue }
+                if let timestamp = request.timestamp {
+                    await self.reloadFramesAroundTimestamp(timestamp, cmdFTrace: request.trace, filterRevision: request.revision)
+                } else {
+                    await self.loadMostRecentFrame(filterRevision: request.revision)
                 }
-                await loadMostRecentFrame()
-                logCmdFPlayheadState("clearFilters.fallbackComplete", trace: cmdFTrace)
-                if let cmdFTrace {
-                    let totalElapsedMs = (CFAbsoluteTimeGetCurrent() - cmdFTrace.startedAt) * 1000
-                    Log.recordLatency(
-                        "timeline.cmdf.quick_filter.fallback_total_ms",
-                        valueMs: totalElapsedMs,
-                        category: .ui,
-                        summaryEvery: 5,
-                        warningThresholdMs: 300,
-                        criticalThresholdMs: 700
-                    )
-                    Log.info("[CmdFPerf][\(cmdFTrace.id)] Fallback loadMostRecentFrame() complete total=\(String(format: "%.1f", totalElapsedMs))ms", category: .ui)
+                if request.revision == self.filterReloadRevision {
+                    Log.recordLatency("timeline.filter.apply_ms", valueMs: (CFAbsoluteTimeGetCurrent() - request.startedAt) * 1000, category: .ui, summaryEvery: 5, warningThresholdMs: 300, criticalThresholdMs: 1000)
+                    Log.info(PrivacyLogMessage("[TimelineQuickFilter] reload finished revision=\(request.revision) frames=\(self.frames.count)"), category: .ui)
                 }
             }
         }
     }
+
+    private func isCurrentFilterReload(_ revision: UInt64?) -> Bool {
+        guard let revision else { return true }
+        return revision == filterReloadRevision
+    }
+
+    #if DEBUG
+    func test_waitForFilterReload() async { await filterReloadTask?.value }
+    #endif
 
     /// Clear all applied/pending filters without triggering a reload.
     /// Used by hidden-cache expiration so the next refresh runs unfiltered.
@@ -5865,6 +8797,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Clear filter state without triggering a reload
     /// Used by goToNow() which handles its own reload
     private func clearFilterState() {
+        filterReloadRevision &+= 1
+        pendingFilterReload = nil
         filterCriteria = .none
         pendingFilterCriteria = .none
         Log.debug("[Filter] Cleared all filters", category: .ui)
@@ -5873,43 +8807,15 @@ public class SimpleTimelineViewModel: ObservableObject {
         saveFilterCriteria()
     }
 
-    /// Build JSON representation of active timeline filters for metrics
-    private func buildTimelineFilterJson() -> String {
-        var components: [String] = []
-
-        if let apps = filterCriteria.selectedApps, !apps.isEmpty {
-            let appsArray = apps.map { "\"\($0)\"" }.joined(separator: ",")
-            components.append("\"bundleIDs\":[\(appsArray)]")
-        }
-
-        if let windowName = filterCriteria.windowNameFilter {
-            let escaped = windowName.replacingOccurrences(of: "\"", with: "\\\"")
-            components.append("\"windowName\":\"\(escaped)\"")
-        }
-
-        if let browserUrl = filterCriteria.browserUrlFilter {
-            let escaped = browserUrl.replacingOccurrences(of: "\"", with: "\\\"")
-            components.append("\"browserUrl\":\"\(escaped)\"")
-        }
-
+    private func buildTimelineFilterMetricMetadata() -> TimelineFilterMetricMetadata {
         let effectiveDateRanges = filterCriteria.effectiveDateRanges
-        if effectiveDateRanges.count == 1 {
-            if let startDate = effectiveDateRanges[0].start {
-                components.append("\"startDate\":\"\(Log.timestamp(from: startDate))\"")
-            }
-            if let endDate = effectiveDateRanges[0].end {
-                components.append("\"endDate\":\"\(Log.timestamp(from: endDate))\"")
-            }
-        } else if !effectiveDateRanges.isEmpty {
-            let encodedRanges = effectiveDateRanges.map { range in
-                let start = range.start.map { "\"\(Log.timestamp(from: $0))\"" } ?? "null"
-                let end = range.end.map { "\"\(Log.timestamp(from: $0))\"" } ?? "null"
-                return "{\"start\":\(start),\"end\":\(end)}"
-            }.joined(separator: ",")
-            components.append("\"dateRanges\":[\(encodedRanges)]")
-        }
-
-        return "{\(components.joined(separator: ","))}"
+        return TimelineFilterMetricMetadata(
+            hasAppFilter: !(filterCriteria.selectedApps?.isEmpty ?? true),
+            hasWindowFilter: !(filterCriteria.windowNameFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+            hasURLFilter: !(filterCriteria.browserUrlFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+            hasStartDate: effectiveDateRanges.contains(where: { $0.start != nil }),
+            hasEndDate: effectiveDateRanges.contains(where: { $0.end != nil })
+        )
     }
 
     // MARK: - Peek Mode (View Full Context)
@@ -5986,6 +8892,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Restore timeline state from a snapshot
     private func restoreTimelineState(_ snapshot: TimelineStateSnapshot) {
+        resetBoundaryLoads(reason: "restoreTimelineState")
         let normalized = normalizedTimelineFilterCriteria(snapshot.filterCriteria)
         filterCriteria = normalized
         pendingFilterCriteria = normalized
@@ -6018,6 +8925,15 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     private func clearWaitingFallbackImage() {
         waitingFallbackImage = nil
+        waitingFallbackImageFrameID = nil
+    }
+
+    private func setWaitingFallbackImage(
+        _ image: NSImage,
+        frameID: FrameID
+    ) {
+        waitingFallbackImage = image
+        waitingFallbackImageFrameID = frameID
     }
 
     private func clearPendingVideoPresentationState() {
@@ -6025,13 +8941,35 @@ public class SimpleTimelineViewModel: ObservableObject {
         isPendingVideoPresentationReady = false
     }
 
-    private func preserveWaitingFallbackImage(for timelineFrame: TimelineFrame?) {
-        guard let timelineFrame, timelineFrame.videoInfo != nil else {
+    private func preserveWaitingFallbackImage(
+        from previousTimelineFrame: TimelineFrame?,
+        for nextTimelineFrame: TimelineFrame?
+    ) {
+        guard let nextTimelineFrame, nextTimelineFrame.videoInfo != nil else {
             clearWaitingFallbackImage()
             return
         }
 
-        waitingFallbackImage = currentImage ?? waitingFallbackImage
+        guard let previousFrameID = previousTimelineFrame?.frame.id else {
+            clearWaitingFallbackImage()
+            return
+        }
+
+        if let currentImage, currentImageFrameID == previousFrameID {
+            setWaitingFallbackImage(currentImage, frameID: previousFrameID)
+            return
+        }
+
+        if isActivelyScrolling,
+           hasInMemoryJPEGFrameData(frameID: nextTimelineFrame.frame.id),
+           waitingFallbackImage != nil {
+            return
+        }
+
+        guard waitingFallbackImageFrameID == previousFrameID else {
+            clearWaitingFallbackImage()
+            return
+        }
     }
 
     private func configurePendingVideoPresentationState(for timelineFrame: TimelineFrame?) {
@@ -6045,10 +8983,22 @@ public class SimpleTimelineViewModel: ObservableObject {
         isPendingVideoPresentationReady = false
     }
 
-    private func prepareCurrentFramePresentationState(for timelineFrame: TimelineFrame?) {
-        preserveWaitingFallbackImage(for: timelineFrame)
+    private func prepareCurrentFramePresentationState(
+        for timelineFrame: TimelineFrame?,
+        previousTimelineFrame: TimelineFrame?
+    ) {
+        preserveWaitingFallbackImage(from: previousTimelineFrame, for: timelineFrame)
         clearCurrentImagePresentation()
         configurePendingVideoPresentationState(for: timelineFrame)
+    }
+
+    private func clearCurrentFrameOverlayPresentation() {
+        urlBoundingBox = nil
+        clearHyperlinkMatches()
+        clearTextSelection()
+        clearTemporaryRedactionReveals()
+        setOCRNodes([])
+        ocrStatus = .unknown
     }
 
     private func setCurrentImagePresentation(
@@ -6063,6 +9013,11 @@ public class SimpleTimelineViewModel: ObservableObject {
     func markVideoPresentationReady(frameID: FrameID) {
         guard pendingVideoPresentationFrameID == frameID else { return }
         guard currentTimelineFrame?.frame.id == frameID else { return }
+        if isActivelyScrolling,
+           currentFrameStillDisplayMode != .none,
+           hasInMemoryJPEGFrameData(frameID: frameID) {
+            return
+        }
         isPendingVideoPresentationReady = true
         clearWaitingFallbackImage()
     }
@@ -6070,7 +9025,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Clear stale timeline content when active filters yield zero matches.
     private func applyFilteredEmptyTimelineState(context: String) {
         let clearedFrameCount = frames.count
-        cancelBoundaryLoadTasks(reason: "filteredEmpty.\(context)")
+        resetBoundaryLoads(reason: "filteredEmpty.\(context)")
         pendingCurrentIndexAfterFrameReplacement = nil
         selectedFrameIndex = nil
         frames = []
@@ -6094,6 +9049,16 @@ public class SimpleTimelineViewModel: ObservableObject {
         showErrorWithAutoDismiss("No frames found matching the current filters. Clear filters to see all frames.")
     }
 
+    private func invalidateBoundaryLoadContext(reason _: String) {
+        boundaryLoadContextGeneration &+= 1
+    }
+
+    private func resetBoundaryLoads(reason: String) {
+        invalidateBoundaryLoadContext(reason: reason)
+        cancelBoundaryLoadTasks(reason: reason)
+        cancelBlockBoundaryLookup(reason: reason)
+    }
+
     private func cancelBoundaryLoadTasks(reason: String) {
         let hadOlder = olderBoundaryLoadTask != nil
         let hadNewer = newerBoundaryLoadTask != nil
@@ -6107,8 +9072,19 @@ public class SimpleTimelineViewModel: ObservableObject {
         isLoadingNewer = false
 
         if hadOlder || hadNewer {
-            Log.debug("[InfiniteScroll] Cancelled boundary tasks (\(reason)) older=\(hadOlder) newer=\(hadNewer)", category: .ui)
+            Log.debug(
+                "[InfiniteScroll] Cancelled boundary tasks (\(reason)) older=\(hadOlder) newer=\(hadNewer)",
+                category: .ui
+            )
         }
+    }
+
+    private func cancelBlockBoundaryLookup(reason: String) {
+        guard blockBoundaryLookupTask != nil else { return }
+        blockBoundaryLookupTask?.cancel()
+        blockBoundaryLookupTask = nil
+        blockBoundaryLookupRequestID &+= 1
+        Log.debug("[TimelineBlocks] Cancelled block boundary lookup (\(reason))", category: .ui)
     }
 
     private func resetBoundaryStateForReloadWindow() {
@@ -6116,6 +9092,26 @@ public class SimpleTimelineViewModel: ObservableObject {
         hasMoreNewer = true
         hasReachedAbsoluteStart = false
         hasReachedAbsoluteEnd = false
+    }
+
+    private func applyNavigationFrameWindow(
+        _ framesWithVideoInfo: [FrameWithVideoInfo],
+        clearDiskBufferReason: String,
+        memoryLogContext: String? = nil
+    ) {
+        resetBoundaryLoads(reason: "applyNavigationFrameWindow")
+        let oldCacheCount = diskFrameBufferIndex.count
+        clearDiskFrameBuffer(reason: clearDiskBufferReason)
+        if let memoryLogContext, oldCacheCount > 0 {
+            Log.info(
+                "[Memory] Cleared disk frame buffer on \(memoryLogContext) (\(oldCacheCount) frames removed)",
+                category: .ui
+            )
+        }
+
+        frames = framesWithVideoInfo.map { TimelineFrame(frameWithVideoInfo: $0) }
+        updateWindowBoundaries()
+        resetBoundaryStateForReloadWindow()
     }
 
     private func logFrameWindowSummary(context: String, traceID: UInt64? = nil) {
@@ -6184,6 +9180,8 @@ public class SimpleTimelineViewModel: ObservableObject {
                 filterCriteria = normalized
             }
             pendingFilterCriteria = normalized
+            filterPanelSupportingDataLoadTask?.cancel()
+            filterPanelSupportingDataLoadTask = nil
             dismissFilterDropdown()
             isFilterPanelVisible = false
         }
@@ -6226,6 +9224,8 @@ public class SimpleTimelineViewModel: ObservableObject {
             filterCriteria = normalized
         }
         pendingFilterCriteria = normalized
+        filterPanelSupportingDataLoadTask?.cancel()
+        filterPanelSupportingDataLoadTask = nil
         dismissFilterDropdown()
         isFilterPanelVisible = false
     }
@@ -6237,11 +9237,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         // Always reset dropdown/popover state when opening the panel
         dismissFilterDropdown()
         // Show controls if hidden (user expects to see the filter panel)
-        if areControlsHidden {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                areControlsHidden = false
-            }
-        }
+        showControlsIfHidden()
         // Initialize pending with current applied filters
         let normalized = normalizedTimelineFilterCriteria(filterCriteria)
         if normalized != filterCriteria {
@@ -6250,55 +9246,29 @@ public class SimpleTimelineViewModel: ObservableObject {
         pendingFilterCriteria = normalized
         // Set visible immediately - animation is handled by the View
         isFilterPanelVisible = true
-        // Load data asynchronously - delay slightly to let animation complete first
-        Task {
-            // Small delay to let the panel animation complete before loading data
-            try? await Task.sleep(for: .nanoseconds(Int64(200_000_000)), clock: .continuous) // 200ms
-            await loadFilterPanelDataBatched()
-        }
+        // Start app loading immediately so the Apps dropdown can populate incrementally.
+        startAvailableAppsForFilterLoadIfNeeded()
+        // Keep the rest of the supporting data delayed so the panel animation stays smooth.
+        scheduleFilterPanelSupportingDataLoad()
     }
 
-    /// Load all filter panel data in a single batch to minimize re-renders
-    private func loadFilterPanelDataBatched() async {
-        // Skip if already loaded
-        let needsApps = availableAppsForFilter.isEmpty
+    /// Load non-app filter panel data in a single batch after the open animation completes.
+    private func loadFilterPanelSupportingDataBatched() async {
         let needsTags = !hasLoadedAvailableTags
         let needsHidden = hiddenSegmentIds.isEmpty
         let needsTagsMap = !hasLoadedSegmentTagsMap
 
-        guard needsApps || needsTags || needsHidden || needsTagsMap else {
+        guard needsTags || needsHidden || needsTagsMap else {
             return
         }
 
         // Collect all data first without updating @Published properties
-        var newApps: [(bundleID: String, name: String)] = []
-        var newOtherApps: [(bundleID: String, name: String)] = []
         var newTags: [Tag] = []
         var newHiddenSegmentIds: Set<SegmentID> = []
         var newSegmentTagsMap: [Int64: Set<Int64>] = [:]
         var loadedTags = false
         var loadedHiddenSegmentIDs = false
         var loadedSegmentTagsMap = false
-
-        // Load apps
-        if needsApps {
-            let installed = AppNameResolver.shared.getInstalledApps()
-            let installedBundleIDs = Set(installed.map { $0.bundleID })
-            newApps = installed.map { (bundleID: $0.bundleID, name: $0.name) }
-                .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-
-            // Load historical apps from DB
-            do {
-                let bundleIDs = try await coordinator.getDistinctAppBundleIDs()
-                let dbApps = AppNameResolver.shared.resolveAll(bundleIDs: bundleIDs)
-                newOtherApps = dbApps
-                    .filter { !installedBundleIDs.contains($0.bundleID) }
-                    .map { (bundleID: $0.bundleID, name: $0.name) }
-                    .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-            } catch {
-                Log.error("[Filter] Failed to load apps from DB: \(error)", category: .ui)
-            }
-        }
 
         // Load tags
         if needsTags {
@@ -6331,10 +9301,6 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
 
         // Now update all @Published properties in one batch
-        if needsApps {
-            availableAppsForFilter = newApps
-            otherAppsForFilter = newOtherApps
-        }
         if needsTags && loadedTags {
             availableTags = newTags
         }
@@ -6353,11 +9319,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         // Dismiss other dialogs first
         dismissOtherDialogs(except: .dateSearch)
         // Show controls if hidden (user expects to see the date search panel)
-        if areControlsHidden {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                areControlsHidden = false
-            }
-        }
+        showControlsIfHidden()
         withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
             isDateSearchActive = true
         }
@@ -6367,6 +9329,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     public func closeDateSearch() {
         withAnimation(.easeOut(duration: 0.15)) {
             isDateSearchActive = false
+            closeCalendarPicker()
         }
         dateSearchText = ""
         // Clear any date search errors when closing
@@ -6399,11 +9362,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Open in-frame OCR search and focus the top-right search field.
     public func openInFrameSearch() {
         dismissOtherDialogs(except: .inFrameSearch)
-        if areControlsHidden {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                areControlsHidden = false
-            }
-        }
+        showControlsIfHidden()
         inFrameSearchDebounceTask?.cancel()
         inFrameSearchDebounceTask = nil
         isInFrameSearchVisible = true
@@ -6454,8 +9413,8 @@ public class SimpleTimelineViewModel: ObservableObject {
             return
         }
 
-        searchHighlightTimer?.invalidate()
-        searchHighlightTimer = nil
+        invalidateSearchResultNavigation()
+        cancelPendingSearchHighlightTasks()
         searchHighlightMode = .matchedTextRanges
         searchHighlightQuery = normalizedQuery
         isShowingSearchHighlight = true
@@ -6469,11 +9428,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         // Dismiss other dialogs first
         dismissOtherDialogs(except: .search)
         // Show controls if hidden (user expects to see the search overlay)
-        if areControlsHidden {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                areControlsHidden = false
-            }
-        }
+        showControlsIfHidden()
         searchViewModel.setNextRecentEntriesRevealDelay(recentEntriesRevealDelay)
         isSearchOverlayVisible = true
         // Clear any existing search highlight
@@ -6500,21 +9455,16 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Apply deeplink search state from `retrace://search`.
     /// This resets stale query/filter state first, then applies deeplink values.
-    public func applySearchDeeplink(query: String?, appBundleID: String?, source: String = "unknown") {
+    public func applySearchDeeplink(state: CLIDeeplinkSearchState, source: String = "unknown") async {
         let deeplinkID = String(UUID().uuidString.prefix(8))
         let normalizedQuery: String? = {
-            guard let query else { return nil }
+            guard let query = state.queryText else { return nil }
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        }()
-        let normalizedAppBundleID: String? = {
-            guard let appBundleID else { return nil }
-            let trimmed = appBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }()
 
         Log.info(
-            "[SearchDeeplink][\(deeplinkID)] begin source=\(source), query=\(normalizedQuery ?? "nil"), app=\(normalizedAppBundleID ?? "nil")",
+            "[SearchDeeplink][\(deeplinkID)] begin source=\(source), query=\(normalizedQuery ?? "nil"), apps=\(state.appBundleIDs.joined(separator: ",")), tags=\(state.tagIDs.map(String.init).joined(separator: ",")) ranges=\(state.dateRanges.count)",
             category: .ui
         )
         openSearchOverlay()
@@ -6523,19 +9473,51 @@ public class SimpleTimelineViewModel: ObservableObject {
         searchViewModel.cancelSearch()
         searchViewModel.searchQuery = ""
         searchViewModel.clearAllFilters()
+        searchViewModel.resetSearchOrderToDefault()
 
-        if let normalizedAppBundleID {
-            searchViewModel.setAppFilter(normalizedAppBundleID)
+        if !state.appBundleIDs.isEmpty {
+            searchViewModel.selectedAppFilters = Set(state.appBundleIDs)
+            searchViewModel.appFilterMode = state.appFilterMode
+        }
+
+        if !state.tagIDs.isEmpty {
+            searchViewModel.selectedTags = Set(state.tagIDs)
+            searchViewModel.tagFilterMode = state.tagFilterMode
+        }
+
+        searchViewModel.hiddenFilter = state.hiddenFilter
+        searchViewModel.commentFilter = state.commentFilter
+        searchViewModel.setDateRanges(state.dateRanges)
+        searchViewModel.windowNameTerms = state.windowNameTerms
+        searchViewModel.windowNameExcludedTerms = state.windowNameExcludedTerms
+        searchViewModel.windowNameFilterMode =
+            (state.windowNameTerms.isEmpty && !state.windowNameExcludedTerms.isEmpty) ? .exclude : .include
+        searchViewModel.browserUrlTerms = state.browserURLTerms
+        searchViewModel.browserUrlExcludedTerms = state.browserURLExcludedTerms
+        searchViewModel.browserUrlFilterMode =
+            (state.browserURLTerms.isEmpty && !state.browserURLExcludedTerms.isEmpty) ? .exclude : .include
+
+        searchViewModel.retrievalMode = state.retrievalMode ?? .hybrid
+        switch state.sort {
+        case .relevance:
+            searchViewModel.searchMode = .relevant
+            searchViewModel.sortOrder = .newestFirst
+        case .newest:
+            searchViewModel.searchMode = .all
+            searchViewModel.sortOrder = .newestFirst
+        case .oldest:
+            searchViewModel.searchMode = .all
+            searchViewModel.sortOrder = .oldestFirst
         }
 
         guard let normalizedQuery else {
-            Log.info("[SearchDeeplink][\(deeplinkID)] completed with no query (app=\(normalizedAppBundleID ?? "nil"))", category: .ui)
+            Log.info("[SearchDeeplink][\(deeplinkID)] completed with no query", category: .ui)
             return
         }
 
         searchViewModel.searchQuery = normalizedQuery
         searchViewModel.submitSearch(trigger: "deeplink:\(source)")
-        Log.info("[SearchDeeplink][\(deeplinkID)] submitted query='\(normalizedQuery)' app=\(normalizedAppBundleID ?? "nil")", category: .ui)
+        Log.info("[SearchDeeplink][\(deeplinkID)] submitted query='\(normalizedQuery)'", category: .ui)
     }
 
     // MARK: - State Cache Methods
@@ -6633,8 +9615,9 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Load the most recent frame on startup
     /// - Parameter clickStartTime: Optional start time from dashboard tab click for end-to-end timing
     public func loadMostRecentFrame(
-        clickStartTime: CFAbsoluteTime? = nil,
-        refreshPresentation: Bool = true
+        clickStartTime _: CFAbsoluteTime? = nil,
+        refreshPresentation: Bool = true,
+        filterRevision: UInt64? = nil
     ) async {
         // Coalesce concurrent startup loads (e.g., TimelineWindowController.prepareWindow + SimpleTimelineView.onAppear).
         // Joining avoids skipping a caller and makes the load semantics deterministic.
@@ -6659,10 +9642,10 @@ public class SimpleTimelineViewModel: ObservableObject {
             isInitialLoadInProgress = false
             completeMostRecentLoadWaiters()
         }
-        _ = clickStartTime
 
         setLoadingState(true, reason: "loadMostRecentFrame")
         clearError()
+        resetBoundaryLoads(reason: "loadMostRecentFrame")
 
         do {
             // Load most recent frames
@@ -6674,6 +9657,11 @@ public class SimpleTimelineViewModel: ObservableObject {
                 filters: filterCriteria,
                 reason: "loadMostRecentFrame"
             )
+
+            guard isCurrentFilterReload(filterRevision) else {
+                setLoadingState(false, reason: "filterReload.supersededMostRecent")
+                return
+            }
 
             guard !framesWithVideoInfo.isEmpty else {
                 // No frames found - check if filters are active
@@ -6760,9 +9748,9 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Load pre-fetched frames directly (used when query runs in parallel with show())
     /// - Parameters:
-    ///   - framesWithVideoInfo: Pre-fetched frames from parallel query
+    ///   - timelinePayloads: Pre-fetched timeline payloads from a single query
     ///   - clickStartTime: Start time for end-to-end timing
-    public func loadFramesDirectly(_ framesWithVideoInfo: [FrameWithVideoInfo], clickStartTime: CFAbsoluteTime? = nil) async {
+    public func loadFramesDirectly(_ framesWithVideoInfo: [FrameWithVideoInfo], clickStartTime _: CFAbsoluteTime? = nil) async {
         // Guard against concurrent calls - use dedicated flag to avoid race conditions
         guard !isInitialLoadInProgress && !isLoading else {
             Log.debug("[SimpleTimelineViewModel] loadFramesDirectly skipped - already loading", category: .ui)
@@ -6770,10 +9758,10 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
         isInitialLoadInProgress = true
         defer { isInitialLoadInProgress = false }
-        _ = clickStartTime
 
         setLoadingState(true, reason: "loadFramesDirectly")
         clearError()
+        resetBoundaryLoads(reason: "loadFramesDirectly")
 
         guard !framesWithVideoInfo.isEmpty else {
             if filterCriteria.hasActiveFilters {
@@ -6829,6 +9817,9 @@ public class SimpleTimelineViewModel: ObservableObject {
         allowNearLiveAutoAdvance: Bool = true,
         refreshPresentation: Bool = true
     ) async {
+        beginCriticalTimelineFetch()
+        defer { endCriticalTimelineFetch() }
+
         // If we have frames and a current position, just refresh the current image
         if !frames.isEmpty {
             // Reopen refresh rules:
@@ -6861,11 +9852,6 @@ public class SimpleTimelineViewModel: ObservableObject {
 
             if requiresFullReloadOnNextRefresh {
                 requiresFullReloadOnNextRefresh = false
-                Log.info(
-                    "[TIMELINE-REOPEN] forcing full reload after filter expiry navigateToNewest=\(shouldNavigateToNewest) frames=\(frames.count) index=\(currentIndex)",
-                    category: .ui
-                )
-
                 if shouldNavigateToNewest {
                     await loadMostRecentFrame(refreshPresentation: refreshPresentation)
                 } else if let timestamp = currentTimestamp {
@@ -6886,6 +9872,8 @@ public class SimpleTimelineViewModel: ObservableObject {
                         filters: filterCriteria,
                         reason: "refreshFrameData.navigateToNewest=\(shouldNavigateToNewest)"
                     )
+                    let shouldAutoAdvanceAfterFetch =
+                        shouldNavigateToNewest && !hasStartedScrubbingThisVisibleSession
 
                     // Filter to only truly new frames
                     let newFrames = newerFrames.filter { $0.frame.timestamp > newestCachedTimestamp }
@@ -6898,7 +9886,7 @@ public class SimpleTimelineViewModel: ObservableObject {
                             // Preserve historical playhead when caller explicitly opted out of
                             // auto-advancing (timeline hide/reopen while scrubbing older frames).
                             // A full reload here would hard-reset to newest and break continuity.
-                            if shouldNavigateToNewest {
+                            if shouldAutoAdvanceAfterFetch {
                                 await loadMostRecentFrame(refreshPresentation: refreshPresentation)
                             }
                             return
@@ -6913,30 +9901,18 @@ public class SimpleTimelineViewModel: ObservableObject {
                         updateWindowBoundaries()
 
                         // Navigate to newest frame
-                        if shouldNavigateToNewest {
-                            let oldIndex = currentIndex
+                        if shouldAutoAdvanceAfterFetch {
                             currentIndex = frames.count - 1
-                            if oldIndex != currentIndex {
-                                Log.info(
-                                    "[TIMELINE-REOPEN] refreshSnap source=newFrames oldIndex=\(oldIndex) newIndex=\(currentIndex) appended=\(newTimelineFrames.count) total=\(frames.count)",
-                                    category: .ui
-                                )
-                            }
                         }
 
                         // Trim if we've exceeded max frames (preserve newer since we just added new frames)
                         trimWindowIfNeeded(preserveDirection: .newer)
-                    } else if shouldNavigateToNewest {
+                    } else if shouldAutoAdvanceAfterFetch {
                         // Reopen policy requested newest even if no fresh frame was appended.
                         // Without this, users can remain a few frames behind indefinitely on static screens.
                         let newestIndex = max(0, frames.count - 1)
                         if currentIndex != newestIndex {
-                            let oldIndex = currentIndex
                             currentIndex = newestIndex
-                            Log.info(
-                                "[TIMELINE-REOPEN] refreshSnap source=noNewFrames oldIndex=\(oldIndex) newIndex=\(newestIndex) total=\(frames.count)",
-                                category: .ui
-                            )
                         }
                     }
                 } catch {
@@ -6963,13 +9939,84 @@ public class SimpleTimelineViewModel: ObservableObject {
         if currentVideoInfo != nil {
             let generation = currentPresentationWorkGeneration()
             guard canPublishPresentationResult(expectedGeneration: generation) else { return }
-            loadURLBoundingBox(expectedGeneration: generation)
-            loadOCRNodes(expectedGeneration: generation)
+            schedulePresentationOverlayRefresh(expectedGeneration: generation)
             return
         }
 
         guard currentImage == nil else { return }
         loadImageIfNeeded()
+    }
+
+    /// Best-effort historical-open fallback that reuses the cached still image from the
+    /// disk frame buffer while the video decoder warms up after the window is remounted.
+    @discardableResult
+    func prepareHistoricalOpenStillFallbackIfNeeded() async -> Bool {
+        guard presentationWorkEnabled, !isInLiveMode else { return false }
+        guard let timelineFrame = currentTimelineFrame,
+              timelineFrame.videoInfo != nil else {
+            return false
+        }
+        guard currentImage == nil else { return false }
+
+        let frameID = timelineFrame.frame.id
+        let generation = currentPresentationWorkGeneration()
+        guard canPublishPresentationResult(
+            frameID: frameID,
+            expectedGeneration: generation
+        ) else {
+            return false
+        }
+
+        if pendingVideoPresentationFrameID == frameID, isPendingVideoPresentationReady {
+            return false
+        }
+
+        if pendingVideoPresentationFrameID != frameID {
+            clearWaitingFallbackImage()
+            pendingVideoPresentationFrameID = frameID
+            isPendingVideoPresentationReady = false
+        }
+
+        if waitingFallbackImage != nil, waitingFallbackImageFrameID == frameID {
+            return true
+        }
+
+        if waitingFallbackImage != nil {
+            clearWaitingFallbackImage()
+        }
+
+        guard let bufferedData = await readFrameDataFromDiskFrameBuffer(frameID: frameID) else {
+            return false
+        }
+
+        do {
+            let image = try decodeBufferedFrameImage(
+                bufferedData,
+                frameID: frameID,
+                errorCode: -5
+            )
+
+            guard canPublishPresentationResult(
+                frameID: frameID,
+                expectedGeneration: generation
+            ) else {
+                return false
+            }
+            guard pendingVideoPresentationFrameID == frameID, !isPendingVideoPresentationReady else {
+                return false
+            }
+
+            setWaitingFallbackImage(image, frameID: frameID)
+            frameNotReady = false
+            frameLoadError = false
+            return true
+        } catch {
+            Log.warning(
+                "[Timeline-Reopen] Failed to decode disk-buffer still for frame \(frameID.value): \(error)",
+                category: .ui
+            )
+            return false
+        }
     }
 
     /// Release image/video-adjacent state while preserving the warmed metadata window.
@@ -6986,10 +10033,13 @@ public class SimpleTimelineViewModel: ObservableObject {
         cancelDiskFrameBufferInactivityCleanup()
         cancelForegroundFrameLoad(reason: "compactPresentationState.\(reason)")
         cancelCacheExpansion(reason: "compactPresentationState.\(reason)")
+        cancelPendingDirectDecodeGenerators(reason: "compactPresentationState.\(reason)")
 
         isInLiveMode = false
         liveScreenshot = nil
-        currentImage = nil
+        clearCurrentImagePresentation()
+        clearWaitingFallbackImage()
+        clearPendingVideoPresentationState()
         shiftDragDisplaySnapshot = nil
         shiftDragDisplaySnapshotFrameID = nil
         shiftDragDisplayRequestID &+= 1
@@ -7008,6 +10058,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         ocrStatus = .unknown
         ocrStatusPollingTask?.cancel()
         ocrStatusPollingTask = nil
+        clearPositionRecoveryHint(animated: false)
 
         if purgeDiskFrameBuffer {
             clearDiskFrameBuffer(reason: "compactPresentationState.\(reason)")
@@ -7138,6 +10189,18 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Navigate to a specific index in the frames array
     public func navigateToFrame(_ index: Int, fromScroll: Bool = false) {
+        performFrameNavigation(index, fromScroll: fromScroll, context: .manual)
+    }
+
+    private func navigateToFrameForSearchResult(_ index: Int) {
+        performFrameNavigation(index, fromScroll: false, context: .searchResult)
+    }
+
+    private func performFrameNavigation(
+        _ index: Int,
+        fromScroll: Bool,
+        context: FrameNavigationContext
+    ) {
         // Exit live mode on explicit navigation
         if isInLiveMode {
             exitLiveMode()
@@ -7152,14 +10215,19 @@ public class SimpleTimelineViewModel: ObservableObject {
         let clampedIndex = max(0, min(frames.count - 1, index))
         guard clampedIndex != currentIndex else { return }
         let previousIndex = currentIndex
+        clearPositionRecoveryHintForSupersedingNavigation()
 
         if !undonePositionHistory.isEmpty {
             undonePositionHistory.removeAll()
         }
 
         // Clear transient search-result highlight when manually navigating.
-        if isShowingSearchHighlight && !hasActiveInFrameSearchQuery {
-            clearSearchHighlight()
+        if context == .manual && !hasActiveInFrameSearchQuery {
+            if isShowingSearchHighlight {
+                clearSearchHighlight()
+            } else if isSearchResultNavigationModeActive {
+                clearSearchHighlightImmediately()
+            }
         }
         // Only dismiss search overlay if there's no active search query
         if isSearchOverlayVisible && searchViewModel.searchQuery.isEmpty {
@@ -7176,6 +10244,12 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
 
         currentIndex = clampedIndex
+        if clampedIndex >= frames.count - 1 && hasMoreNewer {
+            Log.info(
+                "[PLAYHEAD-EDGE] navigateToFrame fromScroll=\(fromScroll) requested=\(index) index=\(previousIndex)->\(clampedIndex) frameCount=\(frames.count) hasMoreNewer=\(hasMoreNewer) isLoadingNewer=\(isLoadingNewer) isActivelyScrolling=\(isActivelyScrolling) subFrameOffset=\(String(format: "%.1f", subFrameOffset))",
+                category: .ui
+            )
+        }
 
         if Self.isFilteredScrubDiagnosticsEnabled,
            filterCriteria.hasActiveFilters,
@@ -7197,6 +10271,11 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         // Load image if this is an image-based frame
         loadImageIfNeeded()
+
+        // Update PIP secondary display frames (latest-only coalescing during scrubbing).
+        if !secondaryDisplayFrames.isEmpty || availableDisplayIDs.count > 1 {
+            schedulePIPUpdate()
+        }
 
         // Check if we need to load more frames (infinite scroll)
         checkAndLoadMoreFrames()
@@ -7254,6 +10333,22 @@ public class SimpleTimelineViewModel: ObservableObject {
             )
         }
         return didRecord
+    }
+
+    /// Preserve the current playhead as an undo target, then snap to newest immediately.
+    /// Used when hidden-state cache expiry advances reopen to "now".
+    @discardableResult
+    public func applyCacheBustReopenSnapToNewest(newestIndex: Int) -> Bool {
+        guard !frames.isEmpty else { return false }
+
+        let clampedNewestIndex = max(0, min(frames.count - 1, newestIndex))
+        guard clampedNewestIndex != currentIndex else { return false }
+
+        cancelPendingStoppedPositionRecording()
+        _ = recordCurrentPositionImmediatelyForUndo(reason: "timelineReopen.cacheBust.source")
+        currentIndex = clampedNewestIndex
+        _ = recordCurrentPositionImmediatelyForUndo(reason: "timelineReopen.cacheBust.destination")
+        return true
     }
 
     /// Record a position as a "stopped" position for undo history
@@ -7344,6 +10439,13 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         // Undo is an explicit timeline navigation action; clear transient search-result highlight.
         resetSearchHighlightState()
+        clearPositionRecoveryHint()
+
+        // History navigation targets historical frames, so it must leave live mode even
+        // when the destination frame is already loaded in memory.
+        if isInLiveMode {
+            exitLiveMode()
+        }
 
         // Fast path: check if frame exists in current frames array
         if let index = frames.firstIndex(where: { $0.frame.id == previousPosition.frameID }) {
@@ -7380,6 +10482,12 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         // Redo is explicit timeline navigation; clear transient search-result highlight.
         resetSearchHighlightState()
+
+        // Redoing to a previous playhead state should also leave live mode before the
+        // fast in-memory path updates the frame index.
+        if isInLiveMode {
+            exitLiveMode()
+        }
 
         // Keep undo history in sync with the redone position.
         if stoppedPositionHistory.last?.frameID != nextPosition.frameID {
@@ -7442,9 +10550,87 @@ public class SimpleTimelineViewModel: ObservableObject {
         Log.info("[PlayheadUndo] Navigation complete, now at index \(currentIndex)", category: .ui)
     }
 
+    private func beginSearchResultNavigation() -> UInt64 {
+        searchResultNavigationGeneration &+= 1
+        return searchResultNavigationGeneration
+    }
+
+    private func isCurrentSearchResultNavigation(_ generation: UInt64) -> Bool {
+        generation == searchResultNavigationGeneration
+    }
+
+    private func invalidateSearchResultNavigation() {
+        searchResultNavigationGeneration &+= 1
+    }
+
+    private func cancelPendingSearchHighlightTasks() {
+        pendingSearchHighlightRevealTask?.cancel()
+        pendingSearchHighlightRevealTask = nil
+        pendingSearchHighlightResetTask?.cancel()
+        pendingSearchHighlightResetTask = nil
+    }
+
+    private var activeSearchResultHighlightQuery: String? {
+        let candidates: [String?] = [
+            searchViewModel.committedSearchQuery,
+            searchViewModel.searchQuery,
+            searchHighlightQuery
+        ]
+
+        return candidates
+            .map { $0?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+            .first(where: { !$0.isEmpty })
+    }
+
+    func navigateToAdjacentSearchResult(
+        offset: Int,
+        trigger: SearchResultNavigationTrigger
+    ) async {
+        guard offset != 0,
+              let navigationState = searchResultHighlightNavigationState else {
+            return
+        }
+
+        let direction = offset > 0 ? "next" : "previous"
+        let didRequestMore = offset > 0 && navigationState.requestsMoreResultsOnNextAdvance
+
+        guard let targetResult = searchViewModel.selectAdjacentResult(offset: offset) else {
+            recordSearchResultNavigation(
+                direction: direction,
+                trigger: trigger,
+                state: navigationState,
+                didMove: false,
+                didRequestMore: didRequestMore
+            )
+            return
+        }
+
+        recordSearchResultNavigation(
+            direction: direction,
+            trigger: trigger,
+            state: navigationState,
+            didMove: true,
+            didRequestMore: didRequestMore
+        )
+
+        let highlightQuery = activeSearchResultHighlightQuery ?? targetResult.matchedText
+        await navigateToSearchResult(
+            frameID: targetResult.id,
+            timestamp: targetResult.timestamp,
+            highlightQuery: highlightQuery,
+            highlightImmediately: true
+        )
+    }
+
     /// Navigate to a specific frame by ID and highlight the search query
     /// Used when selecting a search result
-    public func navigateToSearchResult(frameID: FrameID, timestamp: Date, highlightQuery: String) async {
+    public func navigateToSearchResult(
+        frameID: FrameID,
+        timestamp: Date,
+        highlightQuery: String,
+        highlightImmediately: Bool = false
+    ) async {
+        let navigationGeneration = beginSearchResultNavigation()
         cancelPendingStoppedPositionRecording()
         _ = recordCurrentPositionImmediatelyForUndo(reason: "navigateToSearchResult.source")
 
@@ -7465,19 +10651,34 @@ public class SimpleTimelineViewModel: ObservableObject {
         df.timeZone = .current
         Log.info("[SearchNavigation] Navigating to search result: frameID=\(frameID.stringValue), timestamp=\(df.string(from: timestamp)) (epoch: \(timestamp.timeIntervalSince1970)), query='\(highlightQuery)'", category: .ui)
 
-        // Log current frames window for debugging
-        if let first = frames.first, let last = frames.last {
-        } else {
-        }
-
         // First, try to find a frame with this ID in our current data
         if let index = frames.firstIndex(where: { $0.frame.id == frameID }) {
-            navigateToFrame(index)
+            guard isCurrentSearchResultNavigation(navigationGeneration) else {
+                setLoadingState(false, reason: "navigateToSearchResult.supersededBeforeFrameWindow")
+                return
+            }
+            navigateToFrameForSearchResult(index)
             _ = recordCurrentPositionImmediatelyForUndo(
                 reason: "navigateToSearchResult.destination",
                 highlightQueryOverride: highlightQuery
             )
-            showSearchHighlight(query: highlightQuery, mode: .matchedNodes)
+            if highlightImmediately {
+                showSearchHighlight(
+                    query: highlightQuery,
+                    mode: .matchedNodes,
+                    delay: 0,
+                    preserveExistingPresentation: true
+                )
+                await loadOCRNodesAsync()
+                guard isCurrentSearchResultNavigation(navigationGeneration) else { return }
+            } else {
+                showSearchHighlight(
+                    query: highlightQuery,
+                    mode: .matchedNodes,
+                    delay: 0.5
+                )
+            }
+            setLoadingState(false, reason: "navigateToSearchResult.localFrame")
             return
         }
 
@@ -7493,7 +10694,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             let endDate = calendar.date(byAdding: .minute, value: 10, to: timestamp) ?? timestamp
 
 
-            // Fetch all frames in the 20-minute window with video info (single optimized query)
+            // Fetch all timeline payloads in the 20-minute window (single optimized query).
             // Always pass filterCriteria to ensure hidden filter is applied (default: .hide)
             let framesWithVideoInfo = try await fetchFramesWithVideoInfoLogged(
                 from: startDate,
@@ -7503,29 +10704,22 @@ public class SimpleTimelineViewModel: ObservableObject {
                 reason: "navigateToSearchResult"
             )
 
+            guard isCurrentSearchResultNavigation(navigationGeneration) else {
+                setLoadingState(false, reason: "navigateToSearchResult.supersededBeforeHighlight")
+                return
+            }
+
             guard !framesWithVideoInfo.isEmpty else {
                 Log.warning("[SearchNavigation] No frames found in time range", category: .ui)
                 setLoadingState(false, reason: "navigateToSearchResult.noFrames")
                 return
             }
 
-            // Clear disk frame buffer since we're jumping to a new time window
-            let oldCacheCount = diskFrameBufferIndex.count
-            clearDiskFrameBuffer(reason: "search navigation")
-            if oldCacheCount > 0 {
-            }
-
-            // Convert to TimelineFrame - video info is already included from the JOIN
-            let timelineFrames = framesWithVideoInfo.map { TimelineFrame(frameWithVideoInfo: $0) }
-
-            // Replace current frames with new window
-            frames = timelineFrames
-
-            // Update window boundaries
-            if let firstFrame = frames.first, let lastFrame = frames.last {
-                oldestLoadedTimestamp = firstFrame.frame.timestamp
-                newestLoadedTimestamp = lastFrame.frame.timestamp
-            }
+            applyNavigationFrameWindow(
+                framesWithVideoInfo,
+                clearDiskBufferReason: "search navigation"
+            )
+            clearPositionRecoveryHintForSupersedingNavigation()
 
             // Find and navigate to the target frame by ID
             if let index = frames.firstIndex(where: { $0.frame.id == frameID }) {
@@ -7552,10 +10746,29 @@ public class SimpleTimelineViewModel: ObservableObject {
             // Check if we need to pre-load more frames (near edge of loaded window)
             checkAndLoadMoreFrames()
 
+            if highlightImmediately {
+                showSearchHighlight(
+                    query: highlightQuery,
+                    mode: .matchedNodes,
+                    delay: 0,
+                    preserveExistingPresentation: true
+                )
+            }
+
             // Wait for OCR nodes to load before showing highlight
             // (loadImageIfNeeded calls loadOCRNodes but doesn't await it)
             await loadOCRNodesAsync()
-            showSearchHighlight(query: highlightQuery, mode: .matchedNodes)
+            guard isCurrentSearchResultNavigation(navigationGeneration) else {
+                setLoadingState(false, reason: "navigateToSearchResult.supersededAfterOCRLoad")
+                return
+            }
+            if !highlightImmediately {
+                showSearchHighlight(
+                    query: highlightQuery,
+                    mode: .matchedNodes,
+                    delay: 0.5
+                )
+            }
             setLoadingState(false, reason: "navigateToSearchResult.success")
             Log.info("[SearchNavigation] Navigation complete, now at index \(currentIndex)", category: .ui)
 
@@ -7567,48 +10780,62 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Show search highlight for the given query after a 0.5-second delay
     public func showSearchHighlight(query: String) {
-        showSearchHighlight(query: query, mode: .matchedTextRanges)
+        showSearchHighlight(query: query, mode: .matchedTextRanges, delay: 0.5)
     }
 
     func showSearchHighlight(
         query: String,
-        mode: SearchHighlightMode
+        mode: SearchHighlightMode,
+        delay: TimeInterval = 0.5,
+        preserveExistingPresentation: Bool = false
     ) {
-
-        // Clear any existing highlight first (so the view is removed and onAppear will fire again)
-        isShowingSearchHighlight = false
+        let shouldPreserveVisibleState = preserveExistingPresentation && isShowingSearchHighlight
+        cancelPendingSearchHighlightTasks()
+        // Clear any existing highlight first when we want the overlay to re-enter.
+        if !shouldPreserveVisibleState {
+            isShowingSearchHighlight = false
+        }
         searchHighlightQuery = query
         searchHighlightMode = mode
 
-        // Show highlight after 0.5 second delay
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self = self else { return }
-            // Only show if the query and highlight mode haven't changed
-            if self.searchHighlightQuery == query && self.searchHighlightMode == mode {
-                self.isShowingSearchHighlight = true
-            }
+        guard delay > 0 else {
+            isShowingSearchHighlight = true
+            return
+        }
+
+        pendingSearchHighlightRevealTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay), clock: .continuous)
+            guard !Task.isCancelled, let self else { return }
+            guard self.searchHighlightQuery == query, self.searchHighlightMode == mode else { return }
+            self.isShowingSearchHighlight = true
+            self.pendingSearchHighlightRevealTask = nil
         }
     }
 
     /// Clear the search highlight
     public func clearSearchHighlight() {
-        searchHighlightTimer?.invalidate()
-        searchHighlightTimer = nil
+        invalidateSearchResultNavigation()
+        cancelPendingSearchHighlightTasks()
 
         let previousQuery = searchHighlightQuery
-        let previousMode = searchHighlightMode
         withAnimation(.easeOut(duration: 0.3)) {
             isShowingSearchHighlight = false
         }
+        searchHighlightMode = .matchedTextRanges
 
-        // Clear the query after animation
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self else { return }
+        guard previousQuery != nil else {
+            searchHighlightQuery = nil
+            return
+        }
+
+        pendingSearchHighlightResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(300), clock: .continuous)
+            guard !Task.isCancelled, let self else { return }
             guard !self.isShowingSearchHighlight else { return }
             guard self.searchHighlightQuery == previousQuery else { return }
-            guard self.searchHighlightMode == previousMode else { return }
+            guard self.searchHighlightMode == .matchedTextRanges else { return }
             self.searchHighlightQuery = nil
-            self.searchHighlightMode = .matchedTextRanges
+            self.pendingSearchHighlightResetTask = nil
         }
     }
 
@@ -7618,21 +10845,32 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     private func clearSearchHighlightImmediately() {
-        searchHighlightTimer?.invalidate()
-        searchHighlightTimer = nil
+        invalidateSearchResultNavigation()
+        cancelPendingSearchHighlightTasks()
         isShowingSearchHighlight = false
         searchHighlightQuery = nil
         searchHighlightMode = .matchedTextRanges
     }
 
     /// Toggle visibility of timeline controls (tape, playhead, buttons)
-    public func toggleControlsVisibility() {
+    public func toggleControlsVisibility(showRestoreHint: Bool = false) {
+        let willHideControls = !areControlsHidden
         withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-            areControlsHidden.toggle()
+            areControlsHidden = willHideControls
             // Dismiss filter panel when hiding controls
-            if areControlsHidden && isFilterPanelVisible {
+            if willHideControls && isFilterPanelVisible {
                 dismissFilterPanel()
             }
+        }
+
+        if willHideControls {
+            if showRestoreHint {
+                armControlsHiddenRestoreGuidance()
+            } else {
+                clearControlsHiddenRestoreGuidance()
+            }
+        } else {
+            clearControlsHiddenRestoreGuidance()
         }
     }
 
@@ -7727,25 +10965,35 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     private enum SearchHighlightToken {
+        case term(String)
         case phrase(String)
     }
+
+    private static let searchResultHighlightStopwords: Set<String> = [
+        "a", "an", "and", "as", "at",
+        "be", "but", "by",
+        "for", "from",
+        "if", "in", "into", "is", "it",
+        "of", "on", "or",
+        "the", "to",
+        "with"
+    ]
 
     static func searchHighlightMatches(
         in nodes: [OCRNodeWithText],
         query: String,
         mode: SearchHighlightMode
     ) -> [(node: OCRNodeWithText, ranges: [Range<String.Index>])] {
-        let queryTokens = tokenizeSearchHighlightQuery(query)
+        let queryTokens = tokenizeSearchHighlightQuery(query, mode: mode)
         guard !queryTokens.isEmpty else { return [] }
 
         var matchingNodes: [(node: OCRNodeWithText, ranges: [Range<String.Index>])] = []
 
         for node in nodes {
-            let nodeText = node.text.lowercased()
             var ranges: [Range<String.Index>] = []
 
             for token in queryTokens {
-                ranges.append(contentsOf: rangesForSearchHighlightToken(token, in: nodeText))
+                ranges.append(contentsOf: rangesForSearchHighlightToken(token, in: node.text))
             }
 
             if !ranges.isEmpty {
@@ -7759,11 +11007,54 @@ public class SimpleTimelineViewModel: ObservableObject {
         return matchingNodes
     }
 
-    private static func tokenizeSearchHighlightQuery(_ query: String) -> [SearchHighlightToken] {
+    private static func tokenizeSearchHighlightQuery(
+        _ query: String,
+        mode: SearchHighlightMode
+    ) -> [SearchHighlightToken] {
         let normalizedQuery = query
             .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedQuery.isEmpty else { return [] }
+
+        if mode == .matchedNodes {
+            var tokens: [SearchHighlightToken] = []
+            var seen = Set<String>()
+
+            func appendToken(_ token: SearchHighlightToken, key: String) {
+                if seen.insert(key).inserted {
+                    tokens.append(token)
+                }
+            }
+
+            if normalizedQuery.hasPrefix("\""),
+               normalizedQuery.hasSuffix("\""),
+               normalizedQuery.count > 2 {
+                let phrase = String(normalizedQuery.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !phrase.isEmpty {
+                    appendToken(.phrase(phrase), key: "p:\(phrase)")
+                }
+                return tokens
+            }
+
+            for rawTerm in normalizedQuery.split(whereSeparator: \.isWhitespace) {
+                let rawValue = String(rawTerm)
+                if isIgnoredSearchResultShellToken(rawValue) || rawValue.hasPrefix("-") {
+                    continue
+                }
+
+                let cleaned = rawValue
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'`"))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleaned.isEmpty else { continue }
+                if shouldIgnoreSearchResultTerm(cleaned) {
+                    continue
+                }
+
+                appendToken(.term(cleaned), key: "t:\(cleaned)")
+            }
+
+            return tokens
+        }
 
         return normalizedQuery
             .split(separator: ",", omittingEmptySubsequences: false)
@@ -7781,9 +11072,65 @@ public class SimpleTimelineViewModel: ObservableObject {
         in text: String
     ) -> [Range<String.Index>] {
         switch token {
+        case .term(let term):
+            let exactWordRanges = allWholeWordRanges(of: term, in: text)
+            if !exactWordRanges.isEmpty {
+                return exactWordRanges
+            }
+            return allRanges(of: term, in: text)
         case .phrase(let phrase):
             return allRanges(of: phrase, in: text)
         }
+    }
+
+    private static func allWholeWordRanges(
+        of needle: String,
+        in haystack: String
+    ) -> [Range<String.Index>] {
+        guard !needle.isEmpty else { return [] }
+        let pattern = #"\b\#(NSRegularExpression.escapedPattern(for: needle))\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return []
+        }
+
+        let fullRange = NSRange(haystack.startIndex..<haystack.endIndex, in: haystack)
+        return regex.matches(in: haystack, options: [.withTransparentBounds], range: fullRange)
+            .compactMap { Range($0.range, in: haystack) }
+    }
+
+    private static func isIgnoredSearchResultShellToken(_ token: String) -> Bool {
+        guard token.hasPrefix("-"), token.count > 1 else { return false }
+        if token.hasPrefix("-\"") || token.hasPrefix("-'") {
+            return false
+        }
+
+        if token == "--" {
+            return true
+        }
+
+        let optionBody = token.hasPrefix("--") ? String(token.dropFirst(2)) : String(token.dropFirst())
+        let optionName = optionBody
+            .split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map(String.init) ?? optionBody
+        guard !optionName.isEmpty else { return false }
+
+        if token.hasPrefix("--") {
+            return optionName.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
+        }
+
+        return optionName.count <= 3 && optionName.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
+    }
+
+    private static func shouldIgnoreSearchResultTerm(_ term: String) -> Bool {
+        let normalized = term.lowercased()
+        if normalized.count == 1 {
+            return true
+        }
+        if normalized.allSatisfy(\.isNumber) {
+            return true
+        }
+        return Self.searchResultHighlightStopwords.contains(normalized)
     }
 
     private static func allRanges(of needle: String, in haystack: String) -> [Range<String.Index>] {
@@ -7793,7 +11140,12 @@ public class SimpleTimelineViewModel: ObservableObject {
         var searchStartIndex = haystack.startIndex
 
         while searchStartIndex < haystack.endIndex,
-              let range = haystack.range(of: needle, range: searchStartIndex..<haystack.endIndex) {
+              let range = haystack.range(
+                of: needle,
+                options: [.caseInsensitive, .diacriticInsensitive],
+                range: searchStartIndex..<haystack.endIndex,
+                locale: .current
+              ) {
             ranges.append(range)
             searchStartIndex = range.upperBound
         }
@@ -7856,7 +11208,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     private func triggerDragStartStillFrameOCRIfNeeded(gesture: String) {
-        guard !isInLiveMode else { return }
+        guard !isInLiveMode, frameTextScanState != .scanning, !manualScanHasOverlay else { return }
         guard let timelineFrame = currentTimelineFrame else { return }
         guard timelineFrame.processingStatus == 4 else { return }
         let frameID = timelineFrame.frame.id
@@ -7958,6 +11310,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Trigger live OCR with a 350ms debounce
     /// Each call resets the timer - OCR only fires after 350ms of no new calls
     public func performLiveOCR() {
+        guard frameTextScanState != .scanning, !manualScanHasOverlay else { return }
         // Clear stale OCR nodes from previous frame immediately
         // This prevents interaction with old bounding boxes while debounce waits
         setOCRNodes([])
@@ -8003,8 +11356,8 @@ public class SimpleTimelineViewModel: ObservableObject {
                 return try await ocr.recognizeTextFromCGImage(detachedImage.image)
             }.value
 
-            // Only update if still in live mode (user may have scrolled away)
-            guard isInLiveMode else {
+            // Manual OCR owns the overlay until navigation or a new screenshot.
+            guard isInLiveMode, frameTextScanState != .scanning, !manualScanHasOverlay else {
                 isLiveOCRProcessing = false
                 return
             }
@@ -8079,8 +11432,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         // Defer heavy OCR/URL loading until scrolling stops for smoother scrubbing
         if !isActivelyScrolling {
-            loadURLBoundingBox(expectedGeneration: presentationGeneration)
-            loadOCRNodes(expectedGeneration: presentationGeneration)
+            schedulePresentationOverlayRefresh(expectedGeneration: presentationGeneration)
         } else {
             // Clear stale OCR/URL data during scrolling so old bounding boxes don't persist
             setOCRNodes([])
@@ -8151,6 +11503,9 @@ public class SimpleTimelineViewModel: ObservableObject {
         excluding frameID: FrameID,
         around index: Int
     ) -> [UnavailableFrameFallbackCandidate] {
+        // A union-tape neighbor can belong to a different monitor. A pinned
+        // display must wait for its own frame rather than borrow those pixels.
+        guard !isPrimaryDisplayPinned else { return [] }
         guard !frames.isEmpty else { return [] }
         guard index >= 0 && index < frames.count else { return [] }
 
@@ -8273,7 +11628,10 @@ public class SimpleTimelineViewModel: ObservableObject {
                         return
                     }
 
-                    self.waitingFallbackImage = fallback.image
+                    self.setWaitingFallbackImage(
+                        fallback.image,
+                        frameID: fallback.sourceFrameID
+                    )
                     if Self.isTimelineStillLoggingEnabled {
                         let direction = fallback.sourceIndex < lookupIndex ? "older" : "newer"
                         Log.info(
@@ -8406,13 +11764,14 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     static func phraseLevelRedactionTooltipState(
         for processingStatus: Int,
-        isRevealed: Bool
+        isRevealed: Bool,
+        isPermanent: Bool = false
     ) -> PhraseLevelRedactionTooltipState? {
         switch processingStatus {
         case 5, 6:
             return .queued
         case 2, 7:
-            return isRevealed ? .copyText : .reveal
+            return isPermanent ? .permanent : (isRevealed ? .hide : .reveal)
         default:
             return nil
         }
@@ -8953,6 +12312,8 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Load URL bounding box for the current frame (if it's a browser URL)
     private func loadURLBoundingBox(expectedGeneration: UInt64 = 0) {
         guard let timelineFrame = currentTimelineFrame else {
+            urlBoundingBoxTask?.cancel()
+            urlBoundingBoxTask = nil
             urlBoundingBox = nil
             return
         }
@@ -8969,29 +12330,43 @@ public class SimpleTimelineViewModel: ObservableObject {
         // Reset hover state when frame changes
         isHoveringURL = false
 
+        if isCriticalTimelineFetchActive {
+            deferredPresentationOverlayRefreshNeeded = true
+            urlBoundingBox = nil
+            return
+        }
+
+        urlBoundingBoxTask?.cancel()
+
         // Load URL bounding box asynchronously
-        Task {
+        urlBoundingBoxTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard !Task.isCancelled else { return }
+            guard await self.waitForCriticalTimelineFetchToFinishIfNeeded(
+                frameID: frame.id,
+                expectedGeneration: generation
+            ) else { return }
+
             do {
-                let boundingBox = try await fetchURLBoundingBoxForPresentation(
+                let boundingBox = try await self.fetchURLBoundingBoxForPresentation(
                     timestamp: frame.timestamp,
                     source: frame.source
                 )
-                if canPublishPresentationResult(
+                if self.canPublishPresentationResult(
                     frameID: frame.id,
                     expectedGeneration: generation
                 ) {
-                    urlBoundingBox = boundingBox
-                    if let box = boundingBox {
-                        Log.debug("[URLBoundingBox] Found URL '\(box.url)' at (\(box.x), \(box.y), \(box.width), \(box.height))", category: .ui)
-                    }
+                    self.urlBoundingBox = boundingBox
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 Log.error("[SimpleTimelineViewModel] Failed to load URL bounding box: \(error)", category: .app)
-                if canPublishPresentationResult(
+                if self.canPublishPresentationResult(
                     frameID: frame.id,
                     expectedGeneration: generation
                 ) {
-                    urlBoundingBox = nil
+                    self.urlBoundingBox = nil
                 }
             }
         }
@@ -9047,7 +12422,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Open the URL in the default browser
     public func openURLInBrowser() {
         guard let box = urlBoundingBox,
-              let url = URL(string: box.url) else {
+              let url = CapturedURLPolicy.webURL(box.url) else {
             return
         }
 
@@ -9066,19 +12441,18 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
 
         Log.debug(
-            "[BrowserLinkOpen] start frameId=\(timelineFrame.frame.id.value) baseURL=\(urlString) scrollY=\(String(describing: timelineFrame.scrollY)) videoCurrentTime=\(String(describing: timelineFrame.videoCurrentTime))",
+            "[BrowserLinkOpen] start frameId=\(timelineFrame.frame.id.value) baseURL=\(urlString) videoCurrentTime=\(String(describing: timelineFrame.videoCurrentTime))",
             category: .ui
         )
-        let finalURLString = currentBrowserOpenURLString(
+        let finalURLString = timestampedCurrentBrowserURLString(
             baseURLString: urlString,
-            videoCurrentTime: timelineFrame.videoCurrentTime,
-            scrollY: timelineFrame.scrollY
+            videoCurrentTime: timelineFrame.videoCurrentTime
         )
         Log.debug(
             "[BrowserLinkOpen] resolved frameId=\(timelineFrame.frame.id.value) finalURL=\(finalURLString)",
             category: .ui
         )
-        guard let finalURL = URL(string: finalURLString) else {
+        guard let finalURL = CapturedURLPolicy.webURL(finalURLString) else {
             Log.warning(
                 "[BrowserLinkOpen] invalid final URL frameId=\(timelineFrame.frame.id.value) finalURL=\(finalURLString)",
                 category: .ui
@@ -9086,7 +12460,6 @@ public class SimpleTimelineViewModel: ObservableObject {
             return false
         }
 
-        let usedTextFragment = Self.urlContainsTextFragment(finalURLString)
         let usedYouTubeTimestamp = Self.urlContainsYouTubeTimestamp(finalURLString)
 
         guard let browserApplicationURL = Self.hyperlinkBrowserApplicationURL(for: finalURL) else {
@@ -9097,7 +12470,6 @@ public class SimpleTimelineViewModel: ObservableObject {
                     coordinator: coordinator,
                     source: "current_browser_url",
                     url: finalURLString,
-                    usedTextFragment: usedTextFragment,
                     usedYouTubeTimestamp: usedYouTubeTimestamp
                 )
             } else {
@@ -9127,7 +12499,6 @@ public class SimpleTimelineViewModel: ObservableObject {
                         coordinator: self.coordinator,
                         source: "current_browser_url",
                         url: finalURLString,
-                        usedTextFragment: usedTextFragment,
                         usedYouTubeTimestamp: usedYouTubeTimestamp
                     )
                 }
@@ -9162,24 +12533,71 @@ public class SimpleTimelineViewModel: ObservableObject {
         return true
     }
 
+    /// Copy the current YouTube page as markdown in the form:
+    /// `<channel-name> - [matched-title-node](segment.browserUrl)`
+    @discardableResult
+    public func copyCurrentYouTubeMarkdownLink() -> Bool {
+        guard let context = currentYouTubeMarkdownCopyContext(),
+              let timelineFrame = currentTimelineFrame else {
+            showToast("No YouTube page to copy", icon: "exclamationmark.circle.fill")
+            return false
+        }
+
+        guard let ocrMatch = Self.resolveYouTubeOCRMatch(
+            windowName: context.windowName,
+            nodes: ocrNodes
+        ) else {
+            showToast("Couldn't find YouTube channel", icon: "exclamationmark.circle.fill")
+            Log.warning(
+                "[Timeline] Failed to copy YouTube markdown link for frame \(timelineFrame.frame.id.value) url=\(context.urlString)",
+                category: .ui
+            )
+            return false
+        }
+
+        copyYouTubeMarkdownLinkToPasteboard(
+            match: ocrMatch,
+            context: context
+        )
+        return true
+    }
+
+    private func copyYouTubeMarkdownLinkToPasteboard(
+        match: TimelineYouTubeLinkSupport.OCRMatch,
+        context: TimelineYouTubeLinkSupport.MarkdownCopyContext
+    ) {
+        let markdown = Self.youtubeMarkdownClipboardString(
+            channelName: match.channelText,
+            titleText: match.titleText,
+            urlString: context.urlString
+        )
+
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(markdown, forType: .string)
+        pasteboard.setString(markdown, forType: NSPasteboard.PasteboardType("net.daringfireball.markdown"))
+        showToast("YouTube link copied")
+        DashboardViewModel.recordTextCopy(coordinator: coordinator, text: markdown)
+        Log.info("[Timeline] Copied YouTube markdown link: \(markdown)", category: .ui)
+    }
+
+    private func currentYouTubeMarkdownCopyContext() -> TimelineYouTubeLinkSupport.MarkdownCopyContext? {
+        guard let timelineFrame = currentTimelineFrame else {
+            return nil
+        }
+
+        return TimelineYouTubeLinkSupport.copyContext(
+            windowName: normalizedMetadataString(timelineFrame.frame.metadata.windowName),
+            urlString: normalizedMetadataString(timelineFrame.frame.metadata.browserURL)
+        )
+    }
+
     private func timestampedCurrentBrowserURLString(
         baseURLString: String,
         videoCurrentTime: Double?
     ) -> String {
-        Self.youtubeTimestampedBrowserURLString(
+        TimelineYouTubeLinkSupport.timestampedBrowserURLString(
             baseURLString,
-            videoCurrentTime: videoCurrentTime
-        )
-    }
-
-    private func currentBrowserOpenURLString(
-        baseURLString: String,
-        videoCurrentTime: Double?,
-        scrollY: Double?
-    ) -> String {
-        _ = scrollY
-        return timestampedCurrentBrowserURLString(
-            baseURLString: baseURLString,
             videoCurrentTime: videoCurrentTime
         )
     }
@@ -9188,359 +12606,77 @@ public class SimpleTimelineViewModel: ObservableObject {
         _ urlString: String,
         videoCurrentTime: Double?
     ) -> String {
-        guard let videoCurrentTime,
-              videoCurrentTime.isFinite,
-              videoCurrentTime >= 0,
-              let url = URL(string: urlString),
-              Self.isYouTubeWatchURL(url),
-              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return urlString
-        }
-
-        let seconds = Int(floor(videoCurrentTime))
-        var queryItems = components.queryItems ?? []
-        queryItems.removeAll { $0.name.caseInsensitiveCompare("t") == .orderedSame }
-        queryItems.append(URLQueryItem(name: "t", value: "\(seconds)"))
-        components.queryItems = queryItems
-        return components.url?.absoluteString ?? urlString
-    }
-
-    private static func isYouTubeWatchURL(_ url: URL) -> Bool {
-        normalizedHost(url.host) == "youtube.com" && url.path.lowercased() == "/watch"
-    }
-
-    private func hasScrolledPastFirstViewport(scrollY: Double?) -> Bool {
-        guard let scrollY,
-              scrollY.isFinite,
-              scrollY > 0 else {
-            return false
-        }
-
-        guard let estimatedViewportHeight = estimatedViewportHeightForCurrentFrame() else {
-            return true
-        }
-        return scrollY >= estimatedViewportHeight
-    }
-
-    private func estimatedViewportHeightForCurrentFrame() -> Double? {
-        if let imageHeight = displayableCurrentImage?.size.height,
-           imageHeight > 1 {
-            return Double(imageHeight)
-        }
-
-        if let videoHeight = currentTimelineFrame?.videoInfo?.height,
-           videoHeight > 1 {
-            let scale = max(NSScreen.main?.backingScaleFactor ?? 2.0, 1.0)
-            return Double(videoHeight) / scale
-        }
-
-        return nil
-    }
-
-    private static func shouldUseSmartTextFragment(for url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
-            return false
-        }
-
-        let host = normalizedHost(url.host)
-        guard !host.isEmpty else {
-            return false
-        }
-
-        return !textFragmentExcludedDomains.contains { blocked in
-            host == blocked || host.hasSuffix(".\(blocked)")
-        }
-    }
-
-    private struct BrowserTextFragmentNodeCandidate {
-        let startText: String
-        let endText: String?
-        let centerY: CGFloat
-        let isolationScore: CGFloat
-    }
-
-    private func smartTextFragmentDirectiveForCurrentFrame() -> String? {
-        if let selectedDirective = Self.smartTextFragmentDirective(startText: selectedText, endText: nil) {
-            Log.debug(
-                "[BrowserLinkOpen] fragment candidate selectedText length=\(selectedText.count) directive=\(selectedDirective)",
-                category: .ui
-            )
-            return selectedDirective
-        }
-
-        let candidates = visibleOCRTextFragmentNodeCandidates()
-        guard let bestCandidateIndex = Self.bestTextFragmentNodeCandidateIndex(candidates) else {
-            Log.debug(
-                "[BrowserLinkOpen] fragment candidates empty count=\(candidates.count)",
-                category: .ui
-            )
-            return nil
-        }
-
-        let candidate = candidates[bestCandidateIndex]
-        let directive = Self.smartTextFragmentDirective(
-            startText: candidate.startText,
-            endText: candidate.endText
+        TimelineYouTubeLinkSupport.timestampedBrowserURLString(
+            urlString,
+            videoCurrentTime: videoCurrentTime
         )
-        Log.debug(
-            "[BrowserLinkOpen] fragment candidate chosen start=\(candidate.startText) end=\(candidate.endText ?? "<none>") centerY=\(candidate.centerY) isolation=\(candidate.isolationScore) directive=\(String(describing: directive)) candidates=\(candidates.count)",
-            category: .ui
+    }
+
+    static func isYouTubeMarkdownCopyCandidate(
+        windowName: String?,
+        urlString: String?
+    ) -> Bool {
+        TimelineYouTubeLinkSupport.isMarkdownCopyCandidate(
+            windowName: windowName,
+            urlString: urlString
         )
-        return directive
     }
 
-    private func visibleOCRTextFragmentNodeCandidates() -> [BrowserTextFragmentNodeCandidate] {
-        let nodes = isZoomRegionActive ? ocrNodesInZoomRegion : ocrNodes
-        guard !nodes.isEmpty else { return [] }
-
-        let orderedNodes = nodes.sorted {
-            if abs($0.y - $1.y) > Self.searchHighlightLineTolerance {
-                return $0.y < $1.y
-            }
-            return $0.x < $1.x
-        }
-
-        let nodeWords: [(node: OCRNodeWithText, words: [String])] = orderedNodes.compactMap { node in
-            guard let visibleText = visibleTextFragmentText(for: node) else {
-                return nil
-            }
-
-            let words = Self.cleanTextFragmentWords(from: visibleText)
-            guard words.count >= 3 else {
-                return nil
-            }
-
-            return (node: node, words: words)
-        }
-
-        guard !nodeWords.isEmpty else { return [] }
-
-        return nodeWords.enumerated().compactMap { index, entry in
-            let startText = Self.textFragmentWordSlice(from: entry.words)
-            guard !startText.isEmpty else {
-                return nil
-            }
-
-            let endText = Self.nextTextFragmentEndText(after: index, in: nodeWords)
-            return BrowserTextFragmentNodeCandidate(
-                startText: startText,
-                endText: endText,
-                centerY: entry.node.y + (entry.node.height / 2.0),
-                isolationScore: isolationScore(for: entry.node, among: orderedNodes)
-            )
-        }
+    static func youtubeMarkdownClipboardString(
+        channelName: String,
+        titleText: String,
+        urlString: String
+    ) -> String {
+        TimelineYouTubeLinkSupport.markdownClipboardString(
+            channelName: channelName,
+            titleText: titleText,
+            urlString: urlString
+        )
     }
 
-    private func visibleTextFragmentText(for node: OCRNodeWithText) -> String? {
-        let rawText = node.text
-        let trimmedFullText = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedFullText.isEmpty else { return nil }
-
-        guard let range = getVisibleCharacterRange(for: node) else {
-            return trimmedFullText
-        }
-
-        let clampedStart = min(max(range.start, 0), rawText.count)
-        let clampedEnd = min(max(range.end, clampedStart), rawText.count)
-        guard clampedStart < clampedEnd else { return nil }
-
-        let startIndex = rawText.index(rawText.startIndex, offsetBy: clampedStart)
-        let endIndex = rawText.index(rawText.startIndex, offsetBy: clampedEnd)
-        let clippedText = String(rawText[startIndex..<endIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return clippedText.isEmpty ? nil : clippedText
+    static func resolveYouTubeOCRMatch(
+        windowName: String,
+        nodes: [OCRNodeWithText]
+    ) -> TimelineYouTubeLinkSupport.OCRMatch? {
+        TimelineYouTubeLinkSupport.resolveOCRMatch(
+            windowName: windowName,
+            nodes: nodes
+        )
     }
 
-    private func isolationScore(for target: OCRNodeWithText, among nodes: [OCRNodeWithText]) -> CGFloat {
-        let targetCenterY = target.y + (target.height / 2.0)
-        let targetMinX = target.x
-        let targetMaxX = target.x + target.width
-
-        var nearestGap: CGFloat = 1.0
-
-        for node in nodes where node.id != target.id {
-            let nodeCenterY = node.y + (node.height / 2.0)
-            guard abs(nodeCenterY - targetCenterY) <= Self.searchHighlightLineTolerance else {
-                continue
-            }
-
-            let nodeMinX = node.x
-            let nodeMaxX = node.x + node.width
-            let gap: CGFloat
-            if nodeMaxX <= targetMinX {
-                gap = targetMinX - nodeMaxX
-            } else if nodeMinX >= targetMaxX {
-                gap = nodeMinX - targetMaxX
-            } else {
-                gap = 0
-            }
-
-            nearestGap = min(nearestGap, gap)
+    static func makeCommentComposerTargetDisplayInfo(
+        timelineFrame: TimelineFrame,
+        block: AppBlock?,
+        availableTagsByID: [Int64: Tag],
+        selectedSegmentTagIDs: Set<Int64> = []
+    ) -> CommentComposerTargetDisplayInfo {
+        let metadata = timelineFrame.frame.metadata
+        let candidateTagIDs: [Int64]
+        if let block, !block.tagIDs.isEmpty {
+            candidateTagIDs = block.tagIDs
+        } else {
+            candidateTagIDs = Array(selectedSegmentTagIDs).sorted()
         }
 
-        return nearestGap
-    }
+        let tagNames = candidateTagIDs
+            .compactMap { availableTagsByID[$0]?.name }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
 
-    private static func bestTextFragmentNodeCandidateIndex(_ candidates: [BrowserTextFragmentNodeCandidate]) -> Int? {
-        guard !candidates.isEmpty else { return nil }
-
-        var bestIndex: Int?
-        var bestScore = -Double.greatestFiniteMagnitude
-
-        for (index, candidate) in candidates.enumerated() {
-            let centerPenalty = Double(abs(candidate.centerY - 0.5)) * 120.0
-            let combinedText = candidate.startText + (candidate.endText.map { " " + $0 } ?? "")
-            let usefulLength = min(Double(combinedText.count), 96.0)
-            let shortPenalty = candidate.endText == nil ? 20.0 : 0.0
-            let isolationBonus = Double(min(candidate.isolationScore, 0.12)) * 320.0
-            let score = usefulLength + isolationBonus - centerPenalty - shortPenalty
-            if score > bestScore {
-                bestScore = score
-                bestIndex = index
-            }
-        }
-
-        return bestIndex
-    }
-
-    private static func smartTextFragmentDirective(startText: String, endText: String?) -> String? {
-        guard let normalizedStartText = normalizedTextFragmentComponent(
-            startText,
-            maxLength: 48,
-            minimumLength: 8
-        ) else {
-            return nil
-        }
-
-        let encodedStartText = encodedTextFragmentComponent(normalizedStartText)
-
-        guard let endText,
-              let normalizedEndText = normalizedTextFragmentComponent(
-                endText,
-                maxLength: 48,
-                minimumLength: 8
-              ) else {
-            return ":~:text=" + encodedStartText
-        }
-
-        return ":~:text=" + encodedStartText + "," + encodedTextFragmentComponent(normalizedEndText)
-    }
-
-    static func appendingSmartTextFragment(to urlString: String, directive: String?) -> String {
-        guard let directive,
-              !directive.isEmpty,
-              var components = URLComponents(string: urlString) else {
-            return urlString
-        }
-
-        let existingFragment = components.percentEncodedFragment ?? ""
-        guard !existingFragment.contains(":~:text=") else {
-            return urlString
-        }
-
-        components.percentEncodedFragment = existingFragment.isEmpty
-            ? directive
-            : existingFragment + directive
-        return components.string ?? urlString
-    }
-
-    private static func normalizedTextFragmentComponent(
-        _ text: String?,
-        maxLength: Int,
-        minimumLength: Int
-    ) -> String? {
-        guard let text else { return nil }
-        let collapsed = text
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard collapsed.count >= minimumLength else { return nil }
-        if collapsed.count <= maxLength {
-            return collapsed
-        }
-
-        let truncated = String(collapsed.prefix(maxLength))
-        let whitespace = CharacterSet.whitespacesAndNewlines
-
-        if let lastWhitespaceIndex = truncated.lastIndex(where: {
-            $0.unicodeScalars.allSatisfy(whitespace.contains)
-        }) {
-            let wordSafe = truncated[..<lastWhitespaceIndex].trimmingCharacters(in: .whitespacesAndNewlines)
-            if wordSafe.count >= minimumLength {
-                return wordSafe
-            }
-        }
-
-        return truncated.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func cleanTextFragmentWords(from text: String) -> [String] {
-        let collapsed = text
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard !collapsed.isEmpty else { return [] }
-
-        return collapsed
-            .components(separatedBy: .whitespacesAndNewlines)
-            .map { token in
-                token.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-            }
-            .filter { $0.count >= 2 }
-    }
-
-    private static func textFragmentWordSlice(from words: [String], count: Int = 3) -> String {
-        Array(words.prefix(count)).joined(separator: " ")
-    }
-
-    private static func nextTextFragmentEndText(
-        after index: Int,
-        in entries: [(node: OCRNodeWithText, words: [String])]
-    ) -> String? {
-        guard index + 1 < entries.count else {
-            return nil
-        }
-
-        for nextIndex in (index + 1)..<entries.count {
-            let endText = textFragmentWordSlice(from: entries[nextIndex].words)
-            if !endText.isEmpty {
-                return endText
-            }
-        }
-
-        return nil
-    }
-
-    private static func encodedTextFragmentComponent(_ text: String) -> String {
-        text.addingPercentEncoding(withAllowedCharacters: textFragmentAllowedCharacters) ?? text
-    }
-
-    private static let textFragmentAllowedCharacters: CharacterSet = {
-        var allowed = CharacterSet.urlQueryAllowed
-        allowed.remove(charactersIn: "#&?=,+-")
-        return allowed
-    }()
-
-    private static let textFragmentExcludedDomains: [String] = [
-        "youtube.com",
-        "youtu.be",
-        "x.com",
-        "twitter.com",
-        "facebook.com",
-        "instagram.com",
-        "tiktok.com"
-    ]
-
-    private static func urlContainsTextFragment(_ urlString: String) -> Bool {
-        urlString.contains(":~:text=")
+        return CommentComposerTargetDisplayInfo(
+            frameID: timelineFrame.frame.id,
+            segmentID: SegmentID(value: timelineFrame.frame.segmentID.value),
+            source: timelineFrame.frame.source,
+            timestamp: timelineFrame.frame.timestamp,
+            appBundleID: metadata.appBundleID,
+            appName: metadata.appName,
+            windowName: metadata.windowName,
+            browserURL: metadata.browserURL,
+            tagNames: tagNames
+        )
     }
 
     private static func urlContainsYouTubeTimestamp(_ urlString: String) -> Bool {
-        guard let url = URL(string: urlString),
-              isYouTubeWatchURL(url),
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return false
-        }
-        return components.queryItems?.contains(where: { $0.name.caseInsensitiveCompare("t") == .orderedSame }) == true
+        TimelineYouTubeLinkSupport.urlContainsTimestamp(urlString)
     }
 
     static func inPageURLLinkMetricMetadata(
@@ -9548,18 +12684,11 @@ public class SimpleTimelineViewModel: ObservableObject {
         linkText: String,
         nodeID: Int
     ) -> String? {
-        let payload: [String: Any] = [
+        UIMetricsRecorder.jsonMetadata([
             "url": url,
             "linkText": linkText,
             "nodeID": nodeID
-        ]
-
-        guard JSONSerialization.isValidJSONObject(payload),
-              let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
-              let json = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        return json
+        ])
     }
 
     private static func inPageURLLinkText(for match: OCRHyperlinkMatch) -> String {
@@ -9576,18 +12705,15 @@ public class SimpleTimelineViewModel: ObservableObject {
         linkText: String,
         nodeID: Int
     ) {
-        let metadata = Self.inPageURLLinkMetricMetadata(
-            url: url,
-            linkText: linkText,
-            nodeID: nodeID
-        )
-
-        Task {
-            try? await coordinator.recordMetricEvent(
-                metricType: metricType,
-                metadata: metadata
+        UIMetricsRecorder.record(
+            coordinator: coordinator,
+            type: metricType,
+            metadata: Self.inPageURLLinkMetricMetadata(
+                url: url,
+                linkText: linkText,
+                nodeID: nodeID
             )
-        }
+        )
     }
 
     static func inPageURLHoverMetricKey(
@@ -9657,7 +12783,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     @discardableResult
     public func openHyperlinkMatch(_ match: OCRHyperlinkMatch) -> Bool {
         guard let resolvedURLString = resolvedHyperlinkURLString(for: match),
-              let url = URL(string: resolvedURLString) else {
+              let url = CapturedURLPolicy.webURL(resolvedURLString) else {
             return false
         }
         let coordinator = self.coordinator
@@ -9677,7 +12803,6 @@ public class SimpleTimelineViewModel: ObservableObject {
                     coordinator: coordinator,
                     source: "in_page_url_hyperlink",
                     url: resolvedURLString,
-                    usedTextFragment: false,
                     usedYouTubeTimestamp: false
                 )
             } else {
@@ -9706,7 +12831,6 @@ public class SimpleTimelineViewModel: ObservableObject {
                         coordinator: coordinator,
                         source: "in_page_url_hyperlink",
                         url: resolvedURLString,
-                        usedTextFragment: false,
                         usedYouTubeTimestamp: false
                     )
                 }
@@ -9924,15 +13048,6 @@ public class SimpleTimelineViewModel: ObservableObject {
         return components.url
     }
 
-    private static func normalizedHost(_ host: String?) -> String {
-        guard var host else { return "" }
-        host = host.lowercased()
-        if host.hasPrefix("www.") {
-            return String(host.dropFirst(4))
-        }
-        return host
-    }
-
     // MARK: - OCR Node Loading and Text Selection
 
     private func fetchURLBoundingBoxForPresentation(
@@ -9968,25 +13083,21 @@ public class SimpleTimelineViewModel: ObservableObject {
         return try await coordinator.getAllOCRNodes(frameID: frameID, source: source)
     }
 
+    private static func filteredPresentationOCRNodes(_ nodes: [OCRNodeWithText]) -> [OCRNodeWithText] {
+        nodes.filter { node in
+            node.x >= 0.0 && node.x <= 1.0 &&
+            node.y >= 0.0 && node.y <= 1.0 &&
+            (node.x + node.width) <= 1.0 &&
+            (node.y + node.height) <= 1.0
+        }
+    }
+
     /// Set OCR nodes and invalidate the selection cache
     private func setOCRNodes(_ nodes: [OCRNodeWithText]) {
         // Capture previous nodes for diff visualization (only when debug overlay is enabled)
         if showOCRDebugOverlay {
             previousOcrNodes = ocrNodes
         }
-
-        let redactedNodes = nodes.filter(\.isRedacted)
-        if !redactedNodes.isEmpty {
-            let sample = redactedNodes.prefix(5).map { node in
-                "id=\(node.id) rect=(\(String(format: "%.4f", node.x)),\(String(format: "%.4f", node.y)),\(String(format: "%.4f", node.width)),\(String(format: "%.4f", node.height)))"
-            }.joined(separator: "; ")
-            let frameID = redactedNodes.first?.frameId ?? -1
-            Log.debug(
-                "[PhraseRedaction][UI] Loaded redacted nodes frame=\(frameID) count=\(redactedNodes.count) sample=\(sample)",
-                category: .ui
-            )
-        }
-
         if let activeRedactionTooltipNodeID,
            !nodes.contains(where: { $0.id == activeRedactionTooltipNodeID }) {
             dismissRedactionTooltip()
@@ -9997,6 +13108,11 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     public func clearTemporaryRedactionReveals() {
+        for task in pendingRedactedNodeHideRemovalTasks.values {
+            task.cancel()
+        }
+        pendingRedactedNodeHideRemovalTasks.removeAll()
+
         let revealedNodeIDs = Set(revealedRedactedNodePatches.keys)
         if !revealedNodeIDs.isEmpty {
             var updatedNodes = ocrNodes
@@ -10015,6 +13131,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
 
         revealedRedactedNodePatches.removeAll()
+        hidingRedactedNodePatches.removeAll()
         revealedRedactedFrameID = nil
         dismissRedactionTooltip()
     }
@@ -10031,23 +13148,15 @@ public class SimpleTimelineViewModel: ObservableObject {
         state: PhraseLevelRedactionTooltipState
     ) {
         guard state == .queued else { return }
-        let payload: [String: Any] = [
-            "nodeID": nodeID,
-            "frameID": currentTimelineFrame?.frame.id.value ?? -1,
-            "processingStatus": currentTimelineFrame?.processingStatus ?? -1
-        ]
-        guard JSONSerialization.isValidJSONObject(payload),
-              let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
-              let json = String(data: data, encoding: .utf8) else {
-            return
-        }
-
-        Task {
-            try? await coordinator.recordMetricEvent(
-                metricType: .phraseLevelRedactionQueuedHover,
-                metadata: json
-            )
-        }
+        UIMetricsRecorder.recordDictionary(
+            coordinator: coordinator,
+            type: .phraseLevelRedactionQueuedHover,
+            payload: [
+                "nodeID": nodeID,
+                "frameID": currentTimelineFrame?.frame.id.value ?? -1,
+                "processingStatus": currentTimelineFrame?.processingStatus ?? -1
+            ]
+        )
     }
 
     public func dismissRedactionTooltip() {
@@ -10107,20 +13216,30 @@ public class SimpleTimelineViewModel: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public func copyPhraseLevelRedactionText(for node: OCRNodeWithText) {
-        guard let text = copyablePhraseLevelRedactionText(for: node), !text.isEmpty else {
-            showToast("Text unavailable", icon: "exclamationmark.circle.fill")
-            return
-        }
+    private func cancelPendingRedactedNodeHideRemoval(for nodeID: Int) {
+        pendingRedactedNodeHideRemovalTasks.removeValue(forKey: nodeID)?.cancel()
+    }
 
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        showToast("Text copied", icon: "doc.on.doc.fill")
-        DashboardViewModel.recordTextCopy(coordinator: coordinator, text: text)
+    private func scheduleRedactedNodeHideRemoval(for nodeID: Int) {
+        cancelPendingRedactedNodeHideRemoval(for: nodeID)
+        pendingRedactedNodeHideRemovalTasks[nodeID] = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(
+                    for: Self.phraseLevelRedactionHideAnimationDuration,
+                    clock: .continuous
+                )
+            } catch {
+                return
+            }
+
+            guard let self else { return }
+            self.hidingRedactedNodePatches.removeValue(forKey: nodeID)
+            self.pendingRedactedNodeHideRemovalTasks.removeValue(forKey: nodeID)
+        }
     }
 
     public func togglePhraseLevelRedactionReveal(for node: OCRNodeWithText) {
-        guard node.isRedacted else { return }
+        guard node.isRedacted, !node.isPermanentlyRedacted else { return }
         guard let frame = currentTimelineFrame?.frame else { return }
         guard Self.isSuccessfulProcessingStatus(currentTimelineFrame?.processingStatus ?? -1) else {
             Log.debug(
@@ -10138,15 +13257,15 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
         let legacySecret = ReversibleOCRScrambler.legacyAppWideSecret()
 
-        if revealedRedactedNodePatches[node.id] != nil {
-            revealedRedactedNodePatches.removeValue(forKey: node.id)
+        if let revealedPatch = revealedRedactedNodePatches.removeValue(forKey: node.id) {
+            hidingRedactedNodePatches[node.id] = revealedPatch
+            scheduleRedactedNodeHideRemoval(for: node.id)
             if node.encryptedText != nil {
                 updateOCRNode(nodeID: node.id) { currentNode in
                     currentNode.replacingText(maskedOCRText(for: currentNode))
                 }
             }
             dismissRedactionTooltip()
-            Log.debug("[PhraseRedaction][UI] Hide node \(node.id) frame=\(node.frameId)", category: .ui)
             return
         }
 
@@ -10175,6 +13294,8 @@ public class SimpleTimelineViewModel: ObservableObject {
 
                 await MainActor.run {
                     guard self.currentTimelineFrame?.frame.id == frame.id else { return }
+                    self.cancelPendingRedactedNodeHideRemoval(for: node.id)
+                    self.hidingRedactedNodePatches.removeValue(forKey: node.id)
                     self.revealedRedactedFrameID = frame.id
                     self.revealedRedactedNodePatches[node.id] = patch
                     if let revealedText {
@@ -10183,9 +13304,13 @@ public class SimpleTimelineViewModel: ObservableObject {
                     self.dismissRedactionTooltip()
                 }
 
-                try? await self.coordinator.recordMetricEvent(
-                    metricType: .phraseLevelRedactionReveal,
-                    metadata: "{\"nodeID\":\(node.id),\"frameID\":\(node.frameId)}"
+                UIMetricsRecorder.recordDictionary(
+                    coordinator: self.coordinator,
+                    type: .phraseLevelRedactionReveal,
+                    payload: [
+                        "nodeID": node.id,
+                        "frameID": node.frameId
+                    ]
                 )
             } catch {
                 Log.warning("[PhraseRedaction] Failed to reveal node \(node.id): \(error.localizedDescription)", category: .ui)
@@ -10247,13 +13372,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             imageWidth: width,
             imageHeight: height
         )
-        guard patchRect.width > 1, patchRect.height > 1 else {
-            Log.warning(
-                "[PhraseRedaction][UI] Skipping reveal for tiny node \(node.id) frame=\(node.frameId)",
-                category: .ui
-            )
-            return nil
-        }
+        guard patchRect.width > 1, patchRect.height > 1 else { return nil }
 
         guard let patch = BGRAImageUtilities.extractPatch(
             from: frameData,
@@ -10270,11 +13389,6 @@ public class SimpleTimelineViewModel: ObservableObject {
             frameID: node.frameId,
             nodeID: node.id,
             secret: secret
-        )
-
-        Log.debug(
-            "[PhraseRedaction][UI] Reveal node=\(node.id) frame=\(node.frameId) strategy=COVERING+CURRENT pixelRect=(x=\(Int(patchRect.origin.x)),y=\(Int(patchRect.origin.y)),w=\(Int(patchRect.width)),h=\(Int(patchRect.height))) image=\(width)x\(height)",
-            category: .ui
         )
 
         guard let patchImage = nsImageFromBGRA(
@@ -10325,6 +13439,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Load all OCR nodes for the current frame
     private func loadOCRNodes(expectedGeneration: UInt64 = 0) {
+        guard !manualScanHasOverlay else { return }
         // Don't overwrite live OCR results with database results
         guard !isInLiveMode else { return }
         let generation = expectedGeneration == 0
@@ -10332,7 +13447,9 @@ public class SimpleTimelineViewModel: ObservableObject {
             : expectedGeneration
         guard canPublishPresentationResult(expectedGeneration: generation) else { return }
 
-        guard currentTimelineFrame != nil else {
+        guard let timelineFrame = currentTimelineFrame else {
+            ocrNodesLoadTask?.cancel()
+            ocrNodesLoadTask = nil
             setOCRNodes([])
             ocrStatus = .unknown
             ocrStatusPollingTask?.cancel()
@@ -10343,23 +13460,42 @@ public class SimpleTimelineViewModel: ObservableObject {
             return
         }
 
-        if let currentFrameID = currentTimelineFrame?.frame.id,
-           revealedRedactedFrameID != currentFrameID {
+        let frameID = timelineFrame.frame.id
+        if revealedRedactedFrameID != frameID {
             clearTemporaryRedactionReveals()
-            revealedRedactedFrameID = currentFrameID
+            revealedRedactedFrameID = frameID
         }
 
         // Clear previous selection when frame changes
         clearTextSelection()
 
+        if isCriticalTimelineFetchActive {
+            deferredPresentationOverlayRefreshNeeded = true
+            ocrNodesLoadTask?.cancel()
+            ocrNodesLoadTask = nil
+            setOCRNodes([])
+            ocrStatus = .unknown
+            clearHyperlinkMatches()
+            return
+        }
+
+        ocrNodesLoadTask?.cancel()
+
         // Load OCR nodes asynchronously
-        Task {
-            await loadOCRNodesAsync(expectedGeneration: generation)
+        ocrNodesLoadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard !Task.isCancelled else { return }
+            guard await self.waitForCriticalTimelineFetchToFinishIfNeeded(
+                frameID: frameID,
+                expectedGeneration: generation
+            ) else { return }
+            await self.loadOCRNodesAsync(expectedGeneration: generation)
         }
     }
 
     /// Load OCR nodes and wait for completion (used when we need to await the result)
     private func loadOCRNodesAsync(expectedGeneration: UInt64 = 0) async {
+        guard !manualScanHasOverlay else { return }
         let generation = expectedGeneration == 0
             ? currentPresentationWorkGeneration()
             : expectedGeneration
@@ -10387,7 +13523,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
             let (status, nodes) = try await (statusTask, nodesTask)
 
-            if canPublishPresentationResult(
+            if !manualScanHasOverlay, canPublishPresentationResult(
                 frameID: frame.id,
                 expectedGeneration: generation
             ) {
@@ -10401,12 +13537,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
                 // Filter out nodes with invalid coordinates (multi-monitor captures)
                 // Valid normalized coordinates should be in range [0.0, 1.0]
-                let filteredNodes = nodes.filter { node in
-                    node.x >= 0.0 && node.x <= 1.0 &&
-                    node.y >= 0.0 && node.y <= 1.0 &&
-                    (node.x + node.width) <= 1.0 &&
-                    (node.y + node.height) <= 1.0
-                }
+                let filteredNodes = Self.filteredPresentationOCRNodes(nodes)
 
                 setOCRNodes(filteredNodes)
                 startHyperlinkMapping(
@@ -10415,9 +13546,11 @@ public class SimpleTimelineViewModel: ObservableObject {
                     expectedGeneration: generation
                 )
             }
+        } catch is CancellationError {
+            return
         } catch {
             Log.error("[SimpleTimelineViewModel] Failed to load OCR nodes: \(error)", category: .app)
-            if canPublishPresentationResult(
+            if !manualScanHasOverlay, canPublishPresentationResult(
                 frameID: frame.id,
                 expectedGeneration: generation
             ) {
@@ -10521,7 +13654,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             )
 
             // Only update if still on the same frame
-            guard canPublishPresentationResult(
+            guard !manualScanHasOverlay, canPublishPresentationResult(
                 frameID: frameID,
                 expectedGeneration: generation
             ) else { return }
@@ -10541,7 +13674,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             )
         } catch {
             Log.error("[OCR-POLL] Failed to reload OCR nodes: \(error)", category: .ui)
-            guard canPublishPresentationResult(
+            guard !manualScanHasOverlay, canPublishPresentationResult(
                 frameID: frameID,
                 expectedGeneration: generation
             ) else { return }
@@ -10776,6 +13909,63 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Timeline Tape Right-Click Hint Methods
+
+    func showTimelineTapeRightClickHint(autoDismissAfter: TimeInterval = 5) {
+        timelineTapeRightClickHintDismissTask?.cancel()
+        timelineTapeRightClickHintDismissTask = nil
+
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+            showTimelineTapeRightClickHintBanner = true
+        }
+
+        TimelineMetrics.recordTimelineTapeRightClickHintAction(
+            coordinator: coordinator,
+            action: "shown",
+            trigger: "bubble_scroll_dismiss"
+        )
+
+        let dismissDelayNs = Int64(max(0, autoDismissAfter) * 1_000_000_000)
+        timelineTapeRightClickHintDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .nanoseconds(dismissDelayNs), clock: .continuous)
+            guard let self, !Task.isCancelled else { return }
+            self.timelineTapeRightClickHintDismissTask = nil
+            self.clearTimelineTapeRightClickHint(cancelDismissTask: false)
+            TimelineMetrics.recordTimelineTapeRightClickHintAction(
+                coordinator: self.coordinator,
+                action: "auto_dismissed",
+                trigger: "bubble_scroll_dismiss"
+            )
+        }
+    }
+
+    public func dismissTimelineTapeRightClickHint() {
+        clearTimelineTapeRightClickHint()
+        TimelineMetrics.recordTimelineTapeRightClickHintAction(
+            coordinator: coordinator,
+            action: "dismissed",
+            trigger: "bubble_scroll_dismiss"
+        )
+    }
+
+    func clearTimelineTapeRightClickHint(
+        animated: Bool = true,
+        cancelDismissTask: Bool = true
+    ) {
+        if cancelDismissTask {
+            timelineTapeRightClickHintDismissTask?.cancel()
+            timelineTapeRightClickHintDismissTask = nil
+        }
+
+        if animated {
+            withAnimation(.easeOut(duration: 0.2)) {
+                showTimelineTapeRightClickHintBanner = false
+            }
+        } else {
+            showTimelineTapeRightClickHintBanner = false
+        }
+    }
+
     // MARK: - Scroll Orientation Hint Methods
 
     /// Show the scroll orientation hint banner with auto-dismiss after 8 seconds
@@ -10811,6 +14001,117 @@ public class SimpleTimelineViewModel: ObservableObject {
             NotificationCenter.default.post(name: .openSettingsTimelineScrollOrientation, object: nil)
         }
         dismissScrollOrientationHint()
+    }
+
+    // MARK: - Controls Hidden Restore Guidance
+
+    /// Clear any controls-hidden restore guidance and ensure controls start visible on the next open.
+    public func resetControlsVisibilityForNextOpen() {
+        areControlsHidden = false
+        clearControlsHiddenRestoreGuidance(animated: false)
+    }
+
+    private func showControlsIfHidden() {
+        guard areControlsHidden else { return }
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+            areControlsHidden = false
+        }
+        clearControlsHiddenRestoreGuidance()
+    }
+
+    private func armControlsHiddenRestoreGuidance() {
+        highlightShowControlsContextMenuRow = true
+
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+            showControlsHiddenRestoreHintBanner = true
+        }
+    }
+
+    public func dismissControlsHiddenRestoreHint() {
+        withAnimation(.easeOut(duration: 0.2)) {
+            showControlsHiddenRestoreHintBanner = false
+        }
+    }
+
+    public func showPositionRecoveryHint(
+        hiddenElapsedSeconds: TimeInterval,
+        autoDismissAfter: TimeInterval = 10
+    ) {
+        guard !Self.positionRecoveryHintDismissedForSession else {
+            return
+        }
+
+        positionRecoveryHintDismissTask?.cancel()
+        positionRecoveryHintDismissTask = nil
+
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+            showPositionRecoveryHintBanner = true
+        }
+
+        TimelineMetrics.recordPositionRecoveryHintAction(
+            coordinator: coordinator,
+            action: "shown",
+            source: "cache_bust_reopen",
+            seconds: max(0, Int(hiddenElapsedSeconds.rounded(.down)))
+        )
+
+        let dismissDelayNs = Int64(max(0, autoDismissAfter) * 1_000_000_000)
+        positionRecoveryHintDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .nanoseconds(dismissDelayNs), clock: .continuous)
+            guard let self, !Task.isCancelled else { return }
+            self.positionRecoveryHintDismissTask = nil
+            self.clearPositionRecoveryHint(cancelDismissTask: false)
+            TimelineMetrics.recordPositionRecoveryHintAction(
+                coordinator: self.coordinator,
+                action: "auto_dismissed",
+                source: "cache_bust_reopen"
+            )
+        }
+    }
+
+    public func dismissPositionRecoveryHint() {
+        Self.positionRecoveryHintDismissedForSession = true
+        clearPositionRecoveryHint()
+        TimelineMetrics.recordPositionRecoveryHintAction(
+            coordinator: coordinator,
+            action: "dismissed",
+            source: "cache_bust_reopen"
+        )
+    }
+
+    private func clearControlsHiddenRestoreGuidance(animated: Bool = true) {
+        highlightShowControlsContextMenuRow = false
+
+        if animated {
+            withAnimation(.easeOut(duration: 0.2)) {
+                showControlsHiddenRestoreHintBanner = false
+            }
+        } else {
+            showControlsHiddenRestoreHintBanner = false
+        }
+    }
+
+    private func clearPositionRecoveryHintForSupersedingNavigation() {
+        guard showPositionRecoveryHintBanner else { return }
+        clearPositionRecoveryHint()
+    }
+
+    private func clearPositionRecoveryHint(
+        animated: Bool = true,
+        cancelDismissTask: Bool = true
+    ) {
+        if cancelDismissTask {
+            positionRecoveryHintDismissTask?.cancel()
+            positionRecoveryHintDismissTask = nil
+        }
+
+        if animated {
+            withAnimation(.easeOut(duration: 0.2)) {
+                showPositionRecoveryHintBanner = false
+            }
+        } else {
+            showPositionRecoveryHintBanner = false
+        }
     }
 
     // MARK: - Zoom Region Methods (Shift+Drag)
@@ -10945,6 +14246,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     ) {
         shiftDragDisplayRequestID += 1
         let requestID = shiftDragDisplayRequestID
+        cancelShiftDragDisplayDecode(reason: "ui.timeline.shift_drag_decode")
 
         if isInLiveMode {
             shiftDragDisplaySnapshot = liveScreenshot
@@ -10964,15 +14266,29 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
 
         let requestedTime = videoInfo.frameTimeCMTime
+        let directDecodeBytes = UIDirectFrameDecodeMemoryLedger.begin(
+            tag: UIDirectFrameDecodeMemoryLedger.shiftDragGeneratorTag,
+            function: "ui.timeline.direct_decode",
+            reason: "ui.timeline.shift_drag_decode",
+            videoInfo: videoInfo
+        )
 
         let asset = AVURLAsset(url: url)
         let imageGenerator = AVAssetImageGenerator(asset: asset)
+        let generatorID = ObjectIdentifier(imageGenerator)
+        shiftDragDisplayGenerator = imageGenerator
         imageGenerator.appliesPreferredTrackTransform = true
         imageGenerator.requestedTimeToleranceBefore = .zero
         imageGenerator.requestedTimeToleranceAfter = .zero
 
         imageGenerator.generateCGImagesAsynchronously(forTimes: [NSValue(time: requestedTime)]) { _, cgImage, _, _, _ in
             DispatchQueue.main.async {
+                UIDirectFrameDecodeMemoryLedger.end(
+                    tag: UIDirectFrameDecodeMemoryLedger.shiftDragGeneratorTag,
+                    reason: "ui.timeline.shift_drag_decode",
+                    bytes: directDecodeBytes
+                )
+                self.clearShiftDragDisplayGeneratorIfMatching(generatorID)
                 guard requestID == self.shiftDragDisplayRequestID else {
                     return
                 }
@@ -11027,6 +14343,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Clear all zoom region state (called after exit animation completes)
     private func clearZoomRegionState() {
+        cancelShiftDragDisplayDecode(reason: "ui.timeline.shift_drag_cleanup")
         isZoomRegionActive = false
         isZoomExitTransitioning = false
         isZoomTransitioning = false
@@ -11094,8 +14411,14 @@ public class SimpleTimelineViewModel: ObservableObject {
         let visibleStartFraction = (clippedX - node.x) / node.width
         let visibleEndFraction = (clippedRight - node.x) / node.width
 
-        let visibleStartChar = Int(visibleStartFraction * CGFloat(textLength))
-        let visibleEndChar = Int(visibleEndFraction * CGFloat(textLength))
+        let visibleStartChar = OCRTextLayoutEstimator.characterIndex(
+            in: node.text,
+            atFraction: visibleStartFraction
+        )
+        let visibleEndChar = OCRTextLayoutEstimator.characterIndex(
+            in: node.text,
+            atFraction: visibleEndFraction
+        )
 
         return (start: max(0, visibleStartChar), end: min(textLength, visibleEndChar))
     }
@@ -11122,8 +14445,10 @@ public class SimpleTimelineViewModel: ObservableObject {
                point.y >= node.y && point.y <= node.y + node.height {
                 // Point is inside this node - calculate character position
                 let relativeX = (point.x - node.x) / node.width
-                let charIndex = Int(relativeX * CGFloat(node.text.count))
-                let clampedIndex = max(0, min(node.text.count, charIndex))
+                let clampedIndex = OCRTextLayoutEstimator.characterIndex(
+                    in: node.text,
+                    atFraction: relativeX
+                )
                 return (nodeID: node.id, charIndex: clampedIndex)
             }
         }
@@ -11140,8 +14465,10 @@ public class SimpleTimelineViewModel: ObservableObject {
                 // Point is near this node - calculate character position
                 let clampedX = max(node.x, min(node.x + node.width, point.x))
                 let relativeX = (clampedX - node.x) / node.width
-                let charIndex = Int(relativeX * CGFloat(node.text.count))
-                let clampedIndex = max(0, min(node.text.count, charIndex))
+                let clampedIndex = OCRTextLayoutEstimator.characterIndex(
+                    in: node.text,
+                    atFraction: relativeX
+                )
                 return (nodeID: node.id, charIndex: clampedIndex)
             }
         }
@@ -11229,8 +14556,13 @@ public class SimpleTimelineViewModel: ObservableObject {
                 // If point is within node bounds, calculate precise character
                 if point.x >= nodeStart && point.x <= nodeEnd {
                     let relativeX = (point.x - node.x) / node.width
-                    let charIndex = Int(relativeX * CGFloat(node.text.count))
-                    return (nodeID: node.id, charIndex: max(0, min(node.text.count, charIndex)))
+                    return (
+                        nodeID: node.id,
+                        charIndex: OCRTextLayoutEstimator.characterIndex(
+                            in: node.text,
+                            atFraction: relativeX
+                        )
+                    )
                 }
             }
 
@@ -11270,8 +14602,10 @@ public class SimpleTimelineViewModel: ObservableObject {
                point.y >= node.y && point.y <= node.y + node.height {
                 // Point is inside this node - calculate character position
                 let relativeX = (point.x - node.x) / node.width
-                let charIndex = Int(relativeX * CGFloat(node.text.count))
-                let clampedIndex = max(0, min(node.text.count, charIndex))
+                let clampedIndex = OCRTextLayoutEstimator.characterIndex(
+                    in: node.text,
+                    atFraction: relativeX
+                )
                 return (nodeID: node.id, charIndex: clampedIndex)
             }
         }
@@ -11289,8 +14623,10 @@ public class SimpleTimelineViewModel: ObservableObject {
                 // Clamp the relative X to the actual node bounds
                 let clampedX = max(node.x, min(node.x + node.width, point.x))
                 let relativeX = (clampedX - node.x) / node.width
-                let charIndex = Int(relativeX * CGFloat(node.text.count))
-                let clampedIndex = max(0, min(node.text.count, charIndex))
+                let clampedIndex = OCRTextLayoutEstimator.characterIndex(
+                    in: node.text,
+                    atFraction: relativeX
+                )
                 return (nodeID: node.id, charIndex: clampedIndex)
             }
         }
@@ -11389,8 +14725,13 @@ public class SimpleTimelineViewModel: ObservableObject {
                 // If point is within node bounds, calculate precise character
                 if point.x >= nodeStart && point.x <= nodeEnd {
                     let relativeX = (point.x - node.x) / node.width
-                    let charIndex = Int(relativeX * CGFloat(node.text.count))
-                    return (nodeID: node.id, charIndex: max(0, min(node.text.count, charIndex)))
+                    return (
+                        nodeID: node.id,
+                        charIndex: OCRTextLayoutEstimator.characterIndex(
+                            in: node.text,
+                            atFraction: relativeX
+                        )
+                    )
                 }
             }
 
@@ -11656,14 +14997,55 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        showToast("Text copied", icon: "doc.on.doc.fill")
 
-        // Track text copy event with the copied text
-        // Track text copy event with the copied text
+        // Track text copy event with the copied text.
         DashboardViewModel.recordTextCopy(coordinator: coordinator, text: text)
-        
+
         // Track shift+drag text copy if this was from a manual selection
         if hasSelection {
             DashboardViewModel.recordShiftDragTextCopy(coordinator: coordinator, copiedText: text)
+        }
+    }
+
+    /// Copy all text visible within the active zoom region.
+    public func copyZoomedRegionText() {
+        guard let _ = zoomRegion, isZoomRegionActive else {
+            showToast("Text unavailable", icon: "exclamationmark.circle.fill")
+            return
+        }
+
+        let text = visibleZoomRegionText()
+        guard !text.isEmpty else {
+            showToast("Text unavailable", icon: "exclamationmark.circle.fill")
+            return
+        }
+
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        showToast("Text copied", icon: "doc.on.doc.fill")
+        DashboardViewModel.recordTextCopy(coordinator: coordinator, text: text)
+    }
+
+    /// Copy the currently displayed frame image to the clipboard.
+    public func copyCurrentFrameImageToClipboard() {
+        getCurrentFrameImage { image in
+            guard let image = image else {
+                self.showToast("Failed to copy image", icon: "exclamationmark.triangle.fill")
+                return
+            }
+
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            let didWrite = pasteboard.writeObjects([image])
+
+            guard didWrite else {
+                self.showToast("Failed to copy image", icon: "exclamationmark.triangle.fill")
+                return
+            }
+
+            self.showToast("Image copied")
+            DashboardViewModel.recordImageCopy(coordinator: self.coordinator, frameID: self.currentFrame?.id.value)
         }
     }
 
@@ -11726,6 +15108,40 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
     }
 
+    private func visibleZoomRegionText() -> String {
+        let sortedNodes = ocrNodesInZoomRegion.sorted { node1, node2 in
+            let yTolerance: CGFloat = 0.02
+            if abs(node1.y - node2.y) > yTolerance {
+                return node1.y < node2.y
+            }
+            return node1.x < node2.x
+        }
+
+        return sortedNodes.compactMap { visibleTextInZoomRegion(for: $0) }
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func visibleTextInZoomRegion(for node: OCRNodeWithText) -> String? {
+        let rawText: String
+        if let range = getVisibleCharacterRange(for: node) {
+            let clampedStart = max(0, min(range.start, node.text.count))
+            let clampedEnd = max(clampedStart, min(range.end, node.text.count))
+            guard clampedStart < clampedEnd else {
+                return nil
+            }
+
+            let startIndex = node.text.index(node.text.startIndex, offsetBy: clampedStart)
+            let endIndex = node.text.index(node.text.startIndex, offsetBy: clampedEnd)
+            rawText = String(node.text[startIndex..<endIndex])
+        } else {
+            rawText = node.text
+        }
+
+        let trimmedText = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedText.isEmpty ? nil : trimmedText
+    }
+
     /// Get the current frame as an image (handles both static images and video frames)
     private func getCurrentFrameImage(completion: @escaping (NSImage?) -> Void) {
         // Live mode uses the latest screenshot buffer, not timeline video/currentImage.
@@ -11767,8 +15183,19 @@ public class SimpleTimelineViewModel: ObservableObject {
             completion(nil)
             return
         }
+        zoomCopyRequestID &+= 1
+        let requestID = zoomCopyRequestID
+        cancelZoomCopyDecode(reason: "ui.timeline.zoom_copy_decode")
         let asset = AVURLAsset(url: url)
+        let directDecodeBytes = UIDirectFrameDecodeMemoryLedger.begin(
+            tag: UIDirectFrameDecodeMemoryLedger.zoomCopyGeneratorTag,
+            function: "ui.timeline.direct_decode",
+            reason: "ui.timeline.zoom_copy_decode",
+            videoInfo: videoInfo
+        )
         let imageGenerator = AVAssetImageGenerator(asset: asset)
+        let generatorID = ObjectIdentifier(imageGenerator)
+        zoomCopyGenerator = imageGenerator
         imageGenerator.appliesPreferredTrackTransform = true
         imageGenerator.requestedTimeToleranceBefore = .zero
         imageGenerator.requestedTimeToleranceAfter = .zero
@@ -11777,6 +15204,15 @@ public class SimpleTimelineViewModel: ObservableObject {
         let time = videoInfo.frameTimeCMTime
         imageGenerator.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { _, cgImage, _, _, _ in
             DispatchQueue.main.async {
+                UIDirectFrameDecodeMemoryLedger.end(
+                    tag: UIDirectFrameDecodeMemoryLedger.zoomCopyGeneratorTag,
+                    reason: "ui.timeline.zoom_copy_decode",
+                    bytes: directDecodeBytes
+                )
+                self.clearZoomCopyGeneratorIfMatching(generatorID)
+                guard requestID == self.zoomCopyRequestID else {
+                    return
+                }
                 if let cgImage = cgImage {
                     let nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
                     completion(nsImage)
@@ -11786,6 +15222,37 @@ public class SimpleTimelineViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    private func cancelPendingDirectDecodeGenerators(reason: String) {
+        cancelShiftDragDisplayDecode(reason: reason)
+        cancelZoomCopyDecode(reason: reason)
+    }
+
+    private func cancelShiftDragDisplayDecode(reason: String) {
+        guard let shiftDragDisplayGenerator else { return }
+        shiftDragDisplayGenerator.cancelAllCGImageGeneration()
+        self.shiftDragDisplayGenerator = nil
+        Log.debug("[Timeline-Decode] Cancelled shift-drag generator (\(reason))", category: .ui)
+    }
+
+    private func cancelZoomCopyDecode(reason: String) {
+        guard let zoomCopyGenerator else { return }
+        zoomCopyGenerator.cancelAllCGImageGeneration()
+        self.zoomCopyGenerator = nil
+        Log.debug("[Timeline-Decode] Cancelled zoom-copy generator (\(reason))", category: .ui)
+    }
+
+    private func clearShiftDragDisplayGeneratorIfMatching(_ generatorID: ObjectIdentifier) {
+        guard let shiftDragDisplayGenerator else { return }
+        guard ObjectIdentifier(shiftDragDisplayGenerator) == generatorID else { return }
+        self.shiftDragDisplayGenerator = nil
+    }
+
+    private func clearZoomCopyGeneratorIfMatching(_ generatorID: ObjectIdentifier) {
+        guard let zoomCopyGenerator else { return }
+        guard ObjectIdentifier(zoomCopyGenerator) == generatorID else { return }
+        self.zoomCopyGenerator = nil
     }
 
     /// Handle scroll delta to navigate frames
@@ -11798,6 +15265,8 @@ public class SimpleTimelineViewModel: ObservableObject {
             stopPlayback()
         }
 
+        markVisibleSessionScrubStarted(source: isTrackpad ? "trackpad-scroll" : "mouse-wheel")
+
         // Exit live mode on first scroll
         if isInLiveMode {
             exitLiveMode()
@@ -11807,7 +15276,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         guard !frames.isEmpty else { return }
 
         // Read user sensitivity setting (0.1–1.0, default 0.50)
-        let store = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let store = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let userSensitivity = store.object(forKey: "scrollSensitivity") != nil ? store.double(forKey: "scrollSensitivity") : 0.50
         let sensitivityMultiplier = CGFloat(userSensitivity / 0.50) // Normalize so 0.50 = current behavior
 
@@ -11815,7 +15284,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         if !isActivelyScrolling {
             isActivelyScrolling = true
             dismissContextMenu()
-            dismissTimelineContextMenu()
+            dismissTimelineContextMenu(reason: .scroll)
         }
 
         // Cancel previous debounce task
@@ -11879,15 +15348,13 @@ public class SimpleTimelineViewModel: ObservableObject {
             clearSearchHighlight()
         }
 
-        // Debounce: settle tape to frame center and load OCR/URL after 100ms of no scroll
+        // Debounce: settle tape to frame center and load OCR/URL after 200ms of no scroll
         scrollDebounceTask = Task {
-            try? await Task.sleep(for: .nanoseconds(Int64(100_000_000)), clock: .continuous) // 100ms
+            try? await Task.sleep(for: .nanoseconds(Int64(200_000_000)), clock: .continuous)
             if !Task.isCancelled {
                 await MainActor.run {
                     self.isActivelyScrolling = false
-                    // Now load OCR/URL data that was deferred during scrubbing
-                    self.loadURLBoundingBox()
-                    self.loadOCRNodes()
+                    self.schedulePresentationOverlayRefresh()
                 }
             }
         }
@@ -11931,15 +15398,13 @@ public class SimpleTimelineViewModel: ObservableObject {
 
                 if !Task.isCancelled {
                     self.isActivelyScrolling = false
-                    self.loadURLBoundingBox()
-                    self.loadOCRNodes()
+                    self.schedulePresentationOverlayRefresh()
                 }
             }
         } else {
             // No meaningful velocity — just re-enable deferred operations
             isActivelyScrolling = false
-            loadURLBoundingBox()
-            loadOCRNodes()
+            schedulePresentationOverlayRefresh()
         }
     }
 
@@ -11980,6 +15445,18 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Returns true only when at the last frame and no newer frames exist
     public var isAtMostRecentFrame: Bool {
         return isNearMostRecentFrame(within: 1)
+    }
+
+    /// Whether the playhead is centered on a hard timeline edge with no more frames beyond it.
+    /// This is narrower than `isAtMostRecentFrame`: it only becomes true once scrolling has
+    /// fully settled on the absolute start/end, with no residual sub-frame offset.
+    var isSettledAtAbsoluteTimelineBoundary: Bool {
+        guard !frames.isEmpty else { return false }
+        guard abs(subFrameOffset) < 0.001 else { return false }
+
+        let atAbsoluteStart = currentIndex <= 0 && !hasMoreOlder
+        let atAbsoluteEnd = currentIndex >= frames.count - 1 && !hasMoreNewer
+        return atAbsoluteStart || atAbsoluteEnd
     }
 
     /// Whether the timeline is within N frames of the most recent
@@ -12026,7 +15503,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         scrollDebounceTask = nil
         isActivelyScrolling = false
         subFrameOffset = 0
-        cancelBoundaryLoadTasks(reason: "goToNow")
+        resetBoundaryLoads(reason: "goToNow")
 
         // Clear filters without triggering reload (we'll handle that ourselves)
         if activeFilterCount > 0 {
@@ -12048,11 +15525,20 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Whether frame ID search is enabled (read from UserDefaults)
     public var enableFrameIDSearch: Bool {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         return defaults.bool(forKey: "enableFrameIDSearch")
     }
 
     // MARK: - Calendar Picker
+
+    /// Collapse the calendar picker and clear its selection state.
+    public func closeCalendarPicker() {
+        isCalendarPickerVisible = false
+        hoursWithFrames = []
+        selectedCalendarDate = nil
+        calendarKeyboardFocus = .dateGrid
+        selectedCalendarHour = nil
+    }
 
     /// Set keyboard navigation focus to the date grid.
     public func focusCalendarDateGrid() {
@@ -12130,7 +15616,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Also auto-loads hours for today if today has frames
     public func loadDatesWithFrames() async {
         do {
-            let dates = try await coordinator.getDistinctDates()
+            let dates = try await coordinator.getDistinctDates(filters: filterCriteria)
             await MainActor.run {
                 self.datesWithFrames = Set(dates)
             }
@@ -12152,7 +15638,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     /// Load hours with frames for a specific date (displays available hours in the picker)
     public func loadHoursForDate(_ date: Date) async {
         do {
-            let hours = try await coordinator.getDistinctHoursForDate(date)
+            let hours = try await coordinator.getDistinctHoursForDate(date, filters: filterCriteria)
             await MainActor.run {
                 self.selectedCalendarDate = date
                 self.hoursWithFrames = hours
@@ -12262,7 +15748,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     private func navigateToDate(_ targetDate: Date) async {
         setLoadingState(true, reason: "navigateToDate")
         clearError()
-        cancelBoundaryLoadTasks(reason: "navigateToDate")
+        resetBoundaryLoads(reason: "navigateToDate")
         cancelPendingStoppedPositionRecording()
         _ = recordCurrentPositionImmediatelyForUndo(reason: "navigateToDate.source")
 
@@ -12293,17 +15779,12 @@ public class SimpleTimelineViewModel: ObservableObject {
                 return
             }
 
-            // Clear disk frame buffer
-            let oldCacheCount = diskFrameBufferIndex.count
-            clearDiskFrameBuffer(reason: "calendar navigation")
-            if oldCacheCount > 0 {
-                Log.info("[Memory] Cleared disk frame buffer on calendar navigation (\(oldCacheCount) frames removed)", category: .ui)
-            }
-
-            frames = framesWithVideoInfo.map { TimelineFrame(frameWithVideoInfo: $0) }
-
-            updateWindowBoundaries()
-            resetBoundaryStateForReloadWindow()
+            applyNavigationFrameWindow(
+                framesWithVideoInfo,
+                clearDiskBufferReason: "calendar navigation",
+                memoryLogContext: "calendar navigation"
+            )
+            clearPositionRecoveryHintForSupersedingNavigation()
 
             let closestIndex = findClosestFrameIndex(to: targetDate)
             currentIndex = closestIndex
@@ -12322,6 +15803,7 @@ public class SimpleTimelineViewModel: ObservableObject {
     public func searchForDate(_ searchText: String, source: String = "timeline_date_search") async {
         let trimmedSearchText = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedSearchText.isEmpty else { return }
+        let normalizedPlayheadDaySearchText = normalizedPlayheadDayReferenceInput(trimmedSearchText)
         let numericFrameID = Int64(trimmedSearchText)
         let qualifiesForFrameIDSearch = numericFrameID.map { $0 >= Self.minimumFrameIDSearchValue } ?? false
         var frameIDLookupAttempted = false
@@ -12337,7 +15819,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         setLoadingState(true, reason: "searchForDate")
         clearError()
-        cancelBoundaryLoadTasks(reason: "searchForDate")
+        resetBoundaryLoads(reason: "searchForDate")
         dateJumpTraceID += 1
         let jumpTraceID = dateJumpTraceID
         cancelPendingStoppedPositionRecording()
@@ -12373,10 +15855,12 @@ public class SimpleTimelineViewModel: ObservableObject {
             // Parse natural language date.
             // "X minutes/hours earlier|later" is interpreted relative to the current playhead timestamp.
             let targetDate: Date
-            if let playheadRelativeDate = parsePlayheadRelativeDateIfNeeded(searchText) {
+            if let playheadRelativeDate = parsePlayheadRelativeDateIfNeeded(normalizedPlayheadDaySearchText) {
                 targetDate = playheadRelativeDate
+            } else if let playheadDayReferenceDate = parsePlayheadDayReferenceIfNeeded(trimmedSearchText) {
+                targetDate = playheadDayReferenceDate
             } else {
-                guard let parsedDate = parseNaturalLanguageDate(trimmedSearchText) else {
+                guard let parsedDate = parseNaturalLanguageDate(normalizedPlayheadDaySearchText) else {
                     let parseFailedReason: String
                     let outcome: String
                     if frameIDLookupAttempted, let frameID = numericFrameID {
@@ -12404,7 +15888,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
             let anchoredTargetDate = try await resolveDateSearchAnchorDate(
                 parsedDate: targetDate,
-                input: trimmedSearchText
+                input: normalizedPlayheadDaySearchText
             )
 
             // Load frames around the target date (±10 minutes window)
@@ -12412,8 +15896,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             let startDate = calendar.date(byAdding: .minute, value: -10, to: anchoredTargetDate) ?? anchoredTargetDate
             let endDate = calendar.date(byAdding: .minute, value: 10, to: anchoredTargetDate) ?? anchoredTargetDate
 
-            // Fetch all frames in the 20-minute window
-            // Uses optimized query that JOINs on video table - no N+1 queries!
+            // Fetch all timeline payloads in the 20-minute window.
             // Always pass filterCriteria to ensure hidden filter is applied (default: .hide)
             let framesWithVideoInfo = try await fetchFramesWithVideoInfoLogged(
                 from: startDate,
@@ -12437,19 +15920,12 @@ public class SimpleTimelineViewModel: ObservableObject {
                 return
             }
 
-            // Clear disk frame buffer since we're jumping to a new time window
-            let oldCacheCount = diskFrameBufferIndex.count
-            clearDiskFrameBuffer(reason: "date search")
-            if oldCacheCount > 0 {
-                Log.info("[Memory] Cleared disk frame buffer on date search (\(oldCacheCount) frames removed)", category: .ui)
-            }
-
-            // Convert to TimelineFrame - video info is already included from the JOIN
-            frames = framesWithVideoInfo.map { TimelineFrame(frameWithVideoInfo: $0) }
-
-            // Reset infinite scroll state for new window
-            updateWindowBoundaries()
-            resetBoundaryStateForReloadWindow()
+            applyNavigationFrameWindow(
+                framesWithVideoInfo,
+                clearDiskBufferReason: "date search",
+                memoryLogContext: "date search"
+            )
+            clearPositionRecoveryHintForSupersedingNavigation()
 
             // Find the frame closest to the target date in our centered set
             let closestIndex = findClosestFrameIndex(to: anchoredTargetDate)
@@ -12497,20 +15973,37 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
     }
 
+    /// Search for a frame by its ID and navigate to it.
+    /// Returns true if frame was found and navigation succeeded.
+    public func navigateToFrameID(
+        _ frameID: Int64,
+        source: FrameSource? = nil,
+        includeHiddenSegments: Bool = false,
+        showFailureUI: Bool = true
+    ) async -> Bool {
+        await searchForFrameID(
+            frameID,
+            source: source,
+            includeHiddenSegments: includeHiddenSegments,
+            showFailureUI: showFailureUI
+        )
+    }
+
     /// Search for a frame by its ID and navigate to it
     /// Returns true if frame was found and navigation succeeded
     private func searchForFrameID(
         _ frameID: Int64,
+        source: FrameSource? = nil,
         includeHiddenSegments: Bool = false,
         showFailureUI: Bool = true
     ) async -> Bool {
-        cancelBoundaryLoadTasks(reason: "searchForFrameID")
+        resetBoundaryLoads(reason: "searchForFrameID")
         cancelPendingStoppedPositionRecording()
         _ = recordCurrentPositionImmediatelyForUndo(reason: "searchForFrameID.source")
 
         do {
             // Try to get the frame by ID
-            guard let frameWithVideo = try await fetchFrameWithVideoInfoByIDForLookup(id: FrameID(value: frameID)) else {
+            guard let frameWithVideo = try await fetchFrameWithVideoInfoByIDForLookup(id: FrameID(value: frameID), source: source) else {
                 if showFailureUI {
                     error = "Frame #\(frameID) not found"
                     setLoadingState(false, reason: "searchForFrameID.notFound")
@@ -12521,54 +16014,26 @@ public class SimpleTimelineViewModel: ObservableObject {
             let targetFrame = frameWithVideo.frame
             let targetDate = targetFrame.timestamp
 
-            // Load frames around the target frame's timestamp (±10 minutes window)
-            let calendar = Calendar.current
-            let startDate = calendar.date(byAdding: .minute, value: -10, to: targetDate) ?? targetDate
-            let endDate = calendar.date(byAdding: .minute, value: 10, to: targetDate) ?? targetDate
-
             // Fetch all frames in the window.
             // Linked-comment jumps intentionally ignore hidden filtering so anchored frames remain reachable.
             var jumpFilters = filterCriteria
+            if let source { jumpFilters.selectedSources = [source] }
             if includeHiddenSegments {
                 jumpFilters.hiddenFilter = .showAll
             }
-            let framesWithVideoInfo = try await fetchFramesWithVideoInfoLogged(
-                from: startDate,
-                to: endDate,
-                limit: 1000,
+            guard try await loadNavigationWindowAndNavigate(
+                to: targetFrame.id,
+                targetDate: targetDate,
                 filters: jumpFilters,
-                reason: "searchForFrameID"
-            )
-
-            guard !framesWithVideoInfo.isEmpty else {
+                reason: "searchForFrameID",
+                clearDiskBufferReason: "frame ID search",
+                memoryLogContext: "frame ID search"
+            ) != nil else {
                 if showFailureUI {
                     showErrorWithAutoDismiss("No frames found around frame #\(frameID)")
                     setLoadingState(false, reason: "searchForFrameID.noFramesInWindow")
                 }
                 return false
-            }
-
-            // Clear disk frame buffer since we're jumping to a new time window
-            let oldCacheCount = diskFrameBufferIndex.count
-            clearDiskFrameBuffer(reason: "frame ID search")
-            if oldCacheCount > 0 {
-                Log.info("[Memory] Cleared disk frame buffer on frame ID search (\(oldCacheCount) frames removed)", category: .ui)
-            }
-
-            // Convert to TimelineFrame
-            frames = framesWithVideoInfo.map { TimelineFrame(frameWithVideoInfo: $0) }
-
-            // Reset infinite scroll state for new window
-            updateWindowBoundaries()
-            resetBoundaryStateForReloadWindow()
-
-            // Find the exact frame by ID in our loaded frames
-            if let exactIndex = frames.firstIndex(where: { $0.frame.id.value == frameID }) {
-                currentIndex = exactIndex
-            } else {
-                // Fallback to closest by timestamp
-                let closestIndex = findClosestFrameIndex(to: targetDate)
-                currentIndex = closestIndex
             }
             _ = recordCurrentPositionImmediatelyForUndo(reason: "searchForFrameID.destination")
 
@@ -12603,13 +16068,13 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
     }
 
-    private func fetchFrameWithVideoInfoByIDForLookup(id: FrameID) async throws -> FrameWithVideoInfo? {
+    private func fetchFrameWithVideoInfoByIDForLookup(id: FrameID, source: FrameSource? = nil) async throws -> FrameWithVideoInfo? {
 #if DEBUG
-        if let override = test_frameLookupHooks.getFrameWithVideoInfoByID {
+        if source == nil, let override = test_frameLookupHooks.getFrameWithVideoInfoByID {
             return try await override(id)
         }
 #endif
-        return try await coordinator.getFrameWithVideoInfoByID(id: id)
+        return try await coordinator.getFrameWithVideoInfoByID(id: id, source: source)
     }
 
     /// Parse relative offsets like "3 hours later" / "10 minutes earlier" / "1 hour before"
@@ -12620,16 +16085,17 @@ public class SimpleTimelineViewModel: ObservableObject {
         let normalized = text
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+        let normalizedRelativeInput = normalizeRelativeDateShorthand(normalized)
 
         let baseTimestamp: Date
         if let currentTimestamp {
             baseTimestamp = currentTimestamp
         } else {
             baseTimestamp = Date()
-            Log.warning("[DateSearch] Relative '\(normalized)' had no playhead timestamp; falling back to now", category: .ui)
+            Log.warning("[DateSearch] Relative '\(normalizedRelativeInput)' had no playhead timestamp; falling back to now", category: .ui)
         }
 
-        guard let resolvedDate = parsePlayheadRelativeDate(normalized, relativeTo: baseTimestamp) else {
+        guard let resolvedDate = parsePlayheadRelativeDate(normalizedRelativeInput, relativeTo: baseTimestamp) else {
             return nil
         }
 
@@ -12657,7 +16123,49 @@ public class SimpleTimelineViewModel: ObservableObject {
         )
     }
 
+    private func parsePlayheadDayReferenceIfNeeded(_ text: String) -> Date? {
+        guard hasPlayheadDayReference(text) else {
+            return nil
+        }
+
+        let normalizedInput = normalizedPlayheadDayReferenceInput(text)
+        let baseTimestamp: Date
+        if let currentTimestamp {
+            baseTimestamp = currentTimestamp
+        } else {
+            baseTimestamp = Date()
+            Log.warning("[DateSearch] Same-day reference '\(normalizedInput)' had no playhead timestamp; falling back to now", category: .ui)
+        }
+
+        let calendar = Calendar.current
+        if normalizedInput == "today" ||
+            normalizedInput.range(of: #"^start of (?:the )?today$"#, options: .regularExpression) != nil {
+            return calendar.startOfDay(for: baseTimestamp)
+        }
+
+        let strippedTodayInput = normalizedInput
+            .replacingOccurrences(of: #"\btoday\b"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\b(?:at|on)\b"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if strippedTodayInput.isEmpty {
+            return calendar.startOfDay(for: baseTimestamp)
+        }
+
+        if let timeOnlyDate = parseTimeOnly(strippedTodayInput, relativeTo: baseTimestamp) {
+            return timeOnlyDate
+        }
+
+        if let parsedStrippedInput = parseNaturalLanguageDate(strippedTodayInput, now: baseTimestamp) {
+            return parsedStrippedInput
+        }
+
+        return parseNaturalLanguageDate(normalizedInput, now: baseTimestamp)
+    }
+
     private func parsePlayheadRelativeOffset(_ normalizedText: String) -> PlayheadRelativeOffset? {
+        let normalizedInput = normalizeRelativeDateShorthand(normalizedText)
         guard let regex = try? NSRegularExpression(
             pattern: #"^\s*(\d+)\s*(minute|minutes|min|mins|hour|hours|hr|hrs|h|day|days|week|weeks|wk|wks|month|months|mo|mos|year|years|yr|yrs)\s*(earlier|later|before|after)\s*$"#,
             options: [.caseInsensitive]
@@ -12665,18 +16173,18 @@ public class SimpleTimelineViewModel: ObservableObject {
             return nil
         }
 
-        let range = NSRange(normalizedText.startIndex..., in: normalizedText)
-        guard let match = regex.firstMatch(in: normalizedText, options: [], range: range),
-              let amountRange = Range(match.range(at: 1), in: normalizedText),
-              let unitRange = Range(match.range(at: 2), in: normalizedText),
-              let directionRange = Range(match.range(at: 3), in: normalizedText),
-              let amount = Int(normalizedText[amountRange]),
+        let range = NSRange(normalizedInput.startIndex..., in: normalizedInput)
+        guard let match = regex.firstMatch(in: normalizedInput, options: [], range: range),
+              let amountRange = Range(match.range(at: 1), in: normalizedInput),
+              let unitRange = Range(match.range(at: 2), in: normalizedInput),
+              let directionRange = Range(match.range(at: 3), in: normalizedInput),
+              let amount = Int(normalizedInput[amountRange]),
               amount > 0 else {
             return nil
         }
 
-        let unitToken = String(normalizedText[unitRange])
-        let directionToken = String(normalizedText[directionRange])
+        let unitToken = String(normalizedInput[unitRange])
+        let directionToken = String(normalizedInput[directionRange])
 
         let direction: PlayheadRelativeDirection
         switch directionToken {
@@ -12723,57 +16231,83 @@ public class SimpleTimelineViewModel: ObservableObject {
     private func parseNaturalLanguageDate(_ text: String, now: Date = Date()) -> Date? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let calendar = Calendar.current
-        let normalizedInput = trimmed.lowercased()
-        let collapsedInput = normalizedInput.replacingOccurrences(
+        let lowercasedInput = trimmed.lowercased()
+        let collapsedInput = lowercasedInput.replacingOccurrences(
             of: #"\s+"#,
             with: " ",
             options: .regularExpression
         )
-        let normalizedWithCompactTimes = normalizeCompactTimeFormat(collapsedInput)
+        let normalizedRelativeInput = normalizeRelativeDateShorthand(collapsedInput)
+        let normalizedWithCompactTimes = normalizeCompactTimeFormat(normalizedRelativeInput)
 
-        if collapsedInput.range(of: #"^start of (the )?day$"#, options: .regularExpression) != nil {
+        if normalizedRelativeInput.range(of: #"^start of (the )?day$"#, options: .regularExpression) != nil {
             return calendar.startOfDay(for: now)
         }
 
         func finalizeParsedDate(_ parsedDate: Date) -> Date {
             let anchorMode = inferDateSearchAnchorMode(for: normalizedWithCompactTimes)
-            let dateForYearAdjustment: Date
-
-            // For date-only input ("Feb 23"), normalize to start-of-day before
-            // yearless-future coercion so "today" isn't treated as future.
-            if anchorMode == .firstFrameInDay {
-                dateForYearAdjustment = calendar.startOfDay(for: parsedDate)
-            } else {
-                dateForYearAdjustment = parsedDate
-            }
+            let dateForYearAdjustment = normalizedAnchorDate(parsedDate, mode: anchorMode, calendar: calendar)
 
             var normalized = adjustYearlessAbsoluteFutureDateToRecentPastIfNeeded(
                 dateForYearAdjustment,
-                input: normalizedInput,
+                input: normalizedRelativeInput,
                 now: now,
                 calendar: calendar
             )
             normalized = adjustTimeOnlyFutureDateToRecentPastIfNeeded(
                 normalized,
-                input: normalizedInput,
+                input: normalizedRelativeInput,
                 now: now,
                 calendar: calendar
             )
-            if anchorMode == .firstFrameInDay {
-                return calendar.startOfDay(for: normalized)
-            }
-            return normalized
+            return normalizedAnchorDate(normalized, mode: anchorMode, calendar: calendar)
+        }
+
+        // Bias bare compact numeric input like "2024" toward 20:24 before
+        // standalone year parsing can claim it.
+        if let timeOnlyDate = parseTimeOnly(normalizedRelativeInput, relativeTo: now) {
+            return finalizeParsedDate(timeOnlyDate)
+        }
+
+        if let dateWithLeadingTime = parseDateWithLeadingTimeComponent(
+            normalizedWithCompactTimes,
+            now: now,
+            calendar: calendar
+        ) {
+            return finalizeParsedDate(dateWithLeadingTime)
+        }
+
+        if let standaloneMonthDate = parseStandaloneMonthReference(
+            normalizedRelativeInput,
+            now: now,
+            calendar: calendar
+        ) {
+            return finalizeParsedDate(standaloneMonthDate)
+        }
+
+        if let standaloneYearDate = parseStandaloneYearReference(
+            normalizedRelativeInput,
+            now: now,
+            calendar: calendar
+        ) {
+            return finalizeParsedDate(standaloneYearDate)
         }
 
         // === PRIMARY: SwiftyChrono NLP Parser ===
         // Try SwiftyChrono first for comprehensive natural language parsing
         // Handles: "next Friday", "3 days from now", "last Monday", "in 2 weeks", etc.
         let chrono = Chrono()
-        let chronoInputs = normalizedWithCompactTimes == collapsedInput
+        let chronoInputs = normalizedWithCompactTimes == trimmed
             ? [trimmed]
             : [normalizedWithCompactTimes, trimmed]
         for chronoInput in chronoInputs {
-            if let result = chrono.parse(text: chronoInput, refDate: now, opt: [:]).first?.start.date {
+            // SwiftyChrono understands "in N units"; otherwise "N units from now" can match only "now".
+            let normalizedChronoInput = chronoInput.replacingOccurrences(
+                of: #"^(\d+\s+(?:seconds?|min(?:ute)?s?|hours?|days?|weeks?|months?|years?))\s+from\s+now\b"#,
+                with: "in $1",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            if let result = chrono.parse(text: normalizedChronoInput, refDate: now, opt: [:]).first?.start.date {
                 let normalized = finalizeParsedDate(result)
                 return normalized
             }
@@ -12782,15 +16316,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         // === FALLBACK: Time-only and absolute date parsing ===
         // SwiftyChrono handles all relative dates (X days/weeks/months/years ago, yesterday, etc.)
         // We only need fallback for compact time formats and explicit date strings
-        let trimmedLower = normalizedInput
-
-        // === TIME-ONLY INPUT ===
-
-        // Try parsing time-only input (assumes "today" if just time is given)
-        // Handles: "938pm", "9:38pm", "938 pm", "9:38 pm", "938", "9:38", "21:38"
-        if let timeOnlyDate = parseTimeOnly(trimmedLower, relativeTo: now) {
-            return finalizeParsedDate(timeOnlyDate)
-        }
+        let trimmedLower = normalizedRelativeInput
 
         // Normalize compact time formats before passing to NSDataDetector.
         // Examples:
@@ -12821,6 +16347,8 @@ public class SimpleTimelineViewModel: ObservableObject {
             "MM/dd h:mm a",           // "12/16 6:05 PM"
             "yyyy-MM-dd HH:mm",       // "2024-12-16 18:05"
             "yyyy-MM-dd'T'HH:mm:ss",  // ISO 8601
+            "MMM yyyy",               // "Jul 2025"
+            "MMMM yyyy",              // "July 2025"
             "MMM d",                  // "Dec 16" (assumes current year, noon)
             "MMMM d",                 // "December 16"
         ]
@@ -12893,6 +16421,8 @@ public class SimpleTimelineViewModel: ObservableObject {
         case firstFrameInMinute
         case firstFrameInHour
         case firstFrameInDay
+        case firstFrameInMonth
+        case firstFrameInYear
     }
 
     private enum PlayheadRelativeDirection {
@@ -13019,8 +16549,8 @@ public class SimpleTimelineViewModel: ObservableObject {
         return anchoredTimestamp
     }
 
-    /// "X hour/day/month before|earlier", "X hour/day/month later|after", and "X hours ago"
-    /// should anchor to the edge frame of the full relative window, not an exact timestamp.
+    /// Relative before/after and ago expressions should anchor to the edge frame of the
+    /// full relative window, not an exact timestamp.
     private func relativeLookbackRangeIfNeeded(parsedDate: Date, input: String) -> RelativeLookbackRange? {
         if let range = playheadLookbackRangeIfNeeded(parsedDate: parsedDate, input: input) {
             return range
@@ -13084,29 +16614,24 @@ public class SimpleTimelineViewModel: ObservableObject {
             return nil
         }
 
-        switch offset.unit {
-        case .hour:
-            break
-        case .minute, .day, .week, .month, .year:
-            return nil
-        }
-
-        guard let endTimestamp = dateByApplyingPlayheadRelativeOffset(
+        let lookbackEnd = Date()
+        guard let lookbackStart = dateByApplyingPlayheadRelativeOffset(
             amount: offset.amount,
             unit: offset.unit,
-            directionSign: 1,
-            to: parsedDate
+            directionSign: -1,
+            to: lookbackEnd
         ) else {
             return nil
         }
 
-        if parsedDate <= endTimestamp {
-            return RelativeLookbackRange(start: parsedDate, end: endTimestamp, anchorEdge: .first)
+        if lookbackStart <= lookbackEnd {
+            return RelativeLookbackRange(start: lookbackStart, end: lookbackEnd, anchorEdge: .first)
         }
-        return RelativeLookbackRange(start: endTimestamp, end: parsedDate, anchorEdge: .first)
+        return RelativeLookbackRange(start: lookbackEnd, end: lookbackStart, anchorEdge: .first)
     }
 
     private func parseAgoRelativeOffset(_ normalizedText: String) -> PlayheadRelativeOffset? {
+        let normalizedInput = normalizeRelativeDateShorthand(normalizedText)
         guard let regex = try? NSRegularExpression(
             pattern: #"^\s*(\d+)\s*(minute|minutes|min|mins|hour|hours|hr|hrs|h|day|days|week|weeks|wk|wks|month|months|mo|mos|year|years|yr|yrs)\s+ago\s*$"#,
             options: [.caseInsensitive]
@@ -13114,16 +16639,16 @@ public class SimpleTimelineViewModel: ObservableObject {
             return nil
         }
 
-        let range = NSRange(normalizedText.startIndex..., in: normalizedText)
-        guard let match = regex.firstMatch(in: normalizedText, options: [], range: range),
-              let amountRange = Range(match.range(at: 1), in: normalizedText),
-              let unitRange = Range(match.range(at: 2), in: normalizedText),
-              let amount = Int(normalizedText[amountRange]),
+        let range = NSRange(normalizedInput.startIndex..., in: normalizedInput)
+        guard let match = regex.firstMatch(in: normalizedInput, options: [], range: range),
+              let amountRange = Range(match.range(at: 1), in: normalizedInput),
+              let unitRange = Range(match.range(at: 2), in: normalizedInput),
+              let amount = Int(normalizedInput[amountRange]),
               amount > 0 else {
             return nil
         }
 
-        let unitToken = String(normalizedText[unitRange])
+        let unitToken = String(normalizedInput[unitRange])
         guard let unit = PlayheadRelativeUnit(token: unitToken) else {
             return nil
         }
@@ -13131,45 +16656,155 @@ public class SimpleTimelineViewModel: ObservableObject {
         return PlayheadRelativeOffset(amount: amount, unit: unit, direction: .backward)
     }
 
+    private func parseStandaloneMonthReference(
+        _ normalizedText: String,
+        now: Date,
+        calendar: Calendar
+    ) -> Date? {
+        guard let currentMonthStart = calendar.dateInterval(of: .month, for: now)?.start else {
+            return nil
+        }
+
+        switch normalizedText {
+        case "last month":
+            return calendar.date(byAdding: .month, value: -1, to: currentMonthStart)
+        case "this month":
+            return currentMonthStart
+        case "next month":
+            return calendar.date(byAdding: .month, value: 1, to: currentMonthStart)
+        default:
+            return nil
+        }
+    }
+
+    private func parseStandaloneYearReference(
+        _ normalizedText: String,
+        now: Date,
+        calendar: Calendar
+    ) -> Date? {
+        if let explicitYear = parseExplicitStandaloneYear(normalizedText, calendar: calendar) {
+            return explicitYear
+        }
+
+        guard let currentYearStart = calendar.dateInterval(of: .year, for: now)?.start else {
+            return nil
+        }
+
+        switch normalizedText {
+        case "last year":
+            return calendar.date(byAdding: .year, value: -1, to: currentYearStart)
+        case "this year":
+            return currentYearStart
+        case "next year":
+            return calendar.date(byAdding: .year, value: 1, to: currentYearStart)
+        default:
+            return nil
+        }
+    }
+
+    private func parseExplicitStandaloneYear(_ normalizedText: String, calendar: Calendar) -> Date? {
+        guard normalizedText.range(of: #"^(?:19|20|21)\d{2}$"#, options: .regularExpression) != nil,
+              let year = Int(normalizedText) else {
+            return nil
+        }
+
+        var components = DateComponents()
+        components.calendar = calendar
+        components.timeZone = .current
+        components.year = year
+        components.month = 1
+        components.day = 1
+        components.hour = 0
+        components.minute = 0
+        components.second = 0
+        return calendar.date(from: components)
+    }
+
+    private func isStandaloneMonthBucketInput(_ normalizedText: String) -> Bool {
+        normalizedText.range(
+            of: #"^(?:last|this|next)\s+month$"#,
+            options: .regularExpression
+        ) != nil
+    }
+
+    private func isStandaloneYearBucketInput(_ normalizedText: String) -> Bool {
+        return normalizedText.range(
+            of: #"^(?:last|this|next)\s+year$"#,
+            options: .regularExpression
+        ) != nil
+    }
+
     private func inferDateSearchAnchorMode(for input: String) -> DateSearchAnchorMode {
         let normalized = input
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        let normalizedWithCompactTimes = normalizeCompactTimeFormat(normalized)
+        let normalizedRelativeInput = normalizeRelativeDateShorthand(normalized)
+        let normalizedWithCompactTimes = normalizeCompactTimeFormat(normalizedRelativeInput)
 
-        if normalized.range(
+        if isStandaloneMonthBucketInput(normalizedRelativeInput) {
+            return .firstFrameInMonth
+        }
+
+        if isStandaloneYearBucketInput(normalizedRelativeInput) {
+            return .firstFrameInYear
+        }
+
+        if normalizedRelativeInput.range(
+            of: #"^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s+\d{4})?$"#,
+            options: .regularExpression
+        ) != nil {
+            return .firstFrameInMonth
+        }
+
+        if normalizedRelativeInput.range(
             of: #"\b\d+\s*(minute|minutes|min|mins)\s+ago\b"#,
             options: .regularExpression
         ) != nil {
             return .firstFrameInMinute
         }
 
-        if normalized.range(
+        if normalizedRelativeInput.range(
             of: #"\b\d+\s*(hour|hours|hr|hrs|h)\s+ago\b"#,
             options: .regularExpression
         ) != nil {
             return .firstFrameInHour
         }
 
-        let hasCalendarDateToken = normalized.range(
-            of: #"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b"#,
+        let hasAbsoluteCalendarDateToken = normalizedRelativeInput.range(
+            of: #"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:(?:,\s*|\s+)\d{4})?\b|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b|\b\d{4}-\d{1,2}-\d{1,2}\b"#,
             options: .regularExpression
         ) != nil
-        let hasDayLevelNaturalLanguageToken = normalized.range(
+        let hasCalendarDateToken = normalizedRelativeInput.range(
+            of: #"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b|\b\d{4}-\d{1,2}-\d{1,2}\b"#,
+            options: .regularExpression
+        ) != nil
+        let hasDayLevelNaturalLanguageToken = normalizedRelativeInput.range(
             of: #"\b(?:today|tomorrow|yesterday|(?:next|last|this)\s+(?:mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b"#,
             options: .regularExpression
         ) != nil
-        let hasDayLevelRelativeOffsetToken = normalized.range(
+        let hasDayLevelRelativeOffsetToken = normalizedRelativeInput.range(
             of: #"\b(?:in\s+\d+\s*(?:day|days|week|weeks|wk|wks|month|months|mo|mos|year|years|yr|yrs)|\d+\s*(?:day|days|week|weeks|wk|wks|month|months|mo|mos|year|years|yr|yrs)\s*(?:ago|from now))\b"#,
             options: .regularExpression
         ) != nil
         let hasDateLikeToken = hasCalendarDateToken
             || hasDayLevelNaturalLanguageToken
             || hasDayLevelRelativeOffsetToken
-        let hasExplicitTime = normalizedWithCompactTimes.range(
-            of: #"\b\d{1,2}:\d{2}\b|\b\d{1,2}\s*(am|pm)\b|\b\d{3,4}\s*(am|pm)\b|\bnoon\b|\bmidnight\b"#,
+        let hasMinutePrecisionTime = normalizedWithCompactTimes.range(
+            of: #"\b\d{1,2}:\d{2}\s*(?:am|pm|a|p)?\b"#,
             options: .regularExpression
         ) != nil
+        let hasHourPrecisionTime = normalizedWithCompactTimes.range(
+            of: #"\b\d{1,2}\s*(?:am|pm|a|p)\b|\bnoon\b|\bmidnight\b"#,
+            options: .regularExpression
+        ) != nil
+        let hasExplicitTime = hasMinutePrecisionTime || hasHourPrecisionTime
+
+        // Absolute calendar dates with a soft hour reference like "Apr 16 9pm"
+        // should land on the first frame in that hour. Minute-precision inputs
+        // like "Apr 16 9:00pm" stay exact.
+        if hasAbsoluteCalendarDateToken && hasHourPrecisionTime && !hasMinutePrecisionTime {
+            return .firstFrameInHour
+        }
 
         if hasDateLikeToken && !hasExplicitTime {
             return .firstFrameInDay
@@ -13191,12 +16826,33 @@ public class SimpleTimelineViewModel: ObservableObject {
             interval = calendar.dateInterval(of: .hour, for: date)
         case .firstFrameInDay:
             interval = calendar.dateInterval(of: .day, for: date)
+        case .firstFrameInMonth:
+            interval = calendar.dateInterval(of: .month, for: date)
+        case .firstFrameInYear:
+            interval = calendar.dateInterval(of: .year, for: date)
         }
 
         guard let interval else { return nil }
         let inclusiveEnd = interval.end.addingTimeInterval(-Self.boundedLoadBoundaryEpsilonSeconds)
         guard inclusiveEnd >= interval.start else { return nil }
         return (start: interval.start, end: inclusiveEnd)
+    }
+
+    private func normalizedAnchorDate(
+        _ date: Date,
+        mode: DateSearchAnchorMode,
+        calendar: Calendar
+    ) -> Date {
+        switch mode {
+        case .firstFrameInDay:
+            return calendar.startOfDay(for: date)
+        case .firstFrameInMonth:
+            return calendar.dateInterval(of: .month, for: date)?.start ?? date
+        case .firstFrameInYear:
+            return calendar.dateInterval(of: .year, for: date)?.start ?? date
+        case .exact, .firstFrameInMinute, .firstFrameInHour:
+            return date
+        }
     }
 
     /// Yearless absolute inputs (e.g. "dec 18 2pm") should prefer recent history for timeline jumps.
@@ -13239,8 +16895,10 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     private func shouldCoerceYearlessAbsoluteDateToPast(_ input: String) -> Bool {
+        // Classify years after compact times such as "1417" have become "14:17".
+        let normalizedInput = normalizeCompactTimeFormat(normalizeRelativeDateShorthand(input))
         // Keep relative expressions as-is (tomorrow/next/last/etc).
-        if input.range(
+        if normalizedInput.range(
             of: #"\b(today|tomorrow|yesterday|next|last|ago|this|now|tonight)\b|from now"#,
             options: .regularExpression
         ) != nil {
@@ -13248,7 +16906,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
 
         // Only coerce yearless month/day style inputs.
-        let hasMonthDay = input.range(
+        let hasMonthDay = normalizedInput.range(
             of: #"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|\b\d{1,2}[/-]\d{1,2}\b"#,
             options: .regularExpression
         ) != nil
@@ -13256,7 +16914,7 @@ public class SimpleTimelineViewModel: ObservableObject {
         guard hasMonthDay else { return false }
 
         // If user explicitly gave a year, respect it.
-        if input.range(
+        if normalizedInput.range(
             of: #"\b\d{4}\b|\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b|\b\d{2,4}[/-]\d{1,2}[/-]\d{1,2}\b"#,
             options: .regularExpression
         ) != nil {
@@ -13267,8 +16925,9 @@ public class SimpleTimelineViewModel: ObservableObject {
     }
 
     private func shouldCoerceTimeOnlyDateToPast(_ input: String) -> Bool {
+        let normalizedInput = normalizeRelativeDateShorthand(input)
         // Keep explicit relative expressions as-is (tomorrow/next/in 2 hours/etc).
-        if input.range(
+        if normalizedInput.range(
             of: #"\b(today|tomorrow|yesterday|next|last|ago|this|now|tonight|earlier|later|before|after)\b|from now|\bin\s+\d+"#,
             options: .regularExpression
         ) != nil {
@@ -13276,14 +16935,14 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
 
         // If the input includes any explicit calendar date token, this is not a time-only query.
-        if input.range(
+        if normalizedInput.range(
             of: #"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b|\b\d{4}-\d{1,2}-\d{1,2}\b"#,
             options: .regularExpression
         ) != nil {
             return false
         }
 
-        let normalized = input
+        let normalized = normalizedInput
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: #"^\s*at\s+"#, with: "", options: .regularExpression)
 
@@ -13291,6 +16950,149 @@ public class SimpleTimelineViewModel: ObservableObject {
             of: #"^(?:\d{1,2}(?::\d{2})?\s*(?:am|pm|a|p)?|\d{3,4}\s*(?:am|pm|a|p)?|noon|midnight)$"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil
+    }
+
+    private func hasPlayheadDayReference(_ text: String) -> Bool {
+        text.range(
+            of: #"\b(?:same|that)[-\s]+day\b"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
+    private func normalizedPlayheadDayReferenceInput(_ text: String) -> String {
+        let collapsedInput = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+
+        guard hasPlayheadDayReference(collapsedInput) else {
+            return collapsedInput
+        }
+
+        return collapsedInput
+            .replacingOccurrences(
+                of: #"\b(?:same|that)[-\s]+day\b"#,
+                with: "today",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func normalizeRelativeDateShorthand(_ text: String) -> String {
+        var normalized = text
+
+        normalized = rewriteRelativeDateShorthand(
+            in: normalized,
+            pattern: #"(?<!\w)(\d+)\s*(minute|minutes|min|mins|m|hour|hours|hr|hrs|h|day|days|d|week|weeks|wk|wks|w|month|months|mo|mos|year|years|yr|yrs|y)\.?\s*(ago|before|later|earlier|after)\b"#
+        ) { amountToken, unitToken, directionToken in
+            guard
+                let amount = Int(amountToken),
+                amount > 0,
+                let unit = canonicalRelativeDateUnit(token: unitToken, amount: amount)
+            else {
+                return nil
+            }
+
+            return "\(amount) \(unit) \(directionToken)"
+        }
+
+        normalized = rewriteRelativeDateShorthand(
+            in: normalized,
+            pattern: #"(?<!\w)(\d+)\s*(minute|minutes|min|mins|m|hour|hours|hr|hrs|h|day|days|d|week|weeks|wk|wks|w|month|months|mo|mos|year|years|yr|yrs|y)(af|a|b|e|l)\b"#
+        ) { amountToken, unitToken, directionToken in
+            guard
+                let amount = Int(amountToken),
+                amount > 0,
+                let unit = canonicalRelativeDateUnit(token: unitToken, amount: amount),
+                let direction = canonicalRelativeDateCompactDirection(token: directionToken)
+            else {
+                return nil
+            }
+
+            return "\(amount) \(unit) \(direction)"
+        }
+
+        return normalized
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func rewriteRelativeDateShorthand(
+        in text: String,
+        pattern: String,
+        transform: (_ amount: String, _ unit: String, _ direction: String) -> String?
+    ) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return text
+        }
+
+        let searchRange = NSRange(text.startIndex..., in: text)
+        let matches = regex.matches(in: text, options: [], range: searchRange)
+        guard !matches.isEmpty else {
+            return text
+        }
+
+        var result = text
+        for match in matches.reversed() {
+            guard
+                let fullRange = Range(match.range(at: 0), in: result),
+                let amountRange = Range(match.range(at: 1), in: text),
+                let unitRange = Range(match.range(at: 2), in: text),
+                let directionRange = Range(match.range(at: 3), in: text)
+            else {
+                continue
+            }
+
+            let amountToken = String(text[amountRange]).lowercased()
+            let unitToken = String(text[unitRange]).lowercased()
+            let directionToken = String(text[directionRange]).lowercased()
+            guard let replacement = transform(amountToken, unitToken, directionToken) else {
+                continue
+            }
+
+            result.replaceSubrange(fullRange, with: replacement)
+        }
+
+        return result
+    }
+
+    private func canonicalRelativeDateUnit(token: String, amount: Int) -> String? {
+        let isPlural = amount != 1
+
+        switch token {
+        case "minute", "minutes", "min", "mins", "m":
+            return isPlural ? "minutes" : "minute"
+        case "hour", "hours", "hr", "hrs", "h":
+            return isPlural ? "hours" : "hour"
+        case "day", "days", "d":
+            return isPlural ? "days" : "day"
+        case "week", "weeks", "wk", "wks", "w":
+            return isPlural ? "weeks" : "week"
+        case "month", "months", "mo", "mos":
+            return isPlural ? "months" : "month"
+        case "year", "years", "yr", "yrs", "y":
+            return isPlural ? "years" : "year"
+        default:
+            return nil
+        }
+    }
+
+    private func canonicalRelativeDateCompactDirection(token: String) -> String? {
+        switch token {
+        case "af":
+            return "after"
+        case "a":
+            return "ago"
+        case "b":
+            return "before"
+        case "e":
+            return "earlier"
+        case "l":
+            return "later"
+        default:
+            return nil
+        }
     }
 
     /// Extract first number from a string
@@ -13334,21 +17136,28 @@ public class SimpleTimelineViewModel: ObservableObject {
                 hour = h
                 minute = m
             }
-        } else if let numericValue = Int(input) {
-            // Parse compact format (e.g., "938", "1430", "9")
-            if numericValue >= 0 && numericValue <= 23 {
+        } else if input.range(of: #"^\d{1,4}$"#, options: .regularExpression) != nil,
+                  let numericValue = Int(input) {
+            switch input.count {
+            case 1, 2:
                 // Single or double digit hour (e.g., "9" or "21")
-                hour = numericValue
-                minute = 0
-            } else if numericValue >= 100 && numericValue <= 2359 {
-                // 3-4 digit time (e.g., "938" -> 9:38, "1430" -> 14:30)
-                hour = numericValue / 100
-                minute = numericValue % 100
-                // Validate
-                if hour! > 23 || minute > 59 {
+                guard numericValue >= 0 && numericValue <= 23 else {
                     return nil
                 }
-            } else {
+                hour = numericValue
+                minute = 0
+
+            case 3, 4:
+                // 3-4 digit time (e.g., "938" -> 9:38, "1430" -> 14:30, "0012" -> 00:12)
+                let parsedHour = numericValue / 100
+                let parsedMinute = numericValue % 100
+                guard parsedHour >= 0 && parsedHour <= 23 && parsedMinute >= 0 && parsedMinute <= 59 else {
+                    return nil
+                }
+                hour = parsedHour
+                minute = parsedMinute
+
+            default:
                 return nil
             }
         }
@@ -13374,10 +17183,61 @@ public class SimpleTimelineViewModel: ObservableObject {
         return calendar.date(from: components)
     }
 
+    private func parseDateWithLeadingTimeComponent(
+        _ text: String,
+        now: Date,
+        calendar: Calendar
+    ) -> Date? {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"^\s*((?:\d{1,2}:\d{2}(?:\s*(?:am|pm|a|p))?|\d{3,4}(?:\s*(?:am|pm|a|p))?|\d{1,2}\s*(?:am|pm|a|p)))\s+(.+?)\s*$"#,
+            options: [.caseInsensitive]
+        ) else {
+            return nil
+        }
+
+        let searchRange = NSRange(text.startIndex..., in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: searchRange),
+              let timeRange = Range(match.range(at: 1), in: text),
+              let dateRange = Range(match.range(at: 2), in: text) else {
+            return nil
+        }
+
+        let timeToken = String(text[timeRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let dateToken = String(text[dateRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowercasedDateToken = dateToken.lowercased()
+        let dateTokenHasRelativeContext = lowercasedDateToken.range(
+            of: #"\b(?:today|tomorrow|yesterday|tonight|(?:next|last|this)\s+(?:mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|week|month|year)|\d+\s*(?:day|days|week|weeks|wk|wks|month|months|mo|mos|year|years|yr|yrs)\s*(?:ago|from now)|in\s+\d+\s*(?:day|days|week|weeks|wk|wks|month|months|mo|mos|year|years|yr|yrs))\b"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+
+        if timeToken.range(of: #"^\d{4}$"#, options: .regularExpression) != nil,
+           let numericTimeToken = Int(timeToken),
+           (1900...2100).contains(numericTimeToken),
+           !dateTokenHasRelativeContext {
+            return nil
+        }
+
+        guard !dateToken.isEmpty,
+              let timeDate = parseTimeOnly(timeToken, relativeTo: now),
+              let dateOnly = parseNaturalLanguageDate(dateToken, now: now)
+        else {
+            return nil
+        }
+
+        var dateComponents = calendar.dateComponents([.year, .month, .day], from: dateOnly)
+        let timeComponents = calendar.dateComponents([.hour, .minute], from: timeDate)
+        dateComponents.hour = timeComponents.hour
+        dateComponents.minute = timeComponents.minute
+        dateComponents.second = 0
+
+        return calendar.date(from: dateComponents)
+    }
+
     /// Normalize compact time formats in a string to colon format for NSDataDetector
     /// Converts:
     /// - "827am" -> "8:27am", "1130pm" -> "11:30pm"
     /// - "feb 28 1417" -> "feb 28 14:17" (for date-jump compact 24-hour time)
+    /// - "1843 1 day ago" -> "18:43 1 day ago"
     private func normalizeCompactTimeFormat(_ text: String) -> String {
         // Pattern matches 3-4 digit numbers followed immediately by am/pm (with optional space)
         // Examples: "827am", "827 am", "1130pm", "1130 pm"
@@ -13426,28 +17286,60 @@ public class SimpleTimelineViewModel: ObservableObject {
             result.replaceSubrange(fullMatchRange, with: normalizedTime)
         }
 
-        // Support compact 24-hour time token in date context:
-        // "feb 28 1417" -> "feb 28 14:17"
-        if let trailingCompactRange = result.range(
-            of: #"\b\d{3,4}\b$"#,
+        // Support standalone compact 24-hour tokens when another part of the query
+        // makes it clear the token is time, not a bare year.
+        let lowercasedResult = result.lowercased()
+        let hasRelativeDateContext = lowercasedResult.range(
+            of: #"\b(?:today|tomorrow|yesterday|tonight|(?:next|last|this)\s+(?:mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|week|month|year)|\d+\s*(?:day|days|week|weeks|wk|wks|month|months|mo|mos|year|years|yr|yrs)\s*(?:ago|from now)|in\s+\d+\s*(?:day|days|week|weeks|wk|wks|month|months|mo|mos|year|years|yr|yrs))\b"#,
             options: [.regularExpression, .caseInsensitive]
-        ) {
-            let token = String(result[trailingCompactRange])
-            if let numericValue = Int(token), numericValue >= 100, numericValue <= 2359 {
-                let hour = numericValue / 100
-                let minute = numericValue % 100
-                let isPlausibleModernYear = (1900...2100).contains(numericValue)
-                if hour <= 23 && minute <= 59 && !isPlausibleModernYear {
-                    let prefix = String(result[..<trailingCompactRange.lowerBound])
-                    let hasDateContext = prefix.range(
-                        of: #"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|today|tomorrow|yesterday|(?:next|last|this)\s+(?:mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?))\b|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b|\b\d{4}-\d{1,2}-\d{1,2}\b"#,
-                        options: [.regularExpression, .caseInsensitive]
-                    ) != nil
-                    if hasDateContext {
-                        let normalizedTime = "\(hour):\(String(format: "%02d", minute))"
-                        result = prefix + normalizedTime
+        ) != nil
+        let hasCalendarDateContext = lowercasedResult.range(
+            of: #"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b|\b\d{4}-\d{1,2}-\d{1,2}\b"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+
+        if hasRelativeDateContext || hasCalendarDateContext,
+           let standaloneTimeRegex = try? NSRegularExpression(pattern: #"\b\d{3,4}\b"#) {
+            let searchRange = NSRange(result.startIndex..., in: result)
+            let matches = standaloneTimeRegex.matches(in: result, options: [], range: searchRange)
+
+            for match in matches.reversed() {
+                guard let tokenRange = Range(match.range, in: result) else {
+                    continue
+                }
+
+                let token = String(result[tokenRange])
+                guard let numericValue = Int(token) else {
+                    continue
+                }
+
+                if tokenRange.lowerBound > result.startIndex {
+                    let previousIndex = result.index(before: tokenRange.lowerBound)
+                    let previousCharacter = result[previousIndex]
+                    if previousCharacter == "/" || previousCharacter == "-" {
+                        continue
                     }
                 }
+                if tokenRange.upperBound < result.endIndex {
+                    let nextCharacter = result[tokenRange.upperBound]
+                    if nextCharacter == "/" || nextCharacter == "-" {
+                        continue
+                    }
+                }
+
+                let hour = numericValue / 100
+                let minute = numericValue % 100
+                guard hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 else {
+                    continue
+                }
+
+                if !hasRelativeDateContext, (1900...2100).contains(numericValue) {
+                    continue
+                }
+
+                let hourString = token.count == 4 ? String(format: "%02d", hour) : "\(hour)"
+                let normalizedTime = "\(hourString):\(String(format: "%02d", minute))"
+                result.replaceSubrange(tokenRange, with: normalizedTime)
             }
         }
 
@@ -13516,8 +17408,20 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     /// Update window boundary timestamps from current frames
     private func updateWindowBoundaries() {
+        let recordedDisplayIDs = Set(frames.filter { $0.frame.source == .native }.map { $0.frame.metadata.displayID }.filter { $0 != 0 })
+        if isMultiDisplayEnabled || availableDisplayIDs.count > 1 || recordedDisplayIDs.count > 1 {
+            Task { await updateMultiDisplayState() }
+        }
+
+        let previousOldest = oldestLoadedTimestamp
+        let previousNewest = newestLoadedTimestamp
+
         oldestLoadedTimestamp = frames.first?.frame.timestamp
         newestLoadedTimestamp = frames.last?.frame.timestamp
+
+        if previousOldest != oldestLoadedTimestamp || previousNewest != newestLoadedTimestamp {
+            clearPIPDisplayFrameCache()
+        }
 
         if let oldest = oldestLoadedTimestamp, let newest = newestLoadedTimestamp {
             Log.debug("[InfiniteScroll] Window boundaries: \(oldest) to \(newest)", category: .ui)
@@ -13606,8 +17510,78 @@ public class SimpleTimelineViewModel: ObservableObject {
         }
     }
 
-    private func makeBoundedBoundaryFilters(rangeStart: Date, rangeEnd: Date) -> FilterCriteria? {
-        var boundedFilters = filterCriteria
+    private struct BoundaryLoadContext: Equatable {
+        let generation: UInt64
+        let filters: FilterCriteria
+        let boundaryFrameID: FrameID
+    }
+
+    private enum BoundaryLoadDirection {
+        case older
+        case newer
+
+        var label: String {
+            switch self {
+            case .older:
+                return "BoundaryOlder"
+            case .newer:
+                return "BoundaryNewer"
+            }
+        }
+    }
+
+    private func captureBoundaryLoadContext(direction: BoundaryLoadDirection) -> BoundaryLoadContext? {
+        let boundaryFrameID: FrameID?
+        switch direction {
+        case .older:
+            boundaryFrameID = frames.first?.frame.id
+        case .newer:
+            boundaryFrameID = frames.last?.frame.id
+        }
+
+        guard let boundaryFrameID else { return nil }
+        return BoundaryLoadContext(
+            generation: boundaryLoadContextGeneration,
+            filters: filterCriteria,
+            boundaryFrameID: boundaryFrameID
+        )
+    }
+
+    private func summarizeBoundaryLoadContextForLog(_ context: BoundaryLoadContext) -> String {
+        "generation=\(context.generation) boundaryFrameID=\(context.boundaryFrameID.value) filters={\(summarizeFiltersForLog(context.filters))}"
+    }
+
+    private func isBoundaryLoadContextCurrent(
+        direction: BoundaryLoadDirection,
+        reason: String,
+        requestContext: BoundaryLoadContext
+    ) -> Bool {
+        let label = direction.label
+        guard let currentContext = captureBoundaryLoadContext(direction: direction) else {
+            Log.info(
+                "[\(label)] ABORT reason=\(reason) staleResult=frameBufferClearedWhileLoading",
+                category: .ui
+            )
+            return false
+        }
+
+        if requestContext != currentContext {
+            Log.info(
+                "[\(label)] ABORT reason=\(reason) staleResult=contextChanged old={\(summarizeBoundaryLoadContextForLog(requestContext))} current={\(summarizeBoundaryLoadContextForLog(currentContext))}",
+                category: .ui
+            )
+            return false
+        }
+
+        return true
+    }
+
+    private func makeBoundedBoundaryFilters(
+        rangeStart: Date,
+        rangeEnd: Date,
+        criteria: FilterCriteria
+    ) -> FilterCriteria? {
+        var boundedFilters = criteria
         let effectiveStart = max(rangeStart, boundedFilters.startDate ?? rangeStart)
         let effectiveEnd = min(rangeEnd, boundedFilters.endDate ?? rangeEnd)
 
@@ -13629,11 +17603,18 @@ public class SimpleTimelineViewModel: ObservableObject {
     ) -> BoundaryLoadTrigger {
         let shouldLoadOlder = currentIndex < WindowConfig.loadThreshold && hasMoreOlder && !isLoadingOlder
         let shouldLoadNewer = currentIndex > frames.count - WindowConfig.loadThreshold && hasMoreNewer && !isLoadingNewer
+        let maxIndex = max(frames.count - 1, 0)
 
         if let cmdFTrace {
-            let maxIndex = max(frames.count - 1, 0)
             Log.info(
                 "[CmdFPerf][\(cmdFTrace.id)] Boundary check reason=\(reason) index=\(currentIndex)/\(maxIndex) threshold=\(WindowConfig.loadThreshold) loadOlder=\(shouldLoadOlder) loadNewer=\(shouldLoadNewer)",
+                category: .ui
+            )
+        }
+
+        if shouldLoadOlder || shouldLoadNewer {
+            Log.info(
+                "[BOUNDARY-CHECK] reason=\(reason) index=\(currentIndex)/\(maxIndex) loadOlder=\(shouldLoadOlder) loadNewer=\(shouldLoadNewer) hasMoreOlder=\(hasMoreOlder) hasMoreNewer=\(hasMoreNewer) isLoadingOlder=\(isLoadingOlder) isLoadingNewer=\(isLoadingNewer) isActivelyScrolling=\(isActivelyScrolling) subFrameOffset=\(String(format: "%.1f", subFrameOffset))",
                 category: .ui
             )
         }
@@ -13662,13 +17643,20 @@ public class SimpleTimelineViewModel: ObservableObject {
         reason: String = "unspecified",
         cmdFTrace: CmdFQuickFilterLatencyTrace? = nil
     ) async {
-        guard let oldestTimestamp = oldestLoadedTimestamp else { return }
+        guard let oldestTimestamp = oldestLoadedTimestamp,
+              let requestContext = captureBoundaryLoadContext(direction: .older) else { return }
         guard !isLoadingOlder else { return }
         guard !Task.isCancelled else { return }
+        let requestFilters = requestContext.filters
+        beginCriticalTimelineFetch()
+        defer { endCriticalTimelineFetch() }
 
         let loadStart = CFAbsoluteTimeGetCurrent()
         isLoadingOlder = true
-        defer { olderBoundaryLoadTask = nil }
+        defer {
+            olderBoundaryLoadTask = nil
+            isLoadingOlder = false
+        }
         Log.debug("[InfiniteScroll] Loading older frames before \(oldestTimestamp)...", category: .ui)
         if let cmdFTrace {
             Log.info("[CmdFPerf][\(cmdFTrace.id)] Boundary older load started reason=\(reason) oldest=\(oldestTimestamp)", category: .ui)
@@ -13679,13 +17667,13 @@ public class SimpleTimelineViewModel: ObservableObject {
             // Use a bounded window to avoid expensive full-history scans.
             // Always pass filterCriteria to ensure hidden filter is applied (default: .hide)
             let rangeEnd = oneMillisecondBefore(oldestTimestamp)
-            let hasMetadataFilter = filterCriteria.windowNameFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                || filterCriteria.browserUrlFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            let hasMetadataFilter = requestFilters.windowNameFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                || requestFilters.browserUrlFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
 
             let queryFilters: FilterCriteria
             if hasMetadataFilter {
                 // Metadata filters can be very sparse; avoid a narrow one-day probe so we can jump large gaps.
-                var metadataFilters = filterCriteria
+                var metadataFilters = requestFilters
                 if let explicitEnd = metadataFilters.endDate {
                     metadataFilters.endDate = min(explicitEnd, rangeEnd)
                 } else {
@@ -13700,14 +17688,17 @@ public class SimpleTimelineViewModel: ObservableObject {
                 )
             } else {
                 let rangeStart = rangeEnd.addingTimeInterval(-WindowConfig.loadWindowSpanSeconds)
-                guard let boundedFilters = makeBoundedBoundaryFilters(rangeStart: rangeStart, rangeEnd: rangeEnd) else {
+                guard let boundedFilters = makeBoundedBoundaryFilters(
+                    rangeStart: rangeStart,
+                    rangeEnd: rangeEnd,
+                    criteria: requestFilters
+                ) else {
                     Log.info(
                         "[BoundaryOlder] SKIP reason=\(reason) window=\(Log.timestamp(from: rangeStart))->\(Log.timestamp(from: rangeEnd)) no-overlap-with-filters",
                         category: .ui
                     )
                     hasMoreOlder = false
                     hasReachedAbsoluteStart = true
-                    isLoadingOlder = false
                     return
                 }
                 queryFilters = boundedFilters
@@ -13726,7 +17717,6 @@ public class SimpleTimelineViewModel: ObservableObject {
             let queryElapsedMs = (CFAbsoluteTimeGetCurrent() - queryStart) * 1000
 
             if Task.isCancelled {
-                isLoadingOlder = false
                 return
             }
 
@@ -13756,7 +17746,7 @@ public class SimpleTimelineViewModel: ObservableObject {
                 let fallbackFramesWithVideoInfoDescending = try await fetchFramesWithVideoInfoBeforeLogged(
                     timestamp: oldestTimestamp,
                     limit: WindowConfig.nearestFallbackBatchSize,
-                    filters: filterCriteria,
+                    filters: requestFilters,
                     reason: "loadOlderFrames.reason=\(reason).nearestFallback"
                 )
                 let fallbackElapsedMs = (CFAbsoluteTimeGetCurrent() - fallbackStart) * 1000
@@ -13789,11 +17779,18 @@ public class SimpleTimelineViewModel: ObservableObject {
                 }
             }
 
+            guard isBoundaryLoadContextCurrent(
+                direction: .older,
+                reason: reason,
+                requestContext: requestContext
+            ) else {
+                return
+            }
+
             guard !framesWithVideoInfoDescending.isEmpty else {
                 Log.debug("[InfiniteScroll] No more older frames available - reached absolute start", category: .ui)
                 hasMoreOlder = false
                 hasReachedAbsoluteStart = true  // Mark that we've hit the absolute start
-                isLoadingOlder = false
 
                 if let cmdFTrace {
                     let loadElapsedMs = (CFAbsoluteTimeGetCurrent() - loadStart) * 1000
@@ -13821,25 +17818,6 @@ public class SimpleTimelineViewModel: ObservableObject {
                 TimelineFrame(frameWithVideoInfo: $0)
             }
 
-            // If timeline state changed while the query was in-flight (filter/apply/reload), drop stale results.
-            guard let currentOldest = frames.first?.frame.timestamp else {
-                Log.warning(
-                    "[BoundaryOlder] ABORT reason=\(reason) staleResult=frameBufferClearedWhileLoading",
-                    category: .ui
-                )
-                isLoadingOlder = false
-                return
-            }
-            let oldestDriftMs = abs(currentOldest.timeIntervalSince(oldestTimestamp) * 1000)
-            if oldestDriftMs > 1 {
-                Log.info(
-                    "[BoundaryOlder] ABORT reason=\(reason) staleResult=oldestChanged old=\(Log.timestamp(from: oldestTimestamp)) current=\(Log.timestamp(from: currentOldest)) driftMs=\(String(format: "%.1f", oldestDriftMs))",
-                    category: .ui
-                )
-                isLoadingOlder = false
-                return
-            }
-
             // Prepend to existing frames
             // Use insert(contentsOf:) to avoid unnecessary @Published triggers
             let beforeCount = frames.count
@@ -13853,7 +17831,7 @@ public class SimpleTimelineViewModel: ObservableObject {
             }
             let oldCurrentIndex = currentIndex
             let oldTimestamp = frames[oldCurrentIndex].frame.timestamp
-            let oldFirstTimestamp = currentOldest
+            let oldFirstTimestamp = oldestTimestamp
 
             frames.insert(contentsOf: newTimelineFrames, at: 0)
 
@@ -13888,8 +17866,6 @@ public class SimpleTimelineViewModel: ObservableObject {
             // Trim if we've exceeded max frames
             trimWindowIfNeeded(preserveDirection: .older)
 
-            isLoadingOlder = false
-
             if let cmdFTrace {
                 let loadElapsedMs = (CFAbsoluteTimeGetCurrent() - loadStart) * 1000
                 let totalFromShortcutMs = (CFAbsoluteTimeGetCurrent() - cmdFTrace.startedAt) * 1000
@@ -13916,7 +17892,6 @@ public class SimpleTimelineViewModel: ObservableObject {
                     category: .ui
                 )
             }
-            isLoadingOlder = false
         }
     }
 
@@ -13925,14 +17900,25 @@ public class SimpleTimelineViewModel: ObservableObject {
         reason: String = "unspecified",
         cmdFTrace: CmdFQuickFilterLatencyTrace? = nil
     ) async {
-        guard let newestTimestamp = newestLoadedTimestamp else { return }
+        guard let newestTimestamp = newestLoadedTimestamp,
+              let requestContext = captureBoundaryLoadContext(direction: .newer) else { return }
         guard !isLoadingNewer else { return }
         guard !Task.isCancelled else { return }
+        let requestFilters = requestContext.filters
+        beginCriticalTimelineFetch()
+        defer { endCriticalTimelineFetch() }
 
         let loadStart = CFAbsoluteTimeGetCurrent()
         isLoadingNewer = true
-        defer { newerBoundaryLoadTask = nil }
+        defer {
+            newerBoundaryLoadTask = nil
+            isLoadingNewer = false
+        }
         Log.debug("[InfiniteScroll] Loading newer frames after \(newestTimestamp)...", category: .ui)
+        Log.info(
+            "[BOUNDARY-NEWER-PLAYHEAD] START reason=\(reason) currentIndex=\(currentIndex) frameCount=\(frames.count) newestLoadedIndex=\(max(frames.count - 1, 0)) hasMoreNewer=\(hasMoreNewer) isActivelyScrolling=\(isActivelyScrolling) subFrameOffset=\(String(format: "%.1f", subFrameOffset))",
+            category: .ui
+        )
         if let cmdFTrace {
             Log.info("[CmdFPerf][\(cmdFTrace.id)] Boundary newer load started reason=\(reason) newest=\(newestTimestamp)", category: .ui)
         }
@@ -13952,13 +17938,12 @@ public class SimpleTimelineViewModel: ObservableObject {
                 from: rangeStart,
                 to: rangeEnd,
                 limit: WindowConfig.loadBatchSize,
-                filters: filterCriteria,
+                filters: requestFilters,
                 reason: "loadNewerFrames.reason=\(reason)"
             )
             let queryElapsedMs = (CFAbsoluteTimeGetCurrent() - queryStart) * 1000
 
             if Task.isCancelled {
-                isLoadingNewer = false
                 return
             }
 
@@ -13987,7 +17972,7 @@ public class SimpleTimelineViewModel: ObservableObject {
                 let fallbackFramesWithVideoInfo = try await fetchFramesWithVideoInfoAfterLogged(
                     timestamp: newestTimestamp,
                     limit: WindowConfig.nearestFallbackBatchSize,
-                    filters: filterCriteria,
+                    filters: requestFilters,
                     reason: "loadNewerFrames.reason=\(reason).nearestFallback"
                 )
                 let fallbackElapsedMs = (CFAbsoluteTimeGetCurrent() - fallbackStart) * 1000
@@ -14020,11 +18005,18 @@ public class SimpleTimelineViewModel: ObservableObject {
                 }
             }
 
+            guard isBoundaryLoadContextCurrent(
+                direction: .newer,
+                reason: reason,
+                requestContext: requestContext
+            ) else {
+                return
+            }
+
             guard !framesWithVideoInfo.isEmpty else {
                 Log.debug("[InfiniteScroll] No more newer frames available - reached absolute end", category: .ui)
                 hasMoreNewer = false
                 hasReachedAbsoluteEnd = true  // Mark that we've hit the absolute end
-                isLoadingNewer = false
 
                 if let cmdFTrace {
                     let loadElapsedMs = (CFAbsoluteTimeGetCurrent() - loadStart) * 1000
@@ -14064,7 +18056,6 @@ public class SimpleTimelineViewModel: ObservableObject {
                 )
                 hasMoreNewer = false
                 hasReachedAbsoluteEnd = true
-                isLoadingNewer = false
                 return
             }
 
@@ -14082,6 +18073,11 @@ public class SimpleTimelineViewModel: ObservableObject {
             let shouldPinToNewestAfterAppend = wasAtNewestBeforeAppend && shouldPinToNewestAfterBoundaryAppend(reason: reason)
             let oldLastTimestamp = frames.last?.frame.timestamp
             let previousNewestBlock = newestEdgeBlockSummary(in: frames)
+            let preAppendCurrentIndex = currentIndex
+            Log.info(
+                "[BOUNDARY-NEWER-PLAYHEAD] PRE_APPEND reason=\(reason) currentIndex=\(preAppendCurrentIndex) beforeCount=\(beforeCount) added=\(uniqueTimelineFrames.count) wasAtNewestLoaded=\(wasAtNewestBeforeAppend) shouldPinToNewest=\(shouldPinToNewestAfterAppend) hasMoreNewer=\(hasMoreNewer) isActivelyScrolling=\(isActivelyScrolling) subFrameOffset=\(String(format: "%.1f", subFrameOffset))",
+                category: .ui
+            )
             frames.append(contentsOf: uniqueTimelineFrames)
 
             // Keep playhead pinned to "now" only for flows that should track newest.
@@ -14089,6 +18085,10 @@ public class SimpleTimelineViewModel: ObservableObject {
                 currentIndex = frames.count - 1
                 subFrameOffset = 0
             }
+            Log.info(
+                "[BOUNDARY-NEWER-PLAYHEAD] POST_APPEND reason=\(reason) index=\(preAppendCurrentIndex)->\(currentIndex) beforeCount=\(beforeCount) afterCount=\(frames.count) pinnedToNewest=\(shouldPinToNewestAfterAppend) hasMoreNewer=\(hasMoreNewer) isActivelyScrolling=\(isActivelyScrolling) subFrameOffset=\(String(format: "%.1f", subFrameOffset))",
+                category: .ui
+            )
             logCmdFPlayheadState(
                 "boundary.newer.appended",
                 trace: cmdFTrace,
@@ -14126,8 +18126,6 @@ public class SimpleTimelineViewModel: ObservableObject {
             // Trim if we've exceeded max frames
             trimWindowIfNeeded(preserveDirection: .newer)
 
-            isLoadingNewer = false
-
             if let cmdFTrace {
                 let loadElapsedMs = (CFAbsoluteTimeGetCurrent() - loadStart) * 1000
                 let totalFromShortcutMs = (CFAbsoluteTimeGetCurrent() - cmdFTrace.startedAt) * 1000
@@ -14154,22 +18152,17 @@ public class SimpleTimelineViewModel: ObservableObject {
                     category: .ui
                 )
             }
-            isLoadingNewer = false
         }
     }
 
-    private func shouldPinToNewestAfterBoundaryAppend(reason: String) -> Bool {
+    private func shouldPinToNewestAfterBoundaryAppend(reason _: String) -> Bool {
         if isInLiveMode {
             return true
         }
 
-        switch reason {
-        case "searchForDate", "searchForFrameID":
-            // Date/frame-ID jumps should stay anchored on the chosen frame.
-            return false
-        default:
-            return true
-        }
+        // Boundary pagination should preserve the user's current frame.
+        // Explicit "snap to newest" behavior lives in launch/reopen/live-mode flows.
+        return false
     }
 
     /// Direction to preserve when trimming
@@ -14213,7 +18206,7 @@ public class SimpleTimelineViewModel: ObservableObject {
 
     private func updateDeferredTrimAnchorForCurrentSelectionIfNeeded() {
         guard isActivelyScrolling, deferredTrimDirection == .newer else { return }
-        guard let currentFrame = currentTimelineFrame?.frame else { return }
+        guard let currentFrame = currentTapeFrame?.frame else { return }
 
         deferredTrimAnchorFrameID = currentFrame.id
         deferredTrimAnchorTimestamp = currentFrame.timestamp
@@ -14231,8 +18224,8 @@ public class SimpleTimelineViewModel: ObservableObject {
 
         if allowDeferral, preserveDirection == .newer, isActivelyScrolling {
             deferredTrimDirection = preserveDirection
-            deferredTrimAnchorFrameID = anchorFrameID ?? currentTimelineFrame?.frame.id
-            deferredTrimAnchorTimestamp = anchorTimestamp ?? currentTimelineFrame?.frame.timestamp
+            deferredTrimAnchorFrameID = anchorFrameID ?? currentTapeFrame?.frame.id
+            deferredTrimAnchorTimestamp = anchorTimestamp ?? currentTapeFrame?.frame.timestamp
             let anchorIDValue = deferredTrimAnchorFrameID?.value ?? -1
             let anchorTS = deferredTrimAnchorTimestamp.map { Log.timestamp(from: $0) } ?? "nil"
             Log.info(
@@ -14259,8 +18252,8 @@ public class SimpleTimelineViewModel: ObservableObject {
             // User is scrolling toward newer, trim older frames from start
             Log.info("[Memory] TRIMMING \(excessCount) older frames from START (preserving newer) reason=\(reason)", category: .ui)
             let oldIndex = currentIndex
-            let resolvedAnchorFrameID = anchorFrameID ?? currentTimelineFrame?.frame.id
-            let resolvedAnchorTimestamp = anchorTimestamp ?? currentTimelineFrame?.frame.timestamp
+            let resolvedAnchorFrameID = anchorFrameID ?? currentTapeFrame?.frame.id
+            let resolvedAnchorTimestamp = anchorTimestamp ?? currentTapeFrame?.frame.timestamp
             let trimmedFrames = Array(frames.dropFirst(excessCount))
 
             let targetIndexAfterTrim: Int
@@ -14300,5 +18293,63 @@ public class SimpleTimelineViewModel: ObservableObject {
             oldestTimestamp: oldestLoadedTimestamp,
             newestTimestamp: newestLoadedTimestamp
         )
+    }
+}
+
+/// Quick filters reuse the advanced filter encoding so punctuation stays in one literal term.
+enum TimelineQuickFilter: String, CaseIterable, Sendable {
+    case app, url, windowTitle
+
+    var title: String {
+        switch self {
+        case .app: return "App"
+        case .url: return "URL"
+        case .windowTitle: return "Window Title"
+        }
+    }
+
+    var shortcut: String {
+        switch self {
+        case .app: return "⌥F"
+        case .url: return "⌥U"
+        case .windowTitle: return "⌥W"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .app: return "app"
+        case .url: return "link"
+        case .windowTitle: return "macwindow"
+        }
+    }
+
+    func isActive(in criteria: FilterCriteria) -> Bool {
+        switch self {
+        case .app: return !(criteria.selectedApps?.isEmpty ?? true)
+        case .url: return !(criteria.browserUrlFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        case .windowTitle: return !(criteria.windowNameFilter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+    }
+
+    @MainActor
+    func criteria(for metadata: FrameMetadata) -> FilterCriteria? {
+        let rawValue: String?
+        switch self {
+        case .app: rawValue = metadata.appBundleID
+        case .url: rawValue = metadata.browserURL
+        case .windowTitle: rawValue = metadata.windowName
+        }
+        guard let value = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty else { return nil }
+        var criteria = FilterCriteria()
+        switch self {
+        case .app: criteria.selectedApps = [value]
+        case .url:
+            criteria.browserUrlFilter = TimelineAdvancedFilterDraftState.encodedMetadataFilter(includeTerms: ["\"" + value + "\""], excludeTerms: [])
+        case .windowTitle:
+            criteria.windowNameFilter = TimelineAdvancedFilterDraftState.encodedMetadataFilter(includeTerms: ["\"" + value + "\""], excludeTerms: [])
+        }
+        return criteria
     }
 }

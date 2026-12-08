@@ -58,6 +58,36 @@ final class EncryptionMigrationLineageTests: XCTestCase {
         XCTAssertFalse(String(decoding: try Data(contentsOf: URL(fileURLWithPath: path)), as: UTF8.self).contains("history-canary"))
     }
 
+    func testUpgradeFromMainV22KeepsDisplaysAndEmbeddings() async throws {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try await createHistoryThroughV15(db)
+        for migration: any Migration in [V16_ProcessingQueueFrameIDIndex(), V17_FrameCaptureTrigger(), V18_DailyMetricsRecencyIndex(), V19_FrameEncodedAt(), V20_PartialProcessingStatusIndex(), V21_MultiDisplaySupport(), V22_FrameEmbeddings()] {
+            try await migration.migrate(db: db)
+            try execute(db, "INSERT INTO schema_migrations(version) VALUES(\(migration.version));")
+        }
+        try execute(db, "UPDATE frame SET displayID=42, isFocused=0;")
+        try await MigrationRunner(db: db).runMigrations()
+        try assertReconciledSchema(db)
+        XCTAssertEqual(try text(db, "SELECT displayID FROM frame LIMIT 1"), "42")
+        XCTAssertEqual(try text(db, "SELECT isFocused FROM frame LIMIT 1"), "0")
+        XCTAssertEqual(try text(db, "SELECT count(*) FROM sqlite_master WHERE name='frame_embedding'"), "1")
+    }
+
+    func testUpgradeFromEncryptionV21RepairsSkippedDisplayMigration() async throws {
+        let db = try openDatabase()
+        defer { sqlite3_close(db) }
+        try await createHistoryThroughV15(db)
+        for migration: any Migration in [V16_ProcessingQueueFrameIDIndex(), V17_FrameCaptureTrigger(), V18_DailyMetricsRecencyIndex(), V19_FrameEncodedAt(), V20_PartialProcessingStatusIndex()] {
+            try await migration.migrate(db: db)
+            try execute(db, "INSERT INTO schema_migrations(version) VALUES(\(migration.version));")
+        }
+        try execute(db, "INSERT INTO schema_migrations(version) VALUES(21);")
+        try await MigrationRunner(db: db).runMigrations()
+        try assertReconciledSchema(db)
+        XCTAssertEqual(try text(db, "SELECT count(*) FROM pragma_table_info('frame') WHERE name IN ('displayID','isFocused')"), "2")
+    }
+
     private func createHistoryThroughV15(_ db: OpaquePointer) async throws {
         try execute(db, Schema.createSchemaMigrationsTable)
         let migrations: [any Migration] = [V1_InitialSchema(), V2_UnfinalisedVideoTracking(), V3_TagSystem(), V4_DailyMetrics(), V5_FTSUnicode61(), V6_FrameProcessedAt(), V7_FrameRedactionReason(), V8_SegmentComments(), V9_SegmentCommentFrameAnchor(), V10_SegmentCommentSearchIndex(), V11_SegmentCommentLinkCompositeIndex(), V12_FrameMetadata(), V13_RemoveInPageURLRects(), V14_DBStorageSnapshot(), V15_NodeRedactionFlag()]
@@ -69,7 +99,7 @@ final class EncryptionMigrationLineageTests: XCTestCase {
     }
 
     private func assertReconciledSchema(_ db: OpaquePointer) throws {
-        XCTAssertEqual(try text(db, "SELECT MAX(version) FROM schema_migrations"), "21")
+        XCTAssertEqual(try text(db, "SELECT MAX(version) FROM schema_migrations"), "23")
         XCTAssertEqual(try text(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='database_identity'"), "1")
         XCTAssertEqual(try text(db, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='idx_processing_queue_frameid'"), "1")
         XCTAssertEqual(try text(db, "SELECT count(*) FROM pragma_table_info('frame') WHERE name IN ('capture_trigger','encodedAt')"), "2")

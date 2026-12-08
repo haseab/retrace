@@ -7,7 +7,7 @@ import Foundation
 public enum ReversibleOCRScrambler {
     private static let legacyProtectedTextPrefix = "rtx1."
     private static let currentProtectedTextPrefix = "rtx2."
-    public static let settingsSuiteName = "io.retrace.app"
+    public static let settingsSuiteName = AppPaths.settingsSuiteName
 
     /// Returns the current scramble secret derived from the Keychain-backed
     /// master key. Protected features must provision the master key before
@@ -97,6 +97,25 @@ public enum ReversibleOCRScrambler {
         )
     }
 
+    /// Destructively replace every patch pixel with opaque black. No key or original is retained.
+    @discardableResult
+    public static func permanentlyRedactPatchBGRA(
+        _ patch: inout Data, width: Int, height: Int, bytesPerRow: Int
+    ) -> Bool {
+        guard width > 0, height > 0, width <= Int.max / 4, bytesPerRow >= width * 4,
+              height <= Int.max / bytesPerRow, patch.count >= height * bytesPerRow else { return false }
+        patch.withUnsafeMutableBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let offset = y * bytesPerRow + x * 4
+                    bytes[offset] = 0; bytes[offset + 1] = 0; bytes[offset + 2] = 0; bytes[offset + 3] = 255
+                }
+            }
+        }
+        return true
+    }
+
     public static func encryptOCRText(
         _ text: String,
         frameID: Int64,
@@ -124,6 +143,7 @@ public enum ReversibleOCRScrambler {
         secret: String,
         legacySecret: String? = nil
     ) -> String? {
+        guard encryptedText != PhraseRedactionMode.permanentTextMarker else { return nil }
         let secretsToTry = candidateSecrets(
             for: encryptedText,
             currentSecret: secret,

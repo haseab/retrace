@@ -17,7 +17,7 @@ Retrace is an open source alternative to Rewind AI that gives you photographic m
 - **OCR text extraction** using Apple's Vision framework
 - **Full-text search** with advanced filters (app, date, exclusions)
 - **Timeline viewer** - Scrub through your screen history frame-by-frame
-- **Dashboard analytics** - Visualize app usage, screen time, and activity patterns
+- **Dashboard analytics** - Visualize app usage, screen time, and activity patterns (stored locally on-device, not sent to third-party/developer analytics services)
 - **Rewind AI import** - Seamless, resumable background import of existing Rewind data
 - **Settings panel** - Comprehensive controls for capture, storage, privacy, and shortcuts
 - **Global hotkeys** - Quick access (Cmd+Shift+T for timeline, Cmd+Shift+D for dashboard)
@@ -72,12 +72,12 @@ See [AGENTS.md](AGENTS.md) for detailed architecture documentation.
 - **OCR**: Vision framework (macOS native)
 - **Video**: VideoToolbox (HEVC encoding)
 - **Database**: SQLite with FTS5 full-text search
-- **Encryption**: CryptoKit (AES-256-GCM) for database
+- **Semantic search** (optional, off by default): EmbeddingGemma 2 on llama.cpp, over OCR text and optionally screenshots; run `scripts/build_llama_embedding.sh` before building to include it
 
 ### Planned for Future Releases
 
 - **Audio transcription**: whisper.cpp (bundled, ready but disabled)
-- **Embeddings**: llama.cpp for semantic search (prepared but not active)
+- **Stored-data encryption**: AES-256-GCM encryption is in progress
 
 ## Requirements
 
@@ -133,7 +133,25 @@ swift build -c release
 
 The app will create its database at the default location (`~/Library/Application Support/Retrace/`) or a custom location if configured in Settings.
 
+**Semantic search (optional):**
+
+Semantic search needs llama.cpp, which is built separately (needs git, cmake and Xcode). Build it once, then build Retrace as usual:
+
+```bash
+# Build the pinned llama.cpp into Vendors/llamacpp (not tracked by git)
+scripts/build_llama_embedding.sh
+
+# Build Retrace; the embedding helper is now included
+swift build        # or ./dev.sh
+```
+
+Then turn it on in Settings → Advanced → Semantic Search. Without the first step Retrace builds and runs without semantic search.
+
 ### 3. Development Scripts
+
+**Retrace Dev identity:** Keep the bundle and signing identifier pinned to `io.retrace.app.dev` and reuse the existing signing certificate. Set `RETRACE_DEV_PROVISIONING_PROFILE` to a private macOS development profile authorizing that app ID and its Keychain group. `./dev.sh --package-only` validates and embeds the profile, signs the app and bundled CLI for the same group, and verifies their entitlements. Missing or incompatible profiles stop packaging before launch. Production archives similarly require `RETRACE_RELEASE_PROVISIONING_PROFILE` and `RETRACE_RELEASE_SIGNING_IDENTITY` for the existing Developer ID certificate. Profiles and signing-account values belong in private configuration.
+
+Database encryption uses SQLCipher and a verified iCloud-synchronizable master key. Existing plaintext libraries migrate through Privacy settings; new libraries default to encryption and fail closed when key setup fails. Video files are not encrypted by this change. A private SQLite backup can exercise full-content encryption/decryption and interruption recovery with `RETRACE_ENCRYPTION_EXPERIMENT_SNAPSHOT` set while running `EncryptionSnapshotTests`. Those experiments use isolated copies and ephemeral keys.
 
 **Reset database** (keeps settings):
 
@@ -239,7 +257,7 @@ See [GitHub Issues](https://github.com/haseab/retrace/issues) for known bugs and
 ## Privacy & Security
 
 - **100% Local** - All processing happens on your device
-- **Encrypted at Rest** - AES-256-GCM encryption for stored data
+- **Stored-data encryption in progress** - AES-256-GCM support is being worked on
 - **No Telemetry** - No data sent to external servers
 - **Open Source** - Audit the code yourself
 
@@ -249,11 +267,13 @@ Retrace uses minimal external dependencies:
 
 - **[swift-sqlcipher](https://github.com/skiptools/swift-sqlcipher)** - SQLite with encryption for Rewind database import
 - **[Sparkle](https://github.com/sparkle-project/Sparkle)** - Auto-update framework
+- **llama.cpp** (built from a pinned commit by `scripts/build_llama_embedding.sh`, not tracked in the repo) - embeddings for semantic search
 - **Apple Frameworks**: CoreGraphics, Vision, AppKit, SwiftUI, VideoToolbox, CryptoKit
 
 Future releases will add:
 - **whisper.cpp** (bundled in Vendors/) - Local audio transcription
-- **llama.cpp** (bundled in Vendors/) - Local embeddings for semantic search
+
+Licence notices for llama.cpp and for code ported from DigUp are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Contributing
 
@@ -279,8 +299,130 @@ Created with ♥ by [@haseab](https://github.com/haseab)
 
 - Inspired by [Rewind AI](https://www.rewind.ai/)
 - Future audio transcription will use [whisper.cpp](https://github.com/ggerganov/whisper.cpp) by @ggerganov
-- Future semantic search will use [llama.cpp](https://github.com/ggerganov/llama.cpp) by @ggerganov
+- Semantic search uses [llama.cpp](https://github.com/ggml-org/llama.cpp) by @ggerganov and code ported from [DigUp](https://github.com/ARahim3/DigUp) (MIT)
 
 ---
 
 **Would appreciate a Github Star if the project is useful!** ⭐
+
+
+### Terminal CLI (development)
+
+The app bundles `RetraceCLI`. In Settings → Advanced, show the CLI installation
+controls and install `retrace`. Production uses `/Applications/Retrace.app`; Dev uses `/Applications/Retrace Dev.app`
+and a separate `retrace-dev` launcher;
+use Remove to uninstall the selected app’s launcher. Hiding the controls leaves an installed command usable.
+
+Run `retrace --help` for the JSON command interface. Start with `retrace help guide`
+for task routing and search strategy, or read its `history`, `visual`, `analytics`,
+and `troubleshooting` subtopics. The guide covers date/app/URL/window clues,
+verification of incidental sidebar matches, visual retrieval limits, and JSON
+usage exports for custom calculations. Search, usage, and extraction
+read local recordings. Relevance search uses the same opt-in Smarter Search index
+and text reranker as the app. Each command waits for cold model preparation,
+then returns the final bounded reranking order. It does not start recording or
+background indexing. Image export requires the app to be running. Relative export
+paths resolve from your terminal's current directory; existing files require
+`--overwrite`.
+
+Select candidate sources with `--retrieval hybrid|fts|semantic` (default: hybrid).
+The search overlay offers the same Hybrid, Keywords, and Semantic choices.
+FTS requires all separate terms by default; unquoted uppercase `AND` is explicit
+intersection and `OR` is union. AND binds more tightly than OR. Quoted phrases,
+including quoted operator words, stay literal; exclusions apply to every branch.
+Parentheses are not supported. For example:
+
+```bash
+retrace search 'cobalt amber OR violet' --retrieval fts
+retrace search 'exact phrase' --exact --retrieval fts
+retrace search 'red umbrella in a park' --retrieval semantic --rerank off
+```
+
+Boolean requirements apply to FTS, while semantic candidates match meaning and
+need not contain the query words or phrase. Semantic-only mode never falls back
+to FTS and requires Smarter Search enabled and an available index/model. Retrieval
+choices do not enable Smarter Search or download a model. FTS-only commands skip
+semantic model preparation. Hybrid retains the existing FTS fallback when Smarter
+Search is disabled. Reranking is independent of candidate selection.
+
+Use `retrace search "blue bicycle" --rerank off` to keep hybrid retrieval order,
+or `--rerank on` (the default) to request the configured, enabled Ettin text reranker.
+Ettin scores OCR and window titles, not screenshot pixels. It can therefore move
+strong image matches lower; agents should compare both orders for visual queries.
+This flag affects only the current command and does not change app settings or
+enable Smarter Search. The JSON `query.rerank` field records the request; models
+that are unavailable or disabled still fall back to retrieval order.
+
+`status` and `inspect` provide database information. Live app recording, OCR queue,
+and encoder state are currently unavailable and are explicitly marked that way.
+Process/memory information describes the CLI; power information describes the machine.
+`--result` refers to the last stored search, shared between invocations. Use stable
+frame IDs when running concurrent searches.
+
+Config commands edit shared preferences without opening the recording database.
+Storage locations and encryption must be changed in Settings. Runtime changes may
+need an app refresh or restart. Config/help metrics are buffered (up to 128 events)
+and saved to daily metrics when the app or a database command next initializes;
+command metrics exclude queries, URLs, and setting values.
+
+### Optional local relevance reranking
+
+An optional Ettin 68M cross-encoder reranks the first twenty hybrid results in
+Relevance order using their indexed OCR, application and window title. It does
+not create another per-frame index or remove results based on a score threshold.
+Date order and subsequent pages keep their original order. If local inference
+fails, search keeps the hybrid order.
+
+This development integration uses a separate Python 3.11+ runtime with pinned
+PyTorch, Sentence Transformers and Transformers packages. Prepare the optional
+runtime and checksum-verified model with:
+
+```sh
+python3.12 scripts/setup_ettin_reranker.py --configure
+```
+
+Existing verified local assets can be registered without downloading or installing
+again by supplying `--python` and `--model-directory`. Restart an updated Retrace
+build after initial setup, then use Settings → Semantic Search → Improve relevance
+with a local reranker. The runtime is not bundled into the app or automatically
+downloaded by that switch. Disabling the switch unloads its model; it also unloads
+after two idle minutes. Inference requires Metal and never falls back to the CPU.
+Cold Python/model loading can take substantially longer than warm reranking.
+
+
+### Smarter Search rollout
+
+Smarter Search is opt-in. The Dashboard invitation opens a storage estimate before
+any models are downloaded. Closing the confirmation leaves the invitation visible;
+its own close button dismisses it. Activation remains available in Advanced
+Settings. EmbeddingGemma 2 produces 256-dimensional Float16 OCR and screenshot
+vectors; Ettin 68M locally reranks a bounded OCR/title shortlist. The UI publishes
+retrieval first and accepts one timely refinement before result interaction.
+System Monitor shows independent text/screenshot coverage and observed indexing
+activity. Background preparation follows the existing OCR power controls and
+pauses for memory pressure, heat, or unavailable recording storage.
+
+Release preparation must freeze a standalone reranker with
+`scripts/build_ettin_runtime.py --python <verified-runtime-python>`. This uses the
+pinned inference environment prepared by `scripts/setup_ettin_reranker.py`, installs
+build tools separately, and generates ignored `Search/Reranker/Runtime` resources.
+The release script requires that helper and signs nested runtime code before
+archiving. End users do not install Python. Model weights are downloaded separately
+from the pinned manifest after confirmation. Verify the packaged helper with actual
+Metal inference and verify the signed/notarized app before publishing.
+
+### Model distribution
+
+AI model weights are downloaded only when their feature is enabled, from
+Retrace’s R2-backed CDN at `https://cdn.retrace.to/models/`. Downloads use immutable
+revision paths and pinned SHA-256 checksums. Valid existing models are reused;
+search and inference run locally after download, including while offline.
+The app bundle includes the inference runtime and attribution, but no model weights.
+
+Before changing a model URL or revision, mirror the upstream files unchanged into
+R2, retain their model cards and applicable licenses alongside them, and download
+every public CDN object to verify its exact size and SHA-256 against the pinned
+identity. Publish the objects before releasing an app that references them. Never
+overwrite a revision with different bytes or remove versions used by released apps.
+The release builder rejects bundled model weights. Run its filesystem checks with
+`python3 scripts/test_no_bundled_models.py`.

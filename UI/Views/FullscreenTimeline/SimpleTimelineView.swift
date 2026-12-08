@@ -1,10 +1,27 @@
+import Foundation
 import SwiftUI
 import AVKit
 import Shared
 import App
 import UniformTypeIdentifiers
 
-private let timelineSettingsStore: UserDefaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+/// Debug logging to file.
+private func debugLog(_ message: String) {
+    let line = "[\(Log.timestamp())] \(message)\n"
+    let path = "/tmp/retrace_debug.log"
+    if let data = line.data(using: .utf8) {
+        if FileManager.default.fileExists(atPath: path) {
+            if let handle = FileHandle(forWritingAtPath: path) {
+                handle.seekToEndOfFile()
+                handle.write(data)
+                handle.closeFile()
+            }
+        } else {
+            FileManager.default.createFile(atPath: path, contents: data)
+        }
+    }
+}
+private let timelineSettingsStore: UserDefaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
 /// Redesigned fullscreen timeline view with scrolling tape and fixed playhead
 /// The timeline tape moves left/right while the playhead stays fixed in center
@@ -18,13 +35,35 @@ public struct SimpleTimelineView: View {
     @State private var appearanceRefreshTick = 0
     /// Tracks whether the live screenshot has been displayed, allowing AVPlayer to pre-mount underneath
     @State private var liveScreenshotHasAppeared = false
+    /// Persistent offset for draggable secondary display stack
+    @State private var displayStackOffset: CGSize = .zero
+    /// Active drag translation while moving secondary display stack
+    @GestureState private var displayStackDragOffset: CGSize = .zero
+    /// Hover state for the floating display stack panel.
+    @State private var isDisplayStackHovering = false
+    /// Whether the floating display stack is collapsed to header-only mode.
+    @State private var isDisplayStackMinimized = false
+    /// IDs currently allowed to run role transitions (old + new primary display).
+    @State private var roleAnimatingDisplayIDs: Set<UInt32> = []
+    /// Last primary display ID for animation debug logs.
+    @State private var previousPrimaryDisplayIDForDebug: UInt32 = 0
+    /// Last known geometry for each display card in the floating stack.
+    @State private var previousDisplayCardFramesForDebug: [UInt32: CGRect] = [:]
+    /// Monotonic counter to correlate geometry events with a specific switch interaction.
+    @State private var displayAnimationSessionID: Int = 0
+    /// Currently active display-role animation session.
+    @State private var activeDisplayAnimationSessionID: Int = 0
+    /// Display role transition duration (intentionally slow for animation debugging).
+    private let displayRoleAnimationDuration: Double = 0.231
+    /// Keep participant gating active long enough for the role transition to complete.
+    private let displayRoleAnimationGateDuration: Double = 0.3
     /// Keep comment submenu mounted during fade-out so dismissal is visibly animated.
     @State private var isCommentSubmenuMounted = false
     @State private var commentSubmenuVisibility: Double = 0
     @State private var isSearchHighlightControlsHintDismissed = false
     @State private var browserURLDebugWindowPosition = CGSize(width: 320, height: 16)
-    @FocusState private var isInFrameSearchFieldFocused: Bool
-    @AppStorage("showFrameIDs", store: timelineSettingsStore) private var showFrameIDs = SettingsDefaults.showFrameIDs
+    @State private var isInFrameSearchFieldFocused = false
+    @AppStorage("showFrameIDs", store: timelineSettingsStore) private var showFrameCard = SettingsDefaults.showFrameIDs
 
     let coordinator: AppCoordinator
     let onClose: () -> Void
@@ -59,6 +98,13 @@ public struct SimpleTimelineView: View {
             let actualFrameRect = calculateActualDisplayedFrameRectForView(
                 containerSize: geometry.size
             )
+            let displayPreviewItems = resolvedDisplayPreviewItems()
+            let displayCardsBottomPadding: CGFloat = 10
+            let displayStackLayout = displayStackLayout(
+                containerSize: geometry.size,
+                items: displayPreviewItems,
+                bottomPadding: displayCardsBottomPadding
+            )
             let shouldShowSearchHighlightControlsHint = shouldShowSearchHighlightControlsHint(
                 containerSize: geometry.size,
                 actualFrameRect: actualFrameRect
@@ -71,6 +117,177 @@ public struct SimpleTimelineView: View {
                 frameDisplay
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+                // Floating display switcher/pin panel (shows all displays)
+                if displayPreviewItems.count > 1 && !viewModel.isInLiveMode {
+                    VStack(spacing: isDisplayStackMinimized ? 0 : 10) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "line.3.horizontal")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.white.opacity(isDisplayStackHovering ? 0.96 : 0.8))
+                            Text("Displays")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.white.opacity(isDisplayStackHovering ? 0.98 : 0.85))
+                            Spacer(minLength: 0)
+                            Button(action: {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    isDisplayStackMinimized.toggle()
+                                }
+                            }) {
+                                Image(systemName: isDisplayStackMinimized ? "chevron.down" : "chevron.up")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundColor(.white.opacity(0.92))
+                                    .frame(width: 18, height: 18)
+                                    .background(
+                                        Circle()
+                                            .fill(Color.white.opacity(isDisplayStackHovering ? 0.16 : 0.1))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .help(isDisplayStackMinimized ? "Expand displays" : "Minimize displays")
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(isDisplayStackHovering ? 0.24 : 0.08))
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule()
+                                .stroke(Color.white.opacity(isDisplayStackHovering ? 0.26 : 0.12), lineWidth: 0.8)
+                        )
+                        .animation(.easeOut(duration: 0.16), value: isDisplayStackHovering)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                                .updating($displayStackDragOffset) { value, state, _ in
+                                    state = value.translation
+                                }
+                                .onEnded { value in
+                                    displayStackOffset.width += value.translation.width
+                                    displayStackOffset.height += value.translation.height
+                                }
+                        )
+
+                        if !isDisplayStackMinimized {
+                            ScrollView(.vertical, showsIndicators: false) {
+                                VStack(spacing: 8) {
+                                ForEach(displayPreviewItems, id: \.displayID) { display in
+                                    let shouldRoleAnimate = roleAnimatingDisplayIDs.contains(display.displayID)
+                                    let isCurrentDisplay = display.presentationMode == .listRow
+                                    let targetHeight = isCurrentDisplay
+                                        ? displayStackLayout.currentDisplayCardHeight
+                                        : displayStackLayout.thumbnailHeight
+
+                                    ZStack {
+                                        PIPThumbnailView(
+                                            displayLabel: viewModel.displayLabel(for: display.displayID),
+                                            videoInfo: display.videoInfo,
+                                            isCurrentDisplay: display.isCurrentDisplay,
+                                            isPinnedDisplay: display.isPinnedDisplay,
+                                            onPrimaryAction: {
+                                                handleDisplayPrimaryAction(display)
+                                            }
+                                        )
+                                        .opacity(isCurrentDisplay ? 0 : 1)
+                                        .allowsHitTesting(!isCurrentDisplay)
+
+                                        CurrentDisplayRowView(
+                                            displayLabel: viewModel.displayLabel(for: display.displayID),
+                                            isPinnedDisplay: display.isPinnedDisplay,
+                                            onPrimaryAction: {
+                                                handleDisplayPrimaryAction(display)
+                                            }
+                                        )
+                                        .opacity(isCurrentDisplay ? 1 : 0)
+                                        .allowsHitTesting(isCurrentDisplay)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: targetHeight)
+                                    .clipped()
+                                    .animation(
+                                        .easeInOut(duration: displayRoleAnimationDuration),
+                                        value: isCurrentDisplay
+                                    )
+                                    .transition(
+                                        shouldRoleAnimate
+                                        ? .opacity.animation(.easeInOut(duration: displayRoleAnimationDuration))
+                                        : .identity
+                                    )
+                                    .modifier(
+                                        DisplayRoleAnimationDebugProbe(
+                                            displayID: display.displayID,
+                                            mode: isCurrentDisplay ? "listRow" : "thumbnail",
+                                            shouldRoleAnimate: shouldRoleAnimate,
+                                            isPinnedDisplay: display.isPinnedDisplay,
+                                            targetHeight: targetHeight
+                                        )
+                                    )
+                                    .background(
+                                        GeometryReader { proxy in
+                                            Color.clear.preference(
+                                                key: DisplayCardFramePreferenceKey.self,
+                                                value: [display.displayID: proxy.frame(in: .global)]
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                                .animation(
+                                    roleAnimatingDisplayIDs.isEmpty
+                                        ? nil
+                                        : .easeInOut(duration: displayRoleAnimationDuration),
+                                    value: activeDisplayAnimationSessionID
+                                )
+                                .padding(.bottom, displayCardsBottomPadding)
+                                .onPreferenceChange(DisplayCardFramePreferenceKey.self) { newFrames in
+                                    logDisplayCardGeometryChanges(
+                                        newFrames: newFrames,
+                                        items: displayPreviewItems
+                                    )
+                                }
+                            }
+                            .frame(maxHeight: displayStackLayout.visibleCardsHeight)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+                    }
+                    .frame(width: displayStackLayout.panelWidth)
+                    .padding(10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14)
+                            .fill(Color.black.opacity(0.8))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.45), radius: 12, x: 0, y: 4)
+                    .onHover { hovering in
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            isDisplayStackHovering = hovering
+                        }
+                        viewModel.isDisplayStackHovering = hovering
+                        if hovering {
+                            NSCursor.pointingHand.push()
+                        } else {
+                            NSCursor.pop()
+                        }
+                    }
+                    .onDisappear {
+                        viewModel.isDisplayStackHovering = false
+                        if !previousDisplayCardFramesForDebug.isEmpty {
+                            debugLog("[DisplayAnim] display stack disappeared; clearing tracked card frames")
+                            previousDisplayCardFramesForDebug.removeAll()
+                        }
+                    }
+                    .padding(.top, 100)
+                    .padding(.trailing, 50)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .offset(
+                        x: displayStackOffset.width + displayStackDragOffset.width,
+                        y: displayStackOffset.height + displayStackDragOffset.height
+                    )
+                    .allowsHitTesting(!viewModel.areControlsHidden)
+                    .opacity(viewModel.areControlsHidden ? 0.5 : 1)
+                }
                 // Search-result highlights should sit above the frame, but below timeline controls/tape.
                 searchHighlightOverlay(containerSize: geometry.size, actualFrameRect: actualFrameRect)
 
@@ -122,11 +339,7 @@ public struct SimpleTimelineView: View {
                         .ignoresSafeArea()
                         .onTapGesture {
                             withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) {
-                                viewModel.isCalendarPickerVisible = false
-                                viewModel.hoursWithFrames = []
-                                viewModel.selectedCalendarDate = nil
-                                viewModel.calendarKeyboardFocus = .dateGrid
-                                viewModel.selectedCalendarHour = nil
+                                viewModel.closeCalendarPicker()
                             }
                         }
                 }
@@ -170,13 +383,14 @@ public struct SimpleTimelineView: View {
                     .transition(.opacity.animation(.easeInOut(duration: 0.2).delay(0.1)))
                 }
 
-                // Debug frame ID badge, OCR status indicator, and developer actions menu (top-left)
+                // Debug frame card, OCR status indicator, and developer actions menu (top-left)
                 VStack {
                     HStack(spacing: 8) {
-                        if showFrameIDs {
+                        if showFrameCard {
                             DebugFrameIDBadge(viewModel: viewModel)
                         }
-                        // OCR status indicator (only visible when OCR is in progress)
+                        FrameTextScanButton(viewModel: viewModel)
+                        // Background processing status remains separate from an on-demand scan.
                         OCRStatusIndicator(viewModel: viewModel)
                         #if DEBUG
                         DeveloperActionsMenu(viewModel: viewModel, onClose: onClose)
@@ -188,8 +402,8 @@ public struct SimpleTimelineView: View {
                         .allowsHitTesting(false)
                 }
                 .padding(.spacingL)
-                .offset(y: viewModel.areControlsHidden ? TimelineScaleFactor.closeButtonHiddenYOffset : 0)
-                .opacity(viewModel.areControlsHidden || viewModel.isDraggingZoomRegion ? 0 : 1)
+                .offset(y: viewModel.areControlsHidden && viewModel.frameTextScanState == .idle ? TimelineScaleFactor.closeButtonHiddenYOffset : 0)
+                .opacity((viewModel.areControlsHidden && viewModel.frameTextScanState == .idle) || viewModel.isDraggingZoomRegion ? 0 : 1)
 
                 #if DEBUG
                 if viewModel.showBrowserURLDebugWindow {
@@ -230,6 +444,20 @@ public struct SimpleTimelineView: View {
                     .padding(.spacingL)
                     .transition(.opacity.combined(with: .move(edge: .top)))
                     .animation(.spring(response: 0.3, dampingFraction: 0.8), value: viewModel.isPeeking)
+                }
+
+                // Global timeline HUD toast (top center)
+                if let message = viewModel.timelineHUDToastMessage {
+                    VStack {
+                        Spacer()
+                        TimelineHUDToastBanner(message: message)
+                            .opacity(viewModel.showTimelineHUDToast ? 1 : 0)
+                        Spacer()
+                            .allowsHitTesting(false)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                    .padding(.spacingL)
+                    .animation(.easeInOut(duration: 0.45), value: viewModel.showTimelineHUDToast)
                 }
 
                 // Persistent redaction reason banner (top center)
@@ -298,67 +526,39 @@ public struct SimpleTimelineView: View {
                 // Search overlay (Cmd+K) - uses persistent searchViewModel to preserve results
                 searchOverlay
 
+                // A brief outline makes freshly recognized text discoverable without selecting it.
+                if viewModel.frameTextScanState == .ready, !viewModel.isZoomRegionActive {
+                    Path { path in
+                        for node in viewModel.ocrNodes {
+                            path.addRoundedRect(in: CGRect(
+                                x: actualFrameRect.minX + node.x * actualFrameRect.width,
+                                y: actualFrameRect.minY + node.y * actualFrameRect.height,
+                                width: node.width * actualFrameRect.width,
+                                height: node.height * actualFrameRect.height
+                            ), cornerSize: CGSize(width: 2, height: 2))
+                        }
+                    }
+                    .stroke(Color.accentColor.opacity(0.55), lineWidth: 1)
+                    .scaleEffect(viewModel.frameZoomScale)
+                    .offset(viewModel.frameZoomOffset)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
+
                 // OCR debug overlay (dev setting)
                 ocrDebugOverlay(containerSize: geometry.size, actualFrameRect: actualFrameRect)
 
-                // Text selection hint toast (top center)
-                if viewModel.showTextSelectionHint {
-                    VStack {
-                        TextSelectionHintBanner(
-                            onDismiss: {
-                                viewModel.dismissTextSelectionHint()
-                            }
-                        )
-                        .fixedSize()
-                        .padding(.top, 60)
-                        .transition(.asymmetric(
-                            insertion: .move(edge: .top).combined(with: .opacity),
-                            removal: .opacity
-                        ))
-                        Spacer()
-                    }
-                    .animation(.spring(response: 0.3, dampingFraction: 0.8), value: viewModel.showTextSelectionHint)
-                }
+                topHintOverlay(shouldRenderSearchHighlightControlsHint: shouldRenderSearchHighlightControlsHint)
 
-                // Search-highlight/timeline-controls hint toast (top center)
-                if shouldRenderSearchHighlightControlsHint {
+                // Persistent pinned-display banner (top center)
+                if viewModel.isPrimaryDisplayPinned, viewModel.primaryDisplayID != 0 {
                     VStack {
-                        SearchHighlightControlsHintBanner(
-                            onDismiss: {
-                                isSearchHighlightControlsHintDismissed = true
-                            }
-                        )
+                        PinnedDisplayBanner(displayLabel: viewModel.primaryDisplayLabel)
                             .fixedSize()
-                            .padding(.top, viewModel.showTextSelectionHint ? 118 : 60)
-                            .transition(.asymmetric(
-                                insertion: .move(edge: .top).combined(with: .opacity),
-                                removal: .opacity
-                            ))
+                            .padding(.top, 22)
+                            .transition(.opacity)
                         Spacer()
                     }
-                    .animation(.spring(response: 0.3, dampingFraction: 0.8), value: shouldRenderSearchHighlightControlsHint)
-                }
-
-                // Scroll orientation hint toast (top center)
-                if viewModel.showScrollOrientationHintBanner {
-                    VStack {
-                        ScrollOrientationHintBanner(
-                            currentOrientation: viewModel.scrollOrientationHintCurrentOrientation,
-                            onSwitch: { viewModel.openTimelineScrollOrientationSettings() },
-                            onDismiss: { viewModel.dismissScrollOrientationHint() }
-                        )
-                        .fixedSize()
-                        .padding(
-                            .top,
-                            60 + (viewModel.showTextSelectionHint ? 58 : 0) + (shouldRenderSearchHighlightControlsHint ? 58 : 0)
-                        )
-                        .transition(.asymmetric(
-                            insertion: .move(edge: .top).combined(with: .opacity),
-                            removal: .opacity
-                        ))
-                        Spacer()
-                    }
-                    .animation(.spring(response: 0.3, dampingFraction: 0.8), value: viewModel.showScrollOrientationHintBanner)
                 }
 
                 // Filter panel (floating, anchored to filter button position)
@@ -447,18 +647,7 @@ public struct SimpleTimelineView: View {
                         }
                         .padding(.horizontal, 28)
                         .padding(.vertical, 18)
-                        .background(
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 16)
-                                    .fill(.ultraThinMaterial)
-                                    .environment(\.colorScheme, .dark)
-                                RoundedRectangle(cornerRadius: 16)
-                                    .fill(Color.black.opacity(0.5))
-                                RoundedRectangle(cornerRadius: 16)
-                                    .stroke(toastAccentColor.opacity(0.35), lineWidth: 1)
-                            }
-                        )
-                        .shadow(color: .black.opacity(0.4), radius: 20, y: 8)
+                        .timelineGlassSurface(.banner, cornerRadius: 16, borderColor: toastAccentColor.opacity(0.35))
                         .scaleEffect(viewModel.toastVisible ? 1.0 : 0.85)
                         .opacity(viewModel.toastVisible ? 1.0 : 0.0)
                         Spacer()
@@ -508,15 +697,7 @@ public struct SimpleTimelineView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .background(
-                            RoundedRectangle(cornerRadius: 12)
-                                .fill(Color.black.opacity(0.68))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12)
-                                        .stroke(Color.white.opacity(0.18), lineWidth: 1)
-                                )
-                        )
-                        .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
+                        .timelineGlassSurface(.banner, cornerRadius: 12)
                         .padding(.top, max(geometry.safeAreaInsets.top + 18, 56))
                         Spacer()
                     }
@@ -534,6 +715,7 @@ public struct SimpleTimelineView: View {
                     frameCount: viewModel.frames.count
                 ) {
                     hasInitialized = true
+                    previousPrimaryDisplayIDForDebug = viewModel.primaryDisplayID
                     Task {
                         await viewModel.loadMostRecentFrame()
                     }
@@ -547,6 +729,40 @@ public struct SimpleTimelineView: View {
                 viewModel.handleTimelineOpened()
                 // Start periodic refresh of processing statuses
                 viewModel.startPeriodicStatusRefresh()
+            }
+            .onChange(of: viewModel.primaryDisplayID) { newPrimaryDisplayID in
+                let oldPrimaryDisplayID = previousPrimaryDisplayIDForDebug
+                previousPrimaryDisplayIDForDebug = newPrimaryDisplayID
+
+                logDisplayAnimationDebug(
+                    "primaryDisplayID changed \(oldPrimaryDisplayID) -> \(newPrimaryDisplayID), roleParticipants=\(roleAnimatingDisplayIDs.sorted())"
+                )
+
+                // If no role animation is already in progress (i.e. this wasn't triggered
+                // by handleDisplayPrimaryAction), start one so scrubbing gets the same
+                // fade+height card transitions.
+                if roleAnimatingDisplayIDs.isEmpty,
+                   oldPrimaryDisplayID != 0,
+                   newPrimaryDisplayID != 0,
+                   oldPrimaryDisplayID != newPrimaryDisplayID {
+                    displayAnimationSessionID += 1
+                    let sessionID = displayAnimationSessionID
+                    activeDisplayAnimationSessionID = sessionID
+                    var participants = Set<UInt32>()
+                    participants.insert(oldPrimaryDisplayID)
+                    participants.insert(newPrimaryDisplayID)
+                    roleAnimatingDisplayIDs = participants
+
+                    DispatchQueue.main.asyncAfter(deadline: .now() + displayRoleAnimationGateDuration) {
+                        if activeDisplayAnimationSessionID == sessionID,
+                           roleAnimatingDisplayIDs == participants {
+                            roleAnimatingDisplayIDs.removeAll()
+                        }
+                    }
+                }
+            }
+            .onChange(of: roleAnimatingDisplayIDs) { newParticipants in
+                logDisplayAnimationDebug("roleParticipants now=\(newParticipants.sorted())")
             }
             .onDisappear {
                 // Stop periodic refresh when timeline is closed
@@ -604,6 +820,43 @@ public struct SimpleTimelineView: View {
             // Note: Keyboard shortcuts (Cmd+F, Option+F, Cmd+Shift+F, Escape) are handled by TimelineWindowController
             // at the window level for more reliable event handling
         }
+    }
+
+    private struct DisplayStackLayout {
+        let panelWidth: CGFloat
+        let visibleCardsHeight: CGFloat
+        let thumbnailHeight: CGFloat
+        let currentDisplayCardHeight: CGFloat
+    }
+
+    private func displayStackLayout(
+        containerSize: CGSize,
+        items: [DisplayPreviewItem],
+        bottomPadding: CGFloat
+    ) -> DisplayStackLayout {
+        let panelWidth = max(220, containerSize.width * 0.16)
+        let thumbnailWidth = panelWidth - 20
+        let thumbnailHeight = thumbnailWidth * (10.0 / 16.0)
+        // Keep this in sync with CurrentDisplayRowView's larger stacked card.
+        let currentDisplayCardHeight: CGFloat = 96
+        let verticalSlack: CGFloat = 18
+        let thumbnailCount = items.filter { $0.presentationMode == .thumbnail }.count
+        let currentCardCount = items.count - thumbnailCount
+        let contentHeight =
+            (CGFloat(thumbnailCount) * thumbnailHeight) +
+            (CGFloat(currentCardCount) * currentDisplayCardHeight) +
+            (CGFloat(max(0, items.count - 1)) * 8) +
+            bottomPadding
+
+        // For small stacks (1 current + 1 secondary), allow a taller panel so both cards fit.
+        let maxHeightFraction: CGFloat = items.count <= 2 ? 0.72 : 0.52
+        let visibleCardsHeight = min(contentHeight + verticalSlack, containerSize.height * maxHeightFraction)
+        return DisplayStackLayout(
+            panelWidth: panelWidth,
+            visibleCardsHeight: visibleCardsHeight,
+            thumbnailHeight: thumbnailHeight,
+            currentDisplayCardHeight: currentDisplayCardHeight
+        )
     }
 
     private var isAwaitingLiveScreenshot: Bool {
@@ -708,6 +961,80 @@ public struct SimpleTimelineView: View {
         return viewModel.isFrameZoomed ? baseTopPadding + 48 : baseTopPadding
     }
 
+    private static let topHintTransition: AnyTransition = .asymmetric(
+        insertion: .move(edge: .top).combined(with: .opacity),
+        removal: .opacity
+    )
+
+    @ViewBuilder
+    private func topHintOverlay(shouldRenderSearchHighlightControlsHint: Bool) -> some View {
+        let hasVisibleHints =
+            viewModel.showControlsHiddenRestoreHintBanner ||
+            viewModel.showPositionRecoveryHintBanner ||
+            viewModel.showTextSelectionHint ||
+            shouldRenderSearchHighlightControlsHint ||
+            viewModel.showTimelineTapeRightClickHintBanner ||
+            viewModel.showScrollOrientationHintBanner
+
+        if hasVisibleHints {
+            TimelineHintOverlayStack {
+                if viewModel.showControlsHiddenRestoreHintBanner {
+                    ControlsHiddenRestoreHintBanner(
+                        onDismiss: { viewModel.dismissControlsHiddenRestoreHint() }
+                    )
+                    .fixedSize()
+                    .transition(Self.topHintTransition)
+                }
+
+                if viewModel.showPositionRecoveryHintBanner {
+                    PositionRecoveryHintBanner(
+                        onDismiss: { viewModel.dismissPositionRecoveryHint() }
+                    )
+                    .fixedSize()
+                    .transition(Self.topHintTransition)
+                }
+
+                if viewModel.showTextSelectionHint {
+                    TextSelectionHintBanner(
+                        onDismiss: { viewModel.dismissTextSelectionHint() }
+                    )
+                    .fixedSize()
+                    .transition(Self.topHintTransition)
+                }
+
+                if shouldRenderSearchHighlightControlsHint {
+                    SearchHighlightControlsHintBanner(
+                        onDismiss: {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                isSearchHighlightControlsHintDismissed = true
+                            }
+                        }
+                    )
+                    .fixedSize()
+                    .transition(Self.topHintTransition)
+                }
+
+                if viewModel.showTimelineTapeRightClickHintBanner {
+                    TimelineTapeRightClickHintBanner(
+                        onDismiss: { viewModel.dismissTimelineTapeRightClickHint() }
+                    )
+                    .fixedSize()
+                    .transition(Self.topHintTransition)
+                }
+
+                if viewModel.showScrollOrientationHintBanner {
+                    ScrollOrientationHintBanner(
+                        currentOrientation: viewModel.scrollOrientationHintCurrentOrientation,
+                        onSwitch: { viewModel.openTimelineScrollOrientationSettings() },
+                        onDismiss: { viewModel.dismissScrollOrientationHint() }
+                    )
+                    .fixedSize()
+                    .transition(Self.topHintTransition)
+                }
+            }
+        }
+    }
+
     private var frameCanvasBackgroundColor: Color {
         isAwaitingLiveScreenshot ? .clear : .black
     }
@@ -720,7 +1047,7 @@ public struct SimpleTimelineView: View {
         guard !viewModel.areControlsHidden else { return false }
         guard !viewModel.isInFrameSearchVisible else { return false }
 
-        let highlightCutoffY = containerSize.height * 0.75
+        let highlightCutoffY = containerSize.height * 0.88
         var seenNodeIDs = Set<Int>()
         for match in viewModel.searchHighlightNodes {
             guard seenNodeIDs.insert(match.node.id).inserted else { continue }
@@ -855,7 +1182,7 @@ public struct SimpleTimelineView: View {
                     .font(.retraceCaption)
                     .foregroundColor(.white.opacity(0.3))
             }
-        } else if let videoInfo = viewModel.currentVideoInfo {
+        } else if let videoInfo = viewModel.displayedPrimaryVideoInfo {
             let isDecodedVideoInteractable =
                 viewModel.currentFrameMediaDisplayMode == .decodedVideo &&
                 viewModel.currentFrameStillDisplayMode == .none
@@ -1023,18 +1350,49 @@ public struct SimpleTimelineView: View {
 
     // MARK: - Top Right Controls
 
+    @State private var isHelpButtonHovering = false
     @State private var isCloseButtonHovering = false
 
     private var topRightControls: some View {
         let scale = TimelineScaleFactor.current
-        return HStack(spacing: 10 * scale) {
-            if viewModel.isInFrameSearchVisible {
-                inFrameSearchBar
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+        let searchResultNavigationState = viewModel.searchResultHighlightNavigationState
+
+        return VStack(alignment: .trailing, spacing: 10 * scale) {
+            HStack(spacing: 10 * scale) {
+                if viewModel.isInFrameSearchVisible {
+                    inFrameSearchBar
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+                // helpButton
+                closeButton
             }
-            closeButton
+
+            if let searchResultNavigationState {
+                SearchResultNavigationToast(
+                    state: searchResultNavigationState,
+                    onNavigatePrevious: {
+                        Task {
+                            await viewModel.navigateToAdjacentSearchResult(
+                                offset: -1,
+                                trigger: .button
+                            )
+                        }
+                    },
+                    onNavigateNext: {
+                        Task {
+                            await viewModel.navigateToAdjacentSearchResult(
+                                offset: 1,
+                                trigger: .button
+                            )
+                        }
+                    }
+                )
+                .fixedSize()
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
         }
         .animation(.easeOut(duration: 0.15), value: viewModel.isInFrameSearchVisible)
+        .animation(.spring(response: 0.24, dampingFraction: 0.84), value: searchResultNavigationState)
     }
 
     private var inFrameSearchBinding: Binding<String> {
@@ -1057,24 +1415,29 @@ public struct SimpleTimelineView: View {
                 .font(.system(size: 13 * scale, weight: .semibold))
                 .foregroundColor(.white.opacity(0.72))
 
-            TextField("Search this frame", text: inFrameSearchBinding)
-                .textFieldStyle(.plain)
-                .font(.system(size: 14 * scale, weight: .medium))
-                .foregroundColor(.white)
-                .focused($isInFrameSearchFieldFocused)
-                .submitLabel(.search)
-
-            if !viewModel.inFrameSearchQuery.isEmpty {
-                Button {
-                    viewModel.setInFrameSearchQuery("")
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12 * scale, weight: .medium))
-                        .foregroundColor(.white.opacity(0.6))
+            FocusableTextInput(
+                text: inFrameSearchBinding,
+                placeholder: "Search this frame",
+                font: .systemFont(ofSize: 14 * scale, weight: .medium),
+                isFocused: { isInFrameSearchFieldFocused },
+                setFocused: { isFocused in
+                    isInFrameSearchFieldFocused = isFocused
                 }
-                .buttonStyle(.plain)
-                .help("Clear search")
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                viewModel.setInFrameSearchQuery("")
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 12 * scale, weight: .medium))
+                    .foregroundColor(.white.opacity(0.6))
             }
+            .buttonStyle(.plain)
+            .disabled(viewModel.inFrameSearchQuery.isEmpty)
+            .opacity(viewModel.inFrameSearchQuery.isEmpty ? 0 : 1)
+            .allowsHitTesting(!viewModel.inFrameSearchQuery.isEmpty)
+            .help("Clear search")
 
             Button {
                 viewModel.closeInFrameSearch(clearQuery: true)
@@ -1089,7 +1452,7 @@ public struct SimpleTimelineView: View {
         .padding(.leading, 14 * scale)
         .padding(.trailing, 12 * scale)
         .frame(width: 340 * scale, height: height)
-        .retraceMenuContainer(addPadding: false)
+        .timelineGlassSurface(.panel, cornerRadius: 14 * scale)
         .overlay(
             RoundedRectangle(cornerRadius: 14 * scale)
                 .stroke(
@@ -1123,6 +1486,56 @@ public struct SimpleTimelineView: View {
 
     // MARK: - Close Button
 
+    private func openHelpFromTimeline() {
+        DashboardViewModel.recordHelpOpened(coordinator: coordinator, source: "timeline_header")
+        viewModel.dismissContextMenu()
+
+        Task { @MainActor in
+            if TimelineWindowController.shared.isVisible {
+                TimelineWindowController.shared.hideToShowDashboard()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    NotificationCenter.default.post(name: .openFeedback, object: nil)
+                }
+            } else {
+                NotificationCenter.default.post(name: .openFeedback, object: nil)
+            }
+        }
+    }
+
+    private var helpButton: some View {
+        let scale = TimelineScaleFactor.current
+        let buttonSize = 44 * scale
+        let expandedWidth = 118 * scale
+
+        return Button(action: openHelpFromTimeline) {
+            ZStack(alignment: .trailing) {
+                Color.clear
+                    .frame(width: expandedWidth, height: buttonSize)
+
+                HStack(spacing: 10 * scale) {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 18 * scale, weight: .semibold))
+                    if isHelpButtonHovering {
+                        Text("Help")
+                            .font(.system(size: 17 * scale, weight: .medium))
+                    }
+                }
+                .foregroundColor(isHelpButtonHovering ? .white : .white.opacity(0.8))
+                .frame(width: isHelpButtonHovering ? nil : buttonSize, height: buttonSize)
+                .padding(.horizontal, isHelpButtonHovering ? 20 * scale : 0)
+                .timelineGlassSurface(.chip, cornerRadius: buttonSize / 2)
+                .animation(.easeOut(duration: 0.15), value: isHelpButtonHovering)
+            }
+        }
+        .buttonStyle(.plain)
+        .contentShape(Rectangle())
+        .keyboardShortcut("h", modifiers: [.command, .shift])
+        .help("Help")
+        .onHover { hovering in
+            isHelpButtonHovering = hovering
+        }
+    }
+
     private var closeButton: some View {
         let scale = TimelineScaleFactor.current
         let buttonSize = 44 * scale
@@ -1149,14 +1562,7 @@ public struct SimpleTimelineView: View {
                 .foregroundColor(isCloseButtonHovering ? .white : .white.opacity(0.8))
                 .frame(width: isCloseButtonHovering ? nil : buttonSize, height: buttonSize)
                 .padding(.horizontal, isCloseButtonHovering ? 20 * scale : 0)
-                .background(
-                    Capsule()
-                        .fill(Color.black.opacity(isCloseButtonHovering ? 0.7 : 0.5))
-                )
-                .overlay(
-                    Capsule()
-                        .stroke(Color.white.opacity(0.2), lineWidth: 0.5)
-                )
+                .timelineGlassSurface(.chip, cornerRadius: buttonSize / 2)
                 .animation(.easeOut(duration: 0.15), value: isCloseButtonHovering)
             }
         }
@@ -1181,16 +1587,228 @@ public struct SimpleTimelineView: View {
                 .font(.retraceBody)
                 .foregroundColor(.white.opacity(0.7))
         }
+        .allowsHitTesting(false)
     }
 
     // MARK: - Helper Methods
+
+    /// Display preview model for the floating display panel.
+    private struct DisplayPreviewItem {
+        enum PresentationMode {
+            case listRow
+            case thumbnail
+        }
+
+        let displayID: UInt32
+        let videoInfo: FrameVideoInfo?
+        let isCurrentDisplay: Bool
+        let isPinnedDisplay: Bool
+        let presentationMode: PresentationMode
+    }
+
+    /// Build display previews for displays active at the current timeline position.
+    private func resolvedDisplayPreviewItems() -> [DisplayPreviewItem] {
+        // Drive panel visibility from the current timestamp snapshot:
+        // primary display + currently resolved secondary displays.
+        // `availableDisplayIDs` spans the loaded window and can include stale displays.
+        var displayIDSet = Set(
+            ([viewModel.primaryDisplayID] + viewModel.secondaryDisplayFrames.map(\.displayID))
+                .filter { $0 != 0 }
+        )
+        // Keep role-participating displays mounted during the transition window
+        // so cards don't get removed/reinserted mid-swap.
+        displayIDSet.formUnion(roleAnimatingDisplayIDs.filter { $0 != 0 })
+        // Bridge the one-frame gap before .onChange sets roleAnimatingDisplayIDs:
+        // previousPrimaryDisplayIDForDebug still holds the old primary at this point.
+        if previousPrimaryDisplayIDForDebug != 0,
+           previousPrimaryDisplayIDForDebug != viewModel.primaryDisplayID {
+            displayIDSet.insert(previousPrimaryDisplayIDForDebug)
+        }
+        let orderedDisplayIDs = Array(displayIDSet).sorted()
+        let secondaryFramesByDisplay = Dictionary(uniqueKeysWithValues: viewModel.secondaryDisplayFrames.map { ($0.displayID, $0.videoInfo) })
+
+        return orderedDisplayIDs.map { displayID in
+            let isCurrentDisplay = displayID == viewModel.primaryDisplayID
+            let previewVideoInfo: FrameVideoInfo? = isCurrentDisplay
+                ? viewModel.displayedPrimaryVideoInfo
+                : (secondaryFramesByDisplay[displayID] ?? nil)
+            return DisplayPreviewItem(
+                displayID: displayID,
+                videoInfo: previewVideoInfo,
+                isCurrentDisplay: isCurrentDisplay,
+                isPinnedDisplay: isCurrentDisplay && viewModel.isPrimaryDisplayPinned,
+                presentationMode: isCurrentDisplay ? .listRow : .thumbnail
+            )
+        }
+    }
+
+    private func handleDisplayPrimaryAction(_ display: DisplayPreviewItem) {
+        displayAnimationSessionID += 1
+        let sessionID = displayAnimationSessionID
+        activeDisplayAnimationSessionID = sessionID
+        let oldPrimaryDisplayID = viewModel.primaryDisplayID
+        var participants = Set<UInt32>()
+        if viewModel.primaryDisplayID != 0 {
+            participants.insert(viewModel.primaryDisplayID)
+        }
+        if !display.isPinnedDisplay && display.displayID != 0 {
+            participants.insert(display.displayID)
+        }
+
+        logDisplayAnimationDebug(
+            "[session=\(sessionID)] action start target=\(display.displayID), wasPinned=\(display.isPinnedDisplay), oldPrimary=\(oldPrimaryDisplayID), participants=\(participants.sorted()), transition=fade+height"
+        )
+        roleAnimatingDisplayIDs = participants
+        let animationParticipants = participants
+
+        if display.isPinnedDisplay {
+            viewModel.unpinPrimaryDisplay()
+        } else {
+            viewModel.swapToDisplay(
+                display.displayID,
+                preferredVideoInfo: display.videoInfo
+            )
+        }
+        logDisplayAnimationDebug("[session=\(sessionID)] action applied, newPrimary=\(viewModel.primaryDisplayID)")
+
+        // Keep transition eligibility open only for the current swap.
+        DispatchQueue.main.asyncAfter(deadline: .now() + displayRoleAnimationGateDuration) {
+            if activeDisplayAnimationSessionID == sessionID &&
+               roleAnimatingDisplayIDs == animationParticipants {
+                roleAnimatingDisplayIDs.removeAll()
+                logDisplayAnimationDebug("[session=\(sessionID)] participants cleared for swap ending at primary=\(viewModel.primaryDisplayID)")
+            }
+        }
+    }
+
+    private func logDisplayAnimationDebug(_ message: String) {
+        let line = "[DisplayAnim] \(message)"
+        Log.info(line, category: .ui)
+        debugLog(line)
+    }
+
+    private func logDisplayCardGeometryChanges(
+        newFrames: [UInt32: CGRect],
+        items: [DisplayPreviewItem]
+    ) {
+        let modeByDisplayID: [UInt32: String] = Dictionary(
+            uniqueKeysWithValues: items.map { item in
+                (
+                    item.displayID,
+                    item.presentationMode == .listRow ? "listRow" : "thumbnail"
+                )
+            }
+        )
+
+        for displayID in newFrames.keys.sorted() {
+            guard let newRect = newFrames[displayID] else { continue }
+            let mode = modeByDisplayID[displayID] ?? "unknown"
+
+            if let oldRect = previousDisplayCardFramesForDebug[displayID] {
+                if rectsApproximatelyEqual(oldRect, newRect) {
+                    continue
+                }
+
+                let motionSummary = describeGeometryMotion(from: oldRect, to: newRect)
+                let transition: String
+                if roleAnimatingDisplayIDs.contains(displayID) {
+                    transition = "fade+height"
+                } else if !roleAnimatingDisplayIDs.isEmpty {
+                    transition = "reflow"
+                } else {
+                    transition = "layout-static"
+                }
+                debugLog(
+                    "[DisplayAnim][session=\(displayAnimationSessionID)] card=\(displayID) mode=\(mode) frame=\(formatRect(oldRect))->\(formatRect(newRect)) motion=\(motionSummary) transition=\(transition)"
+                )
+            } else {
+                debugLog(
+                    "[DisplayAnim][session=\(displayAnimationSessionID)] card=\(displayID) mode=\(mode) appeared frame=\(formatRect(newRect)) transition=\(roleAnimatingDisplayIDs.contains(displayID) ? "fade+height" : "none")"
+                )
+            }
+        }
+
+        let removedDisplayIDs = Set(previousDisplayCardFramesForDebug.keys).subtracting(newFrames.keys)
+        for displayID in removedDisplayIDs.sorted() {
+            debugLog("[DisplayAnim][session=\(displayAnimationSessionID)] card=\(displayID) removed from display stack")
+        }
+
+        previousDisplayCardFramesForDebug = newFrames
+    }
+
+    private func rectsApproximatelyEqual(_ lhs: CGRect, _ rhs: CGRect, epsilon: CGFloat = 0.5) -> Bool {
+        abs(lhs.minX - rhs.minX) < epsilon &&
+        abs(lhs.minY - rhs.minY) < epsilon &&
+        abs(lhs.width - rhs.width) < epsilon &&
+        abs(lhs.height - rhs.height) < epsilon
+    }
+
+    private func describeGeometryMotion(from oldRect: CGRect, to newRect: CGRect) -> String {
+        let dx = newRect.midX - oldRect.midX
+        let dy = newRect.midY - oldRect.midY
+        let dw = newRect.width - oldRect.width
+        let dh = newRect.height - oldRect.height
+
+        let translated = abs(dx) > 0.5 || abs(dy) > 0.5
+        let resized = abs(dw) > 0.5 || abs(dh) > 0.5
+
+        if translated && resized {
+            return "translate(dx=\(formatNumber(dx)), dy=\(formatNumber(dy))); resize(dw=\(formatNumber(dw)), dh=\(formatNumber(dh)))"
+        }
+        if translated {
+            return "translate(dx=\(formatNumber(dx)), dy=\(formatNumber(dy)))"
+        }
+        if resized {
+            return "resize(dw=\(formatNumber(dw)), dh=\(formatNumber(dh)))"
+        }
+        return "fade-only (no geometry delta)"
+    }
+
+    private func formatRect(_ rect: CGRect) -> String {
+        "x=\(formatNumber(rect.minX)),y=\(formatNumber(rect.minY)),w=\(formatNumber(rect.width)),h=\(formatNumber(rect.height))"
+    }
+
+    private func formatNumber(_ value: CGFloat) -> String {
+        String(format: "%.1f", value)
+    }
+
+    private func displayRoleExpandTransition(
+        for displayID: UInt32,
+        in items: [DisplayPreviewItem]
+    ) -> AnyTransition {
+        .displayRoleExpand(anchor: displayRoleAnchor(for: displayID, in: items))
+    }
+
+    private func displayRoleCompressTransition(
+        for displayID: UInt32,
+        in items: [DisplayPreviewItem]
+    ) -> AnyTransition {
+        .displayRoleCompress(anchor: displayRoleAnchor(for: displayID, in: items))
+    }
+
+    /// Per-card anchor keeps stack movement glued to physical bounds:
+    /// - top card rolls from ceiling (top anchor)
+    /// - bottom card rolls from floor (bottom anchor)
+    /// - true middle cards (between top and bottom) animate around center
+    private func displayRoleAnchor(
+        for displayID: UInt32,
+        in items: [DisplayPreviewItem]
+    ) -> UnitPoint {
+        guard let index = items.firstIndex(where: { $0.displayID == displayID }) else {
+            return .center
+        }
+
+        if index == 0 { return .top }
+        if index == items.count - 1 { return .bottom }
+        return .center
+    }
 
     /// Calculate the actual displayed frame rect within the container for the main view
     private func calculateActualDisplayedFrameRectForView(containerSize: CGSize) -> CGRect {
         // Get the actual frame dimensions from videoInfo (database)
         // Don't use NSImage.size as that requires extracting the frame from video first
         let frameSize: CGSize
-        if let videoInfo = viewModel.currentVideoInfo,
+        if let videoInfo = viewModel.displayedPrimaryVideoInfo,
            let width = videoInfo.width,
            let height = videoInfo.height {
             frameSize = CGSize(width: width, height: height)
@@ -1249,26 +1867,88 @@ public struct SimpleTimelineView: View {
         .padding(.horizontal, 28)
         .padding(.vertical, 18)
         .fixedSize(horizontal: true, vertical: false)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(.ultraThinMaterial)
-                    .environment(\.colorScheme, .dark)
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(Color.black.opacity(0.5))
-                RoundedRectangle(cornerRadius: 16)
-                    .stroke(accentColor.opacity(0.35), lineWidth: 1)
-            }
-        )
-        .shadow(color: .black.opacity(0.4), radius: 20, y: 8)
+        .timelineGlassSurface(.banner, cornerRadius: 16, borderColor: accentColor.opacity(0.35))
         .padding(.horizontal, 24)
         .allowsHitTesting(false)
     }
 }
 
+private extension AnyTransition {
+    private static let collapsedReveal: CGFloat = 0.04
+
+    static func displayRoleExpand(anchor: UnitPoint) -> AnyTransition {
+        .modifier(
+            active: VerticalScaleTransitionModifier(scaleY: collapsedReveal, anchor: anchor),
+            identity: VerticalScaleTransitionModifier(scaleY: 1.0, anchor: anchor)
+        )
+    }
+
+    static func displayRoleCompress(anchor: UnitPoint) -> AnyTransition {
+        .modifier(
+            active: VerticalScaleTransitionModifier(scaleY: collapsedReveal, anchor: anchor),
+            identity: VerticalScaleTransitionModifier(scaleY: 1.0, anchor: anchor)
+        )
+    }
+}
+
+private struct VerticalScaleTransitionModifier: ViewModifier {
+    let scaleY: CGFloat
+    let anchor: UnitPoint
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(x: 1, y: scaleY, anchor: anchor)
+            .clipped()
+    }
+}
+
+private struct DisplayCardFramePreferenceKey: PreferenceKey {
+    static var defaultValue: [UInt32: CGRect] = [:]
+
+    static func reduce(value: inout [UInt32: CGRect], nextValue: () -> [UInt32: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// Lightweight per-card probe for display stack role animation debugging.
+private struct DisplayRoleAnimationDebugProbe: ViewModifier {
+    let displayID: UInt32
+    let mode: String
+    let shouldRoleAnimate: Bool
+    let isPinnedDisplay: Bool
+    let targetHeight: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                debugLog(
+                    "[DisplayAnim] card=\(displayID) mode=\(mode) appeared pinned=\(isPinnedDisplay) targetHeight=\(String(format: "%.1f", targetHeight)) transition=\(shouldRoleAnimate ? "fade+height" : "none")"
+                )
+            }
+            .onDisappear {
+                debugLog("[DisplayAnim] card=\(displayID) mode=\(mode) disappeared")
+            }
+            .onChange(of: mode) { newMode in
+                let intendedTransition = shouldRoleAnimate ? "fade+height" : "none"
+                debugLog("[DisplayAnim] card=\(displayID) mode changed -> \(newMode) intendedTransition=\(intendedTransition)")
+            }
+            .onChange(of: shouldRoleAnimate) { newValue in
+                debugLog("[DisplayAnim] card=\(displayID) mode=\(mode) shouldRoleAnimate=\(newValue)")
+            }
+            .onChange(of: isPinnedDisplay) { newValue in
+                debugLog("[DisplayAnim] card=\(displayID) mode=\(mode) pinned=\(newValue)")
+            }
+            .onChange(of: targetHeight) { newValue in
+                debugLog(
+                    "[DisplayAnim] card=\(displayID) mode=\(mode) targetHeight changed -> \(String(format: "%.1f", newValue))"
+                )
+            }
+    }
+}
+
 // MARK: - Reset Zoom Button
 
-/// Floating button that appears when the frame is zoomed, allowing quick reset to 100%
+/// Floating button that appears when the frame is zoomed, allowing quick reset to fit-to-screen.
 struct ResetZoomButton: View {
     @ObservedObject var viewModel: SimpleTimelineViewModel
     @State private var isHovering = false
@@ -1288,14 +1968,7 @@ struct ResetZoomButton: View {
             .foregroundColor(isHovering ? .white : .white.opacity(0.8))
             .padding(.horizontal, 20 * scale)
             .padding(.vertical, 12 * scale)
-            .background(
-                Capsule()
-                    .fill(Color.black.opacity(isHovering ? 0.7 : 0.5))
-            )
-            .overlay(
-                Capsule()
-                    .stroke(Color.white.opacity(0.2), lineWidth: 0.5)
-            )
+            .timelineGlassSurface(.chip, cornerRadius: 22 * scale)
         }
         .buttonStyle(.plain)
         .onHover { hovering in
@@ -1306,7 +1979,7 @@ struct ResetZoomButton: View {
                 NSCursor.pop()
             }
         }
-        .help("Reset zoom to 100% (Cmd+0)")
+        .help("Reset zoom to \(TimelineZoomSettings.resetLabel) (Cmd+0)")
     }
 }
 
@@ -1378,19 +2051,7 @@ struct PeekModeBanner: View {
         }
         .padding(.horizontal, 16 * scale)
         .padding(.vertical, 10 * scale)
-        .background(
-            Capsule()
-                .fill(Color.black.opacity(0.6))
-                .background(
-                    Capsule()
-                        .fill(.ultraThinMaterial)
-                )
-                .clipShape(Capsule())
-        )
-        .overlay(
-            Capsule()
-                .stroke(Color.white.opacity(0.15), lineWidth: 0.5)
-        )
+        .timelineGlassSurface(.banner, cornerRadius: 18 * scale)
     }
 }
 
@@ -1421,6 +2082,172 @@ struct VideoSeekDebugContext {
             .prefix(limit)
             .sorted()
         return nearest.map(String.init).joined(separator: ",")
+    }
+}
+
+private struct TimelineHUDToastBanner: View {
+    let message: String
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text(message)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(.white.opacity(0.95))
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 10)
+        .background(
+            Capsule()
+                .fill(Color.black.opacity(0.58))
+                .overlay(
+                    Capsule()
+                        .stroke(Color.white.opacity(0.2), lineWidth: 0.8)
+                )
+        )
+        .shadow(color: .black.opacity(0.3), radius: 6, x: 0, y: 2)
+    }
+}
+
+private struct CurrentDisplayRowView: View {
+    let displayLabel: String
+    let isPinnedDisplay: Bool
+    let onPrimaryAction: () -> Void
+
+    @State private var isRowHovering = false
+    @State private var isPinButtonHovering = false
+    @State private var isPinnedBadgeHovering = false
+
+    private var primaryActionLabel: String {
+        isPinnedDisplay ? "Unpin" : "Pin"
+    }
+
+    private var primaryActionIcon: String {
+        isPinnedDisplay ? "pin.slash.fill" : "pin.fill"
+    }
+
+    private func handlePrimaryAction() {
+        // Clicking pin/unpin should immediately restore normal card content
+        // instead of waiting for a new hover event.
+        isRowHovering = false
+        isPinButtonHovering = false
+        onPrimaryAction()
+    }
+
+    var body: some View {
+        ZStack {
+            VStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.black.opacity(0.48))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.white.opacity(0.24), lineWidth: 0.8)
+                    )
+                    .overlay(
+                        Image(systemName: "display")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(.white.opacity(0.72))
+                    )
+                    .frame(width: 66, height: 40)
+
+                Text(displayLabel)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.95))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+
+                Label("Current", systemImage: "eye.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.95))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule()
+                            .fill(Color.black.opacity(0.45))
+                            .overlay(
+                                Capsule()
+                                    .stroke(Color.white.opacity(0.2), lineWidth: 0.7)
+                            )
+                    )
+                    .transition(.opacity)
+            }
+            .opacity((isRowHovering && !isPinnedDisplay) ? 0 : 1)
+
+            if isRowHovering {
+                if !isPinnedDisplay {
+                DisplayPinActionButton(
+                    label: primaryActionLabel,
+                    systemImage: primaryActionIcon,
+                    isHovering: isPinButtonHovering,
+                    action: handlePrimaryAction
+                )
+                .onHover { hovering in
+                    isPinButtonHovering = hovering
+                }
+                .transition(.opacity)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, minHeight: 96)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.white.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.white.opacity(0.15), lineWidth: 0.8)
+                )
+        )
+        .overlay(alignment: .topTrailing) {
+            if isPinnedDisplay {
+                Button(action: handlePrimaryAction) {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundColor(.white.opacity(0.95))
+                        .padding(9)
+                        .background(
+                            Circle()
+                                .fill(Color.black.opacity(isPinnedBadgeHovering ? 0.62 : 0.45))
+                                .overlay(
+                                    Circle()
+                                        .stroke(Color.white.opacity(isPinnedBadgeHovering ? 0.3 : 0.2), lineWidth: 0.8)
+                                )
+                        )
+                        .scaleEffect(isPinnedBadgeHovering ? 1.08 : 1.0)
+                        .shadow(
+                            color: .black.opacity(isPinnedBadgeHovering ? 0.45 : 0.28),
+                            radius: isPinnedBadgeHovering ? 10 : 5,
+                            x: 0,
+                            y: isPinnedBadgeHovering ? 6 : 3
+                        )
+                        .offset(y: isPinnedBadgeHovering ? -2 : 0)
+                        .padding(8)
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        isPinnedBadgeHovering = hovering
+                    }
+                    if hovering {
+                        NSCursor.pointingHand.push()
+                    } else {
+                        NSCursor.pop()
+                    }
+                }
+                .help("Unpin display")
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.16)) {
+                isRowHovering = hovering && !isPinnedDisplay
+                if !hovering {
+                    isPinButtonHovering = false
+                }
+            }
+        }
     }
 }
 
@@ -1600,7 +2427,7 @@ class DoubleBufferedVideoView: NSView {
         #if DEBUG
         return true
         #else
-        return (UserDefaults(suiteName: "io.retrace.app") ?? .standard)
+        return (UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard)
             .bool(forKey: "retrace.debug.filteredSeekDiagnostics")
         #endif
     }()
@@ -1636,12 +2463,14 @@ class DoubleBufferedVideoView: NSView {
         playerViewA = createPlayerView()
         playerA = AVPlayer()
         playerA.actionAtItemEnd = .pause
+        playerA.automaticallyWaitsToMinimizeStalling = false
         playerViewA.player = playerA
 
         // Create player B
         playerViewB = createPlayerView()
         playerB = AVPlayer()
         playerB.actionAtItemEnd = .pause
+        playerB.automaticallyWaitsToMinimizeStalling = false
         playerViewB.player = playerB
 
         // Add both to view hierarchy
@@ -1692,6 +2521,7 @@ class DoubleBufferedVideoView: NSView {
         if playerA == nil {
             let player = AVPlayer()
             player.actionAtItemEnd = .pause
+            player.automaticallyWaitsToMinimizeStalling = false
             playerA = player
             playerViewA.player = player
         } else if playerViewA.player == nil {
@@ -1701,6 +2531,7 @@ class DoubleBufferedVideoView: NSView {
         if playerB == nil {
             let player = AVPlayer()
             player.actionAtItemEnd = .pause
+            player.automaticallyWaitsToMinimizeStalling = false
             playerB = player
             playerViewB.player = player
         } else if playerViewB.player == nil {
@@ -1793,7 +2624,9 @@ class DoubleBufferedVideoView: NSView {
 
         let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let playerItem = AVPlayerItem(asset: asset)
+        playerItem.preferredForwardBufferDuration = 0
 
+        clearCurrentItem(for: bufferPlayer)
         bufferPlayer?.replaceCurrentItem(with: playerItem)
         let tolerance = seekTolerance(for: frameRate)
         let toleranceFrames = configuredSeekToleranceFrames()
@@ -1891,8 +2724,6 @@ class DoubleBufferedVideoView: NSView {
         isPlayerAActive = true
         playerViewA?.isHidden = false
         playerViewB?.isHidden = true
-
-        Log.debug("[VideoView] Released decoder resources (\(reason))", category: .ui)
     }
 
     private func release(player: AVPlayer?, playerView: AVPlayerView?) {
@@ -1901,6 +2732,12 @@ class DoubleBufferedVideoView: NSView {
             return
         }
 
+        clearCurrentItem(for: player)
+        playerView?.player = nil
+    }
+
+    private func clearCurrentItem(for player: AVPlayer?) {
+        guard let player else { return }
         player.pause()
         player.cancelPendingPrerolls()
         if let item = player.currentItem {
@@ -1908,13 +2745,14 @@ class DoubleBufferedVideoView: NSView {
             item.asset.cancelLoading()
         }
         player.replaceCurrentItem(with: nil)
-        playerView?.player = nil
     }
 
     private func configuredSeekToleranceFrames() -> Int {
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
-        let value = defaults.integer(forKey: "retrace.debug.timelineSeekToleranceFrames")
-        return max(0, value)
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        if let value = defaults.object(forKey: "retrace.debug.timelineSeekToleranceFrames") as? NSNumber {
+            return max(0, value.intValue)
+        }
+        return 1
     }
 
     private func seekTolerance(for frameRate: Double) -> CMTime {
@@ -1978,7 +2816,7 @@ class DoubleBufferedVideoView: NSView {
         activePlayerView?.isHidden = true
 
         // Clear the old active player's item to free memory
-        oldActivePlayer?.replaceCurrentItem(with: nil)
+        clearCurrentItem(for: oldActivePlayer)
 
         // Swap roles
         isPlayerAActive.toggle()
@@ -2020,10 +2858,12 @@ struct FrameWithURLOverlay<Content: View>: View {
                 framePixelSize: framePixelSize,
                 actualFrameRect: actualFrameRect
             )
-            let shouldGuideHideControlsInContextMenu = shouldGuideHideControlsRow(
-                containerSize: geometry.size,
-                actualFrameRect: actualFrameRect
-            )
+            let highlightControlsVisibilityRow =
+                viewModel.highlightShowControlsContextMenuRow ||
+                shouldGuideHideControlsRow(
+                    containerSize: geometry.size,
+                    actualFrameRect: actualFrameRect
+                )
             let showsHyperlinkVisualOverlays = !viewModel.isInLiveMode
             let openHyperlink: (OCRHyperlinkMatch) -> Void = { match in
                 let didOpen = viewModel.openHyperlinkMatch(match)
@@ -2067,7 +2907,8 @@ struct FrameWithURLOverlay<Content: View>: View {
                             rect: rect,
                             tooltipState: SimpleTimelineViewModel.phraseLevelRedactionTooltipState(
                                 for: viewModel.currentTimelineFrame?.processingStatus ?? -1,
-                                isRevealed: viewModel.revealedRedactedNodePatches[node.id] != nil
+                                isRevealed: viewModel.revealedRedactedNodePatches[node.id] != nil,
+                            isPermanent: node.isPermanentlyRedacted
                             )
                         )
                     }
@@ -2088,7 +2929,8 @@ struct FrameWithURLOverlay<Content: View>: View {
                         rect: rect,
                         tooltipState: SimpleTimelineViewModel.phraseLevelRedactionTooltipState(
                             for: viewModel.currentTimelineFrame?.processingStatus ?? -1,
-                            isRevealed: viewModel.revealedRedactedNodePatches[node.id] != nil
+                            isRevealed: viewModel.revealedRedactedNodePatches[node.id] != nil,
+                            isPermanent: node.isPermanentlyRedacted
                         )
                     )
                 }
@@ -2249,11 +3091,8 @@ struct FrameWithURLOverlay<Content: View>: View {
                         viewModel: viewModel,
                         entries: redactionContextMenuEntries,
                         containerSize: geometry.size,
-                        onReveal: { node in
+                        onToggleReveal: { node in
                             viewModel.togglePhraseLevelRedactionReveal(for: node)
-                        },
-                        onCopyText: { node in
-                            viewModel.copyPhraseLevelRedactionText(for: node)
                         }
                     )
                 }
@@ -2285,7 +3124,7 @@ struct FrameWithURLOverlay<Content: View>: View {
                             isPresented: $viewModel.showContextMenu,
                             location: viewModel.contextMenuLocation,
                             containerSize: geometry.size,
-                            highlightHideControlsRow: shouldGuideHideControlsInContextMenu
+                            highlightControlsVisibilityRow: highlightControlsVisibilityRow
                         )
                     }
                 }
@@ -2350,7 +3189,7 @@ struct FrameWithURLOverlay<Content: View>: View {
                 width: liveImage.representations.first?.pixelsWide ?? Int(liveImage.size.width),
                 height: liveImage.representations.first?.pixelsHigh ?? Int(liveImage.size.height)
             )
-        } else if let videoInfo = viewModel.currentVideoInfo,
+        } else if let videoInfo = viewModel.displayedPrimaryVideoInfo,
            let width = videoInfo.width,
            let height = videoInfo.height {
             frameSize = CGSize(width: width, height: height)
@@ -2711,7 +3550,7 @@ struct FrameZoomIndicator: View {
         HStack(spacing: .spacingS) {
             Image(systemName: zoomScale > 1.0 ? "plus.magnifyingglass" : "minus.magnifyingglass")
                 .font(.retraceCaption)
-            Text("\(Int(zoomScale * 100))%")
+            Text(TimelineZoomSettings.percentLabel(forScale: zoomScale))
                 .font(.retraceCaption.monospacedDigit())
         }
         .foregroundColor(.white)
@@ -2728,8 +3567,11 @@ struct FrameZoomIndicator: View {
 private struct DemystifiedRevealPatchView: View {
     let patch: NSImage
     let size: CGSize
+    let isVisible: Bool
 
     @State private var revealProgress: CGFloat = 0
+
+    private static let revealAnimation = Animation.spring(response: 0.46, dampingFraction: 0.84)
 
     var body: some View {
         ZStack {
@@ -2760,9 +3602,14 @@ private struct DemystifiedRevealPatchView: View {
         .compositingGroup()
         .clipShape(RoundedRectangle(cornerRadius: 4))
         .onAppear {
-            revealProgress = 0
-            withAnimation(.spring(response: 0.46, dampingFraction: 0.84)) {
-                revealProgress = 1
+            revealProgress = isVisible ? 0 : 1
+            withAnimation(Self.revealAnimation) {
+                revealProgress = isVisible ? 1 : 0
+            }
+        }
+        .onChange(of: isVisible) { visible in
+            withAnimation(Self.revealAnimation) {
+                revealProgress = visible ? 1 : 0
             }
         }
     }
@@ -2787,11 +3634,14 @@ struct RedactedNodeRevealOverlay: View {
                         for: processingStatus,
                         isTooltipActive: isTooltipActive
                     )
+                    let patch = viewModel.revealedRedactedNodePatches[node.id]
+                        ?? viewModel.hidingRedactedNodePatches[node.id]
                     ZStack {
-                        if let patch = viewModel.revealedRedactedNodePatches[node.id] {
+                        if let patch {
                             DemystifiedRevealPatchView(
                                 patch: patch,
-                                size: CGSize(width: rect.width, height: rect.height)
+                                size: CGSize(width: rect.width, height: rect.height),
+                                isVisible: viewModel.revealedRedactedNodePatches[node.id] != nil
                             )
                                 .frame(width: rect.width, height: rect.height)
                         }
@@ -2855,12 +3705,15 @@ struct ZoomedRedactedNodeRevealOverlay: View {
                         for: processingStatus,
                         isTooltipActive: isTooltipActive
                     )
+                    let patch = viewModel.revealedRedactedNodePatches[node.id]
+                        ?? viewModel.hidingRedactedNodePatches[node.id]
 
                     ZStack {
-                        if let patch = viewModel.revealedRedactedNodePatches[node.id] {
+                        if let patch {
                             DemystifiedRevealPatchView(
                                 patch: patch,
-                                size: CGSize(width: rect.width, height: rect.height)
+                                size: CGSize(width: rect.width, height: rect.height),
+                                isVisible: viewModel.revealedRedactedNodePatches[node.id] != nil
                             )
                                 .frame(width: rect.width, height: rect.height)
                         }
@@ -2932,15 +3785,13 @@ struct RedactionTooltipOverlay: View {
     @ObservedObject var viewModel: SimpleTimelineViewModel
     let entries: [RedactedNodeContextMenuEntry]
     let containerSize: CGSize
-    let onReveal: (OCRNodeWithText) -> Void
-    let onCopyText: (OCRNodeWithText) -> Void
+    let onToggleReveal: (OCRNodeWithText) -> Void
     @State private var escapeMonitor: Any?
-    @State private var hoveredNodeIDs: Set<Int> = []
-    @State private var hoveredButtonIDs: Set<Int> = []
+    @State private var hoveredNodeID: Int?
 
-    private let buttonHeight: CGFloat = 30
+    private let tooltipHeight: CGFloat = TimelineHoverTooltipStyle.height
     private let edgePadding: CGFloat = 14
-    private let buttonOverlap: CGFloat = 2
+    private let tooltipGap: CGFloat = 10
 
     private var hoverEntries: [RedactionTooltipHoverEntry] {
         entries.compactMap { entry in
@@ -2957,7 +3808,8 @@ struct RedactionTooltipOverlay: View {
         ZStack(alignment: .topLeading) {
             RedactionTooltipHoverTracker(
                 entries: hoverEntries,
-                onHoveredNodeChanged: handleHoveredNodeChanged
+                onHoveredNodeChanged: handleHoveredNodeChanged,
+                onPrimaryClick: handlePrimaryClick(at:)
             )
             .frame(width: containerSize.width, height: containerSize.height)
 
@@ -2968,32 +3820,15 @@ struct RedactionTooltipOverlay: View {
                         state: tooltipState,
                         containerSize: containerSize,
                         edgePadding: edgePadding,
-                        buttonHeight: buttonHeight,
-                        buttonOverlap: buttonOverlap
+                        tooltipHeight: tooltipHeight,
+                        tooltipGap: tooltipGap
                     )
 
-                    if isTooltipVisible(for: entry.node.id) {
-                        Group {
-                            if tooltipState.isInteractive {
-                                Button {
-                                    handlePrimaryAction(for: entry.node, state: tooltipState)
-                                } label: {
-                                    tooltipLabel(for: tooltipState)
-                                }
-                                .buttonStyle(.plain)
-                            } else {
-                                tooltipLabel(for: tooltipState)
-                                    .contentShape(Capsule())
-                                    .onTapGesture {
-                                        // Disabled-looking queued state still absorbs direct taps.
-                                    }
-                            }
-                        }
+                    if hoveredNodeID == entry.node.id {
+                        tooltipLabel(for: tooltipState)
                         .frame(width: tooltipFrame.width, height: tooltipFrame.height)
                         .offset(x: tooltipFrame.minX, y: tooltipFrame.minY)
-                        .onHover { hovering in
-                            updateButtonHoverState(hovering, for: entry.node.id)
-                        }
+                        .allowsHitTesting(false)
                         .transition(.opacity.combined(with: .scale(scale: 0.94)))
                         .zIndex(1)
                     }
@@ -3001,26 +3836,23 @@ struct RedactionTooltipOverlay: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .animation(.easeOut(duration: 0.12), value: hoveredNodeIDs)
-        .animation(.easeOut(duration: 0.12), value: hoveredButtonIDs)
+        .animation(.easeOut(duration: 0.12), value: hoveredNodeID)
         .onChange(of: entries.map(\.node.id)) { nodeIDs in
-            let visibleNodeIDs = Set(nodeIDs)
-            hoveredNodeIDs.formIntersection(visibleNodeIDs)
-            hoveredButtonIDs.formIntersection(visibleNodeIDs)
+            if let hoveredNodeID, !nodeIDs.contains(hoveredNodeID) {
+                clearHoveredNode()
+            }
         }
         .onAppear {
             guard escapeMonitor == nil else { return }
             escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                 guard event.keyCode == 53 else { return event }
-                guard !hoveredNodeIDs.isEmpty || !hoveredButtonIDs.isEmpty else { return event }
-                hoveredNodeIDs.removeAll()
-                hoveredButtonIDs.removeAll()
+                guard hoveredNodeID != nil else { return event }
+                clearHoveredNode()
                 return nil
             }
         }
         .onDisappear {
-            hoveredNodeIDs.removeAll()
-            hoveredButtonIDs.removeAll()
+            clearHoveredNode()
             if let escapeMonitor {
                 NSEvent.removeMonitor(escapeMonitor)
                 self.escapeMonitor = nil
@@ -3028,19 +3860,17 @@ struct RedactionTooltipOverlay: View {
         }
     }
 
-    private func isTooltipVisible(for nodeID: Int) -> Bool {
-        hoveredNodeIDs.contains(nodeID) || hoveredButtonIDs.contains(nodeID)
-    }
-
     private func handleHoveredNodeChanged(_ nodeID: Int?) {
-        hoveredNodeIDs.removeAll()
-
         guard let nodeID,
               let hoveredEntry = hoverEntries.first(where: { $0.nodeID == nodeID }) else {
+            clearHoveredNode()
             return
         }
 
-        hoveredNodeIDs.insert(nodeID)
+        guard hoveredNodeID != nodeID else { return }
+
+        hoveredNodeID = nodeID
+        viewModel.showRedactionTooltip(for: nodeID)
         viewModel.showRedactionTooltip(for: nodeID, state: hoveredEntry.tooltipState)
     }
 
@@ -3049,21 +3879,27 @@ struct RedactionTooltipOverlay: View {
         state: SimpleTimelineViewModel.PhraseLevelRedactionTooltipState
     ) {
         switch state {
-        case .queued:
+        case .queued, .permanent:
             break
-        case .reveal:
-            onReveal(node)
-        case .copyText:
-            onCopyText(node)
+        case .reveal, .hide:
+            onToggleReveal(node)
         }
     }
 
-    private func updateButtonHoverState(_ isHovering: Bool, for nodeID: Int) {
-        if isHovering {
-            hoveredButtonIDs.insert(nodeID)
-        } else {
-            hoveredButtonIDs.remove(nodeID)
+    private func handlePrimaryClick(at location: CGPoint) -> Bool {
+        guard let matchedEntry = entries.first(where: { Self.triggerFrame(for: $0.rect).contains(location) }),
+              let tooltipState = matchedEntry.tooltipState,
+              tooltipState.isInteractive else {
+            return false
         }
+
+        handlePrimaryAction(for: matchedEntry.node, state: tooltipState)
+        return true
+    }
+
+    private func clearHoveredNode() {
+        hoveredNodeID = nil
+        viewModel.dismissRedactionTooltip()
     }
 
     static func triggerFrame(for rect: CGRect) -> CGRect {
@@ -3078,14 +3914,7 @@ struct RedactionTooltipOverlay: View {
     private func tooltipWidth(
         for state: SimpleTimelineViewModel.PhraseLevelRedactionTooltipState
     ) -> CGFloat {
-        switch state {
-        case .queued:
-            return 94
-        case .reveal:
-            return 78
-        case .copyText:
-            return 92
-        }
+        TimelineHoverTooltipStyle.width(for: state.tooltipText)
     }
 
     private func tooltipForegroundColor(
@@ -3097,30 +3926,25 @@ struct RedactionTooltipOverlay: View {
     private func tooltipBackgroundColor(
         for state: SimpleTimelineViewModel.PhraseLevelRedactionTooltipState
     ) -> Color {
-        state.isInteractive ? Color.black.opacity(0.84) : Color.black.opacity(0.58)
-    }
-
-    private func tooltipBorderColor(
-        for state: SimpleTimelineViewModel.PhraseLevelRedactionTooltipState
-    ) -> Color {
-        state.isInteractive ? Color.white.opacity(0.22) : Color.white.opacity(0.12)
+        state.isInteractive
+            ? TimelineHoverTooltipStyle.backgroundColor
+            : TimelineHoverTooltipStyle.backgroundColor.opacity(0.72)
     }
 
     @ViewBuilder
     private func tooltipLabel(
         for state: SimpleTimelineViewModel.PhraseLevelRedactionTooltipState
     ) -> some View {
-        Text(state.title)
-            .font(.system(size: 11, weight: .semibold))
+        Text(state.tooltipText)
+            .font(TimelineHoverTooltipStyle.font)
             .foregroundColor(tooltipForegroundColor(for: state))
-            .frame(width: tooltipWidth(for: state), height: buttonHeight)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, TimelineHoverTooltipStyle.horizontalPadding)
+            .padding(.vertical, TimelineHoverTooltipStyle.verticalPadding)
             .background(
                 Capsule()
                     .fill(tooltipBackgroundColor(for: state))
-            )
-            .overlay(
-                Capsule()
-                    .stroke(tooltipBorderColor(for: state), lineWidth: 1)
             )
     }
 
@@ -3129,18 +3953,10 @@ struct RedactionTooltipOverlay: View {
         state: SimpleTimelineViewModel.PhraseLevelRedactionTooltipState,
         containerSize: CGSize,
         edgePadding: CGFloat = 14,
-        buttonHeight: CGFloat = 30,
-        buttonOverlap: CGFloat = 2
+        tooltipHeight: CGFloat = 28,
+        tooltipGap: CGFloat = 10
     ) -> CGRect {
-        let tooltipWidth: CGFloat
-        switch state {
-        case .queued:
-            tooltipWidth = 94
-        case .reveal:
-            tooltipWidth = 78
-        case .copyText:
-            tooltipWidth = 92
-        }
+        let tooltipWidth = TimelineHoverTooltipStyle.width(for: state.tooltipText)
 
         var originX = rect.midX - (tooltipWidth / 2)
         originX = min(
@@ -3148,19 +3964,19 @@ struct RedactionTooltipOverlay: View {
             containerSize.width - tooltipWidth - edgePadding
         )
 
-        let preferredTopY = rect.minY - buttonHeight + buttonOverlap
-        let fallbackBottomY = rect.maxY - buttonOverlap
+        let preferredTopY = rect.minY - tooltipHeight - tooltipGap
+        let fallbackBottomY = rect.maxY + tooltipGap
         let originY: CGFloat
         if preferredTopY >= edgePadding {
             originY = preferredTopY
         } else {
             originY = min(
                 max(fallbackBottomY, edgePadding),
-                containerSize.height - buttonHeight - edgePadding
+                containerSize.height - tooltipHeight - edgePadding
             )
         }
 
-        return CGRect(x: originX, y: originY, width: tooltipWidth, height: buttonHeight)
+        return CGRect(x: originX, y: originY, width: tooltipWidth, height: tooltipHeight)
     }
 }
 
@@ -3173,10 +3989,12 @@ private struct RedactionTooltipHoverEntry: Equatable {
 private struct RedactionTooltipHoverTracker: NSViewRepresentable {
     let entries: [RedactionTooltipHoverEntry]
     let onHoveredNodeChanged: (Int?) -> Void
+    let onPrimaryClick: (CGPoint) -> Bool
 
     func makeNSView(context: Context) -> RedactionTooltipHoverTrackingView {
         let view = RedactionTooltipHoverTrackingView()
         view.onHoveredNodeChanged = onHoveredNodeChanged
+        view.onPrimaryClick = onPrimaryClick
         return view
     }
 
@@ -3184,6 +4002,7 @@ private struct RedactionTooltipHoverTracker: NSViewRepresentable {
         let didEntriesChange = nsView.entries != entries
         nsView.entries = entries
         nsView.onHoveredNodeChanged = onHoveredNodeChanged
+        nsView.onPrimaryClick = onPrimaryClick
         if didEntriesChange || !nsView.hasPerformedInitialHoverSync {
             nsView.refreshHoverStateForCurrentMouseLocation()
             nsView.hasPerformedInitialHoverSync = true
@@ -3194,12 +4013,35 @@ private struct RedactionTooltipHoverTracker: NSViewRepresentable {
 private final class RedactionTooltipHoverTrackingView: NSView {
     var entries: [RedactionTooltipHoverEntry] = []
     var onHoveredNodeChanged: ((Int?) -> Void)?
+    var onPrimaryClick: ((CGPoint) -> Bool)?
     var hasPerformedInitialHoverSync = false
 
     private var trackingArea: NSTrackingArea?
+    private var localMouseDownMonitor: Any?
 
     override var isFlipped: Bool {
         true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        hasPerformedInitialHoverSync = false
+        if window == nil {
+            removeLocalMouseDownMonitor()
+        } else {
+            installLocalMouseDownMonitorIfNeeded()
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            removeLocalMouseDownMonitor()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    deinit {
+        removeLocalMouseDownMonitor()
     }
 
     override func updateTrackingAreas() {
@@ -3241,6 +4083,27 @@ private final class RedactionTooltipHoverTrackingView: NSView {
         guard let window else { return }
         let location = convert(window.mouseLocationOutsideOfEventStream, from: nil)
         onHoveredNodeChanged?(hoveredNodeID(at: location))
+    }
+
+    private func installLocalMouseDownMonitorIfNeeded() {
+        guard localMouseDownMonitor == nil else { return }
+
+        localMouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            guard let self, let eventWindow = event.window, eventWindow == self.window else {
+                return event
+            }
+
+            let location = self.convert(event.locationInWindow, from: nil)
+            guard self.onPrimaryClick?(location) == true else { return event }
+            return nil
+        }
+    }
+
+    private func removeLocalMouseDownMonitor() {
+        if let localMouseDownMonitor {
+            NSEvent.removeMonitor(localMouseDownMonitor)
+            self.localMouseDownMonitor = nil
+        }
     }
 
     private func hoveredNodeID(at location: CGPoint) -> Int? {
@@ -3456,8 +4319,6 @@ struct ZoomUnifiedOverlay<Content: View>: View {
         // For enter transition, we animate from 0 to 1
         // For final state, progress is 1.0
         let progress: CGFloat = (isTransitioning || isExitTransitioning) ? animationProgress : 1.0
-
-        let _ = Log.debug("[ZoomDismiss] ZoomUnifiedOverlay rendered - isTransitioning: \(isTransitioning), isExitTransitioning: \(isExitTransitioning), progress: \(progress)", category: .ui)
 
         // Convert zoomRegion from actualFrameRect-normalized coords to screen coords
         // The normalized Y from screenToNormalizedCoords is already in "top-down" space (0=top, 1=bottom)
@@ -3775,38 +4636,12 @@ struct ZoomActionMenu: View {
     }
 
     private func copyZoomedImageToClipboard() {
-        getZoomedImage { image in
-            guard let image = image else { return }
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            pasteboard.writeObjects([image])
-        }
+        viewModel.copyZoomedRegionImage()
         viewModel.exitZoomRegion()
     }
 
     private func copyTextFromZoomRegion() {
-        // Get text from OCR nodes within the zoom region
-        let textInRegion = viewModel.ocrNodes
-            .filter { node in
-                let nodeRight = node.x + node.width
-                let nodeBottom = node.y + node.height
-                let regionRight = zoomRegion.origin.x + zoomRegion.width
-                let regionBottom = zoomRegion.origin.y + zoomRegion.height
-
-                return nodeRight > zoomRegion.origin.x &&
-                       node.x < regionRight &&
-                       nodeBottom > zoomRegion.origin.y &&
-                       node.y < regionBottom
-            }
-            .sorted { ($0.y, $0.x) < ($1.y, $1.x) }  // Sort top-to-bottom, left-to-right
-            .map { $0.text }
-            .joined(separator: " ")
-
-        if !textInRegion.isEmpty {
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            pasteboard.setString(textInRegion, forType: .string)
-        }
+        viewModel.copyZoomedRegionText()
         viewModel.exitZoomRegion()
     }
 
@@ -4119,7 +4954,6 @@ struct ZoomedTextSelectionNSView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: ZoomedSelectionView, context: Context) {
-        Log.debug("[ZoomedTextSelectionNSView] updateNSView called, selectionStart=\(viewModel.selectionStart != nil)", category: .ui)
         nsView.zoomRegion = zoomRegion
         nsView.enlargedSize = enlargedSize
 
@@ -4151,8 +4985,14 @@ struct ZoomedTextSelectionNSView: NSViewRepresentable {
             let textLength = node.text.count
             let visibleStartFraction = (clippedX - node.x) / node.width
             let visibleEndFraction = (clippedRight - node.x) / node.width
-            let visibleStartChar = Int(visibleStartFraction * CGFloat(textLength))
-            let visibleEndChar = Int(visibleEndFraction * CGFloat(textLength))
+            let visibleStartChar = OCRTextLayoutEstimator.characterIndex(
+                in: node.text,
+                atFraction: visibleStartFraction
+            )
+            let visibleEndChar = OCRTextLayoutEstimator.characterIndex(
+                in: node.text,
+                atFraction: visibleEndFraction
+            )
 
             // Extract only the visible portion of text
             let visibleText: String
@@ -4196,6 +5036,7 @@ struct ZoomedTextSelectionNSView: NSViewRepresentable {
                 rect: rect,
                 text: visibleText,
                 selectionRange: adjustedSelectionRange,
+                isRedacted: node.isRedacted,
                 visibleCharOffset: visibleStartChar,
                 originalX: node.x,
                 originalY: node.y,
@@ -4212,11 +5053,18 @@ struct ZoomedTextSelectionNSView: NSViewRepresentable {
 
 /// Custom NSView for text selection within the zoomed region
 class ZoomedSelectionView: NSView {
+    enum CursorMode: Equatable {
+        case none
+        case iBeam
+        case pointingHand
+    }
+
     struct NodeData {
         let id: Int
         let rect: NSRect
         let text: String
         let selectionRange: (start: Int, end: Int)?
+        let isRedacted: Bool
         /// Offset of the first visible character (for clipped nodes)
         let visibleCharOffset: Int
         /// Original normalized coordinates (for debugging hit-testing)
@@ -4245,13 +5093,13 @@ class ZoomedSelectionView: NSView {
     private var commandDragStartPoint: CGPoint?
     private var commandDragCurrentPoint: CGPoint?
     private var trackingArea: NSTrackingArea?
-    private var isShowingIBeamCursor = false
+    private var cursorMode: CursorMode = .none
     private let boundingBoxPadding: CGFloat = 8.0
 
     override var acceptsFirstResponder: Bool { true }
 
     deinit {
-        if isShowingIBeamCursor {
+        if cursorMode != .none {
             NSCursor.pop()
         }
     }
@@ -4279,28 +5127,50 @@ class ZoomedSelectionView: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
-        if isShowingIBeamCursor {
-            NSCursor.pop()
-            isShowingIBeamCursor = false
-        }
+        applyCursorMode(.none)
     }
 
-    private func isNearAnyNode(screenPoint: CGPoint) -> Bool {
-        nodeData.contains { node in
-            node.rect.insetBy(dx: -boundingBoxPadding, dy: -boundingBoxPadding).contains(screenPoint)
+    private func applyCursorMode(_ mode: CursorMode) {
+        guard mode != cursorMode else { return }
+
+        if cursorMode != .none {
+            NSCursor.pop()
         }
+
+        switch mode {
+        case .none:
+            break
+        case .iBeam:
+            NSCursor.iBeam.push()
+        case .pointingHand:
+            NSCursor.pointingHand.push()
+        }
+
+        cursorMode = mode
+    }
+
+    static func preferredCursorMode(
+        at screenPoint: CGPoint,
+        nodeData: [NodeData],
+        boundingBoxPadding: CGFloat = 8
+    ) -> CursorMode {
+        guard let node = nodeData.first(where: {
+            $0.rect.insetBy(dx: -boundingBoxPadding, dy: -boundingBoxPadding).contains(screenPoint)
+        }) else {
+            return .none
+        }
+
+        return node.isRedacted ? .pointingHand : .iBeam
     }
 
     private func updateCursorForLocation(_ location: CGPoint) {
-        let isNearNode = isNearAnyNode(screenPoint: location)
-
-        if isNearNode && !isShowingIBeamCursor {
-            NSCursor.iBeam.push()
-            isShowingIBeamCursor = true
-        } else if !isNearNode && isShowingIBeamCursor {
-            NSCursor.pop()
-            isShowingIBeamCursor = false
-        }
+        applyCursorMode(
+            Self.preferredCursorMode(
+                at: location,
+                nodeData: nodeData,
+                boundingBoxPadding: boundingBoxPadding
+            )
+        )
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -4425,13 +5295,16 @@ class ZoomedSelectionView: NSView {
             let textLength = node.text.count
             guard textLength > 0 else { continue }
 
-            let startFraction = CGFloat(range.start) / CGFloat(textLength)
-            let endFraction = CGFloat(range.end) / CGFloat(textLength)
+            let spanFractions = OCRTextLayoutEstimator.spanFractions(
+                in: node.text,
+                start: range.start,
+                end: range.end
+            )
 
             let highlightRect = NSRect(
-                x: node.rect.origin.x + node.rect.width * startFraction,
+                x: node.rect.origin.x + node.rect.width * spanFractions.start,
                 y: node.rect.origin.y,
-                width: node.rect.width * (endFraction - startFraction),
+                width: node.rect.width * max(spanFractions.end - spanFractions.start, 0),
                 height: node.rect.height
             )
 
@@ -4883,9 +5756,11 @@ struct TextSelectionOverlay: NSViewRepresentable {
                 id: node.id,
                 rect: rect,
                 text: node.text,
-                selectionRange: selectionRange
+                selectionRange: selectionRange,
+                isRedacted: node.isRedacted
             )
         }
+        nsView.searchHighlightedRects = searchHighlightedRects()
 
         nsView.containerSize = containerSize
         nsView.actualFrameRect = actualFrameRect
@@ -4907,12 +5782,37 @@ struct TextSelectionOverlay: NSViewRepresentable {
 
         nsView.needsDisplay = true
     }
+
+    private func searchHighlightedRects() -> [CGRect] {
+        guard viewModel.isShowingSearchHighlight else { return [] }
+
+        return viewModel.searchHighlightNodes.flatMap { match in
+            let rects = match.ranges.compactMap { range -> CGRect? in
+                let rect = TextSelectionView.searchHighlightRect(
+                    for: match.node,
+                    range: range,
+                    in: actualFrameRect
+                )
+                return rect.isEmpty ? nil : rect
+            }
+
+            if rects.isEmpty {
+                let fallbackRect = TextSelectionView.searchHighlightRect(
+                    for: match.node,
+                    in: actualFrameRect
+                )
+                return fallbackRect.isEmpty ? [] : [fallbackRect]
+            }
+
+            return rects
+        }
+    }
 }
 
 /// Custom NSView for text selection with mouse tracking
 /// Supports both text selection (normal drag) and zoom region (Shift+Drag)
 class TextSelectionView: NSView {
-    private enum CursorMode {
+    enum CursorMode: Equatable {
         case none
         case iBeam
         case pointingHand
@@ -4924,6 +5824,7 @@ class TextSelectionView: NSView {
         let rect: NSRect
         let text: String
         let selectionRange: (start: Int, end: Int)?  // Character range selected within this node
+        let isRedacted: Bool
     }
 
     struct HyperlinkEntry {
@@ -4932,6 +5833,7 @@ class TextSelectionView: NSView {
     }
 
     var nodeData: [NodeData] = []
+    var searchHighlightedRects: [CGRect] = []
     var containerSize: CGSize = .zero
     var actualFrameRect: CGRect = .zero
     var hyperlinkEntries: [HyperlinkEntry] = []
@@ -5011,18 +5913,6 @@ class TextSelectionView: NSView {
         applyCursorMode(.none)
     }
 
-    /// Check if a screen point is near any OCR bounding box (within padding tolerance)
-    private func isNearAnyNode(screenPoint: CGPoint) -> Bool {
-        for node in nodeData {
-            // Expand the rect by padding on all sides
-            let expandedRect = node.rect.insetBy(dx: -boundingBoxPadding, dy: -boundingBoxPadding)
-            if expandedRect.contains(screenPoint) {
-                return true
-            }
-        }
-        return false
-    }
-
     /// Returns the hyperlink entry near the point, if any.
     private func hyperlinkEntryContaining(screenPoint: CGPoint) -> HyperlinkEntry? {
         for entry in hyperlinkEntries {
@@ -5053,6 +5943,65 @@ class TextSelectionView: NSView {
         cursorMode = mode
     }
 
+    static func preferredCursorMode(
+        at screenPoint: CGPoint,
+        nodeData: [NodeData],
+        hyperlinkEntries: [HyperlinkEntry],
+        searchHighlightedRects: [CGRect] = [],
+        boundingBoxPadding: CGFloat = 8,
+        hyperlinkPadding: CGFloat = 3
+    ) -> CursorMode {
+        if searchHighlightedRects.contains(where: { $0.contains(screenPoint) }) {
+            return .pointingHand
+        }
+
+        if hyperlinkEntries.contains(where: {
+            $0.rect.insetBy(dx: -hyperlinkPadding, dy: -hyperlinkPadding).contains(screenPoint)
+        }) {
+            return .pointingHand
+        }
+
+        guard let node = nodeData.first(where: {
+            $0.rect.insetBy(dx: -boundingBoxPadding, dy: -boundingBoxPadding).contains(screenPoint)
+        }) else {
+            return .none
+        }
+
+        return node.isRedacted ? .pointingHand : .iBeam
+    }
+
+    static func searchHighlightRect(
+        for node: OCRNodeWithText,
+        in actualFrameRect: CGRect
+    ) -> CGRect {
+        let rect = CGRect(
+            x: actualFrameRect.origin.x + (node.x * actualFrameRect.width),
+            y: actualFrameRect.origin.y + ((1.0 - node.y - node.height) * actualFrameRect.height),
+            width: node.width * actualFrameRect.width,
+            height: node.height * actualFrameRect.height
+        )
+        return SearchHighlightOverlay.paddedHighlightRect(rect, within: actualFrameRect)
+    }
+
+    static func searchHighlightRect(
+        for node: OCRNodeWithText,
+        range: Range<String.Index>,
+        in actualFrameRect: CGRect
+    ) -> CGRect {
+        guard !node.text.isEmpty else {
+            return searchHighlightRect(for: node, in: actualFrameRect)
+        }
+
+        let spanFractions = OCRTextLayoutEstimator.spanFractions(in: node.text, range: range)
+        let rect = CGRect(
+            x: actualFrameRect.origin.x + ((node.x + (node.width * spanFractions.start)) * actualFrameRect.width),
+            y: actualFrameRect.origin.y + ((1.0 - node.y - node.height) * actualFrameRect.height),
+            width: node.width * max(spanFractions.end - spanFractions.start, 0) * actualFrameRect.width,
+            height: node.height * actualFrameRect.height
+        )
+        return SearchHighlightOverlay.paddedHighlightRect(rect, within: actualFrameRect)
+    }
+
     /// Re-evaluate cursor using the current pointer location when overlays/data update
     /// without a fresh mouse-move event.
     func refreshCursorForCurrentMouseLocation() {
@@ -5072,17 +6021,16 @@ class TextSelectionView: NSView {
 
     /// Update cursor based on whether we're near an OCR bounding box
     private func updateCursorForLocation(_ location: CGPoint) {
-        let hyperlinkEntry = hyperlinkEntryContaining(screenPoint: location)
-        let isNearNode = isNearAnyNode(screenPoint: location)
-        let targetMode: CursorMode = if hyperlinkEntry != nil {
-            .pointingHand
-        } else if isNearNode {
-            .iBeam
-        } else {
-            .none
-        }
-
-        applyCursorMode(targetMode)
+        applyCursorMode(
+            Self.preferredCursorMode(
+                at: location,
+                nodeData: nodeData,
+                hyperlinkEntries: hyperlinkEntries,
+                searchHighlightedRects: searchHighlightedRects,
+                boundingBoxPadding: boundingBoxPadding,
+                hyperlinkPadding: hyperlinkPadding
+            )
+        )
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -5224,13 +6172,16 @@ class TextSelectionView: NSView {
             let textLength = node.text.count
             guard textLength > 0 else { continue }
 
-            let startFraction = CGFloat(range.start) / CGFloat(textLength)
-            let endFraction = CGFloat(range.end) / CGFloat(textLength)
+            let spanFractions = OCRTextLayoutEstimator.spanFractions(
+                in: node.text,
+                start: range.start,
+                end: range.end
+            )
 
             let highlightRect = NSRect(
-                x: node.rect.origin.x + node.rect.width * startFraction,
+                x: node.rect.origin.x + node.rect.width * spanFractions.start,
                 y: node.rect.origin.y,
-                width: node.rect.width * (endFraction - startFraction),
+                width: node.rect.width * max(spanFractions.end - spanFractions.start, 0),
                 height: node.rect.height
             )
             highlightRects.append(highlightRect)
@@ -5323,11 +6274,6 @@ struct DeleteConfirmationDialog: View {
                     Text("Choose to delete this frame or the entire segment.")
                         .font(.retraceCallout)
                         .foregroundColor(.white.opacity(0.6))
-
-                    Text("Note: Removes from database only. Video files remain on disk.")
-                        .font(.retraceCaption2)
-                        .foregroundColor(.white.opacity(0.4))
-                        .italic()
                 }
                 .multilineTextAlignment(.center)
 
@@ -5402,15 +6348,7 @@ struct DeleteConfirmationDialog: View {
                 .padding(.top, 8)
             }
             .padding(32)
-            .background(
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(Color(white: 0.15))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16)
-                            .stroke(Color.white.opacity(0.1), lineWidth: 1)
-                    )
-            )
-            .shadow(color: .black.opacity(0.5), radius: 30, y: 10)
+            .retraceMattePanel(addPadding: false, cornerRadius: 16)
         }
         .transition(.opacity.combined(with: .scale(scale: 0.95)))
         .animation(.spring(response: 0.3, dampingFraction: 0.8), value: true)
@@ -5429,19 +6367,13 @@ struct SearchHighlightOverlay: View {
     @State private var highlightScale: CGFloat = 0.3
 
     @State private var tooltipAnchorPoint: CGPoint?
-    @State private var tooltipSourceRect: CGRect?
-    @State private var isHoveringHighlightedNode = false
-    @State private var isHoveringTooltipButton = false
-    @State private var hasPushedTooltipCursor = false
-    @State private var tooltipHideWorkItem: DispatchWorkItem?
 
-    private let tooltipSize = CGSize(width: 210, height: 34)
+    private let tooltipSize = CGSize(
+        width: TimelineHoverTooltipStyle.width(for: "Copy All Highlighted Text"),
+        height: TimelineHoverTooltipStyle.height
+    )
     private let tooltipInset: CGFloat = 12
-    private let tooltipGap: CGFloat = 8
-    private let highlightHorizontalPaddingFraction: CGFloat = 0.12
-    private let highlightVerticalPaddingFraction: CGFloat = 0.14
-    private let tooltipHideDelay: TimeInterval = 0.18
-    private let tooltipHoverExitDelay: TimeInterval = 0.12
+    private let tooltipGap: CGFloat = 10
 
     private var liveMatches: [(node: OCRNodeWithText, ranges: [Range<String.Index>])] {
         viewModel.searchHighlightNodes
@@ -5455,56 +6387,29 @@ struct SearchHighlightOverlay: View {
             SearchHighlightHoverTracker(
                 highlightedRects: highlightedRects,
                 onHoverLocationChanged: handleHoverLocationChanged,
-                onInteractionLocationChanged: handleInteractionLocationChanged
+                onPrimaryClick: handlePrimaryClick(at:)
             )
             .frame(width: containerSize.width, height: containerSize.height)
 
             if let tooltipPosition = tooltipPosition {
-                Button {
-                    viewModel.copySearchHighlightedTextByLine(from: liveMatches)
-                    dismissTooltip()
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "doc.on.doc.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text("Copy ALL highlighted text")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
+                Text("Copy All Highlighted Text")
+                    .font(TimelineHoverTooltipStyle.font)
                     .foregroundColor(.white)
-                    .frame(width: tooltipSize.width, height: tooltipSize.height)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, TimelineHoverTooltipStyle.horizontalPadding)
+                    .padding(.vertical, TimelineHoverTooltipStyle.verticalPadding)
                     .background(
                         Capsule()
-                            .fill(isHoveringTooltipButton ? Color.blue.opacity(0.90) : Color.black.opacity(0.72))
-                            .overlay(
-                                Capsule()
-                                    .stroke(isHoveringTooltipButton ? Color.white.opacity(0.55) : Color.white.opacity(0.25), lineWidth: 1)
-                            )
+                            .fill(TimelineHoverTooltipStyle.backgroundColor)
                     )
-                    .shadow(color: .black.opacity(isHoveringTooltipButton ? 0.45 : 0.35), radius: isHoveringTooltipButton ? 14 : 10, y: 6)
-                    .scaleEffect(isHoveringTooltipButton ? 1.03 : 1.0)
-                    .animation(.easeOut(duration: 0.12), value: isHoveringTooltipButton)
-                }
-                .buttonStyle(.plain)
-                .help("Copy ALL highlighted text")
-                .offset(x: tooltipPosition.x, y: tooltipPosition.y)
-                .onHover { isHovering in
-                    isHoveringTooltipButton = isHovering
-                    updateTooltipCursor(isHovering: isHovering)
-                    if isHovering {
-                        cancelTooltipHide()
-                    } else if !isHoveringHighlightedNode {
-                        scheduleTooltipHide(after: tooltipHoverExitDelay)
-                    }
-                }
+                    .shadow(color: .black.opacity(0.28), radius: 8, y: 4)
+                    .offset(x: tooltipPosition.x, y: tooltipPosition.y)
+                    .allowsHitTesting(false)
             }
         }
         .onAppear {
-            tooltipAnchorPoint = nil
-            tooltipSourceRect = nil
-            isHoveringHighlightedNode = false
-            isHoveringTooltipButton = false
-            updateTooltipCursor(isHovering: false)
-            cancelTooltipHide()
+            dismissTooltip()
 
             // Animate the scale from 0.3 to 1.0 with spring
             withAnimation(.spring(response: 0.4, dampingFraction: 0.7, blendDuration: 0)) {
@@ -5512,19 +6417,19 @@ struct SearchHighlightOverlay: View {
             }
         }
         .onDisappear {
-            cancelTooltipHide()
-            tooltipAnchorPoint = nil
-            tooltipSourceRect = nil
-            isHoveringHighlightedNode = false
-            isHoveringTooltipButton = false
-            updateTooltipCursor(isHovering: false)
+            dismissTooltip()
         }
     }
 
     private var highlightLayer: some View {
         Group {
             if highlightedRects.isEmpty {
-                Color.clear
+                if viewModel.isSearchResultNavigationModeActive,
+                   viewModel.searchHighlightMode == .matchedNodes {
+                    Color.black.opacity(0.25)
+                } else {
+                    Color.clear
+                }
             } else {
                 ZStack {
                     // Dark overlay
@@ -5592,197 +6497,87 @@ struct SearchHighlightOverlay: View {
         }
     }
 
-    private var tooltipFrame: CGRect? {
-        guard let tooltipPosition else { return nil }
-        return CGRect(origin: tooltipPosition, size: tooltipSize)
-    }
-
-    private var tooltipInteractionSafeZone: CGRect? {
-        guard let tooltipFrame else { return nil }
-        return Self.tooltipInteractionSafeZone(
-            tooltipFrame: tooltipFrame,
-            sourceRect: tooltipSourceRect
-        )
-    }
-
     private func handleHoverLocationChanged(_ location: CGPoint?) {
-        guard let location else {
-            isHoveringHighlightedNode = false
-            if !isHoveringTooltipButton {
-                scheduleTooltipHide(after: tooltipHideDelay)
-            }
-            return
-        }
-
-        if let hoveredRect = highlightedRects.first(where: { $0.contains(location) }) {
-            isHoveringHighlightedNode = true
-            cancelTooltipHide()
-            tooltipAnchorPoint = CGPoint(x: hoveredRect.midX, y: hoveredRect.minY)
-            tooltipSourceRect = hoveredRect
-            return
-        }
-
-        isHoveringHighlightedNode = false
-
-        if let tooltipInteractionSafeZone,
-           tooltipInteractionSafeZone.contains(location) {
-            cancelTooltipHide()
-            return
-        }
-
-        if !isHoveringTooltipButton {
-            scheduleTooltipHide(after: tooltipHideDelay)
-        }
-    }
-
-    private func handleInteractionLocationChanged(_ location: CGPoint) {
-        guard Self.shouldDismissTooltip(
-            for: location,
-            highlightedRects: highlightedRects,
-            tooltipFrame: tooltipFrame
-        ) else {
-            return
-        }
-
-        dismissTooltip()
-    }
-
-    private func scheduleTooltipHide(after delay: TimeInterval) {
-        cancelTooltipHide()
-        let workItem = DispatchWorkItem {
+        guard let location,
+              let hoveredRect = highlightedRects.first(where: { $0.contains(location) }) else {
             dismissTooltip()
+            return
         }
-        tooltipHideWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+
+        tooltipAnchorPoint = CGPoint(x: hoveredRect.midX, y: hoveredRect.minY)
     }
 
-    private func cancelTooltipHide() {
-        tooltipHideWorkItem?.cancel()
-        tooltipHideWorkItem = nil
+    private func handlePrimaryClick(at location: CGPoint) -> Bool {
+        guard highlightedRects.contains(where: { $0.contains(location) }) else {
+            return false
+        }
+
+        viewModel.copySearchHighlightedTextByLine(from: liveMatches)
+        dismissTooltip()
+        return true
     }
 
     private func dismissTooltip() {
-        cancelTooltipHide()
         tooltipAnchorPoint = nil
-        tooltipSourceRect = nil
-        isHoveringHighlightedNode = false
-        isHoveringTooltipButton = false
-        updateTooltipCursor(isHovering: false)
-    }
-
-    private func updateTooltipCursor(isHovering: Bool) {
-        if isHovering {
-            guard !hasPushedTooltipCursor else { return }
-            NSCursor.pointingHand.push()
-            hasPushedTooltipCursor = true
-        } else {
-            guard hasPushedTooltipCursor else { return }
-            NSCursor.pop()
-            hasPushedTooltipCursor = false
-        }
-    }
-
-    static func tooltipInteractionSafeZone(
-        tooltipFrame: CGRect,
-        sourceRect: CGRect?
-    ) -> CGRect {
-        var safeZone = tooltipFrame.insetBy(dx: -10, dy: -8)
-        guard let sourceRect else { return safeZone }
-
-        let sourceConnectionY = tooltipFrame.midY < sourceRect.midY ? sourceRect.minY : sourceRect.maxY
-        let sourceAnchorRect = CGRect(
-            x: sourceRect.midX - 12,
-            y: sourceConnectionY - 12,
-            width: 24,
-            height: 24
-        )
-        let bridgeCenterX = (sourceRect.midX + tooltipFrame.midX) / 2
-        let bridgeWidth = abs(sourceRect.midX - tooltipFrame.midX) + 24
-        let bridgeMinY = min(sourceConnectionY, tooltipFrame.minY) - 8
-        let bridgeMaxY = max(sourceConnectionY, tooltipFrame.maxY) + 8
-        let bridgeRect = CGRect(
-            x: bridgeCenterX - (bridgeWidth / 2),
-            y: bridgeMinY,
-            width: max(bridgeWidth, 1),
-            height: max(bridgeMaxY - bridgeMinY, 1)
-        )
-
-        safeZone = safeZone.union(sourceAnchorRect)
-        safeZone = safeZone.union(bridgeRect)
-        return safeZone
     }
 
     static func shouldDismissTooltip(
         for location: CGPoint,
         highlightedRects: [CGRect],
-        tooltipFrame: CGRect?
+        tooltipFrame _: CGRect?
     ) -> Bool {
-        if highlightedRects.contains(where: { $0.contains(location) }) {
-            return false
-        }
-        if let tooltipFrame, tooltipFrame.contains(location) {
-            return false
-        }
-        return true
+        return !highlightedRects.contains(where: { $0.contains(location) })
+    }
+
+    static func paddedHighlightRect(_ rect: CGRect, within frameRect: CGRect) -> CGRect {
+        guard !rect.isEmpty else { return .zero }
+        guard !frameRect.isEmpty else { return rect }
+
+        // Push the border slightly beyond the OCR bounds so it does not sit directly on the glyphs.
+        let horizontalOutset = min(max(rect.height * 0.21, 4), 10)
+        let verticalOutset = min(max(rect.height * 0.12, 3), 8)
+        return rect
+            .insetBy(dx: -horizontalOutset, dy: -verticalOutset)
+            .intersection(frameRect)
     }
 
     private func screenRect(for node: OCRNodeWithText) -> CGRect {
-        CGRect(
+        let rect = CGRect(
             x: actualFrameRect.origin.x + (node.x * actualFrameRect.width),
             y: actualFrameRect.origin.y + (node.y * actualFrameRect.height),
             width: node.width * actualFrameRect.width,
             height: node.height * actualFrameRect.height
         )
+        return Self.paddedHighlightRect(rect, within: actualFrameRect)
     }
 
     private func screenRect(
         for node: OCRNodeWithText,
         range: Range<String.Index>
     ) -> CGRect {
-        let textCount = node.text.count
-        guard textCount > 0 else { return screenRect(for: node) }
+        guard !node.text.isEmpty else { return screenRect(for: node) }
 
-        let lowerBound = node.text.distance(from: node.text.startIndex, to: range.lowerBound)
-        let upperBound = node.text.distance(from: node.text.startIndex, to: range.upperBound)
-        let clampedLowerBound = min(max(lowerBound, 0), textCount - 1)
-        let clampedUpperBound = min(max(upperBound, clampedLowerBound + 1), textCount)
+        let spanFractions = OCRTextLayoutEstimator.spanFractions(in: node.text, range: range)
 
-        let startFraction = CGFloat(clampedLowerBound) / CGFloat(textCount)
-        let endFraction = CGFloat(clampedUpperBound) / CGFloat(textCount)
-        let horizontalPadding = min(
-            highlightHorizontalPaddingFraction / CGFloat(textCount),
-            startFraction
+        let rect = CGRect(
+            x: actualFrameRect.origin.x + ((node.x + (node.width * spanFractions.start)) * actualFrameRect.width),
+            y: actualFrameRect.origin.y + (node.y * actualFrameRect.height),
+            width: node.width * max(spanFractions.end - spanFractions.start, 0) * actualFrameRect.width,
+            height: node.height * actualFrameRect.height
         )
-        let trailingPadding = min(
-            highlightHorizontalPaddingFraction / CGFloat(textCount),
-            max(0, 1.0 - endFraction)
-        )
-        let paddedStartFraction = max(0, startFraction - horizontalPadding)
-        let paddedEndFraction = min(1.0, endFraction + trailingPadding)
-        let widthFraction = max(
-            paddedEndFraction - paddedStartFraction,
-            1.0 / CGFloat(textCount)
-        )
-        let verticalPadding = node.height * highlightVerticalPaddingFraction
-
-        return CGRect(
-            x: actualFrameRect.origin.x + ((node.x + (node.width * paddedStartFraction)) * actualFrameRect.width),
-            y: actualFrameRect.origin.y + ((node.y - verticalPadding) * actualFrameRect.height),
-            width: node.width * min(widthFraction, 1.0) * actualFrameRect.width,
-            height: min(node.height + (verticalPadding * 2), max(0, 1.0 - max(0, node.y - verticalPadding))) * actualFrameRect.height
-        )
+        return Self.paddedHighlightRect(rect, within: actualFrameRect)
     }
 }
 
 private struct SearchHighlightHoverTracker: NSViewRepresentable {
     let highlightedRects: [CGRect]
     let onHoverLocationChanged: (CGPoint?) -> Void
-    let onInteractionLocationChanged: (CGPoint) -> Void
+    let onPrimaryClick: (CGPoint) -> Bool
 
     func makeNSView(context: Context) -> SearchHighlightHoverTrackingView {
         let view = SearchHighlightHoverTrackingView()
         view.onHoverLocationChanged = onHoverLocationChanged
-        view.onInteractionLocationChanged = onInteractionLocationChanged
+        view.onPrimaryClick = onPrimaryClick
         return view
     }
 
@@ -5790,7 +6585,7 @@ private struct SearchHighlightHoverTracker: NSViewRepresentable {
         let didRectsChange = nsView.highlightedRects != highlightedRects
         nsView.highlightedRects = highlightedRects
         nsView.onHoverLocationChanged = onHoverLocationChanged
-        nsView.onInteractionLocationChanged = onInteractionLocationChanged
+        nsView.onPrimaryClick = onPrimaryClick
         if didRectsChange || !nsView.hasPerformedInitialHoverSync {
             nsView.refreshHoverStateForCurrentMouseLocation()
             nsView.hasPerformedInitialHoverSync = true
@@ -5801,7 +6596,7 @@ private struct SearchHighlightHoverTracker: NSViewRepresentable {
 private final class SearchHighlightHoverTrackingView: NSView {
     var highlightedRects: [CGRect] = []
     var onHoverLocationChanged: ((CGPoint?) -> Void)?
-    var onInteractionLocationChanged: ((CGPoint) -> Void)?
+    var onPrimaryClick: ((CGPoint) -> Bool)?
     var hasPerformedInitialHoverSync = false
 
     private var trackingArea: NSTrackingArea?
@@ -5877,15 +6672,15 @@ private final class SearchHighlightHoverTrackingView: NSView {
         guard localMouseDownMonitor == nil else { return }
 
         localMouseDownMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+            matching: .leftMouseDown
         ) { [weak self] event in
             guard let self, let eventWindow = event.window, eventWindow == self.window else {
                 return event
             }
 
             let location = self.convert(event.locationInWindow, from: nil)
-            self.onInteractionLocationChanged?(location)
-            return event
+            guard self.onPrimaryClick?(location) == true else { return event }
+            return nil
         }
     }
 
@@ -6109,6 +6904,86 @@ struct DebugFrameIDBadge: View {
     @State private var showCopiedFeedback = false
     @State private var isHovering = false
 
+    private var renderedMediaText: String {
+        if viewModel.currentFrameStillDisplayMode == .waitingFallback {
+            return viewModel.currentFrameStillUsesFreshCaptureSource ? "live still (fallback)" : "decoded still (fallback)"
+        }
+
+        if viewModel.isInLiveMode {
+            return viewModel.liveScreenshot != nil ? "live still" : "--"
+        }
+
+        switch viewModel.currentFrameMediaDisplayMode {
+        case .still:
+            return viewModel.currentFrameStillUsesFreshCaptureSource ? "live still" : "decoded still"
+        case .decodedVideo:
+            return "decoded video"
+        case .noContent:
+            return "--"
+        }
+    }
+
+    private var renderedMediaColor: Color {
+        if viewModel.currentFrameStillDisplayMode == .waitingFallback {
+            return viewModel.currentFrameStillUsesFreshCaptureSource ? .blue.opacity(0.9) : .orange.opacity(0.85)
+        }
+
+        if viewModel.isInLiveMode {
+            return viewModel.liveScreenshot != nil ? .blue.opacity(0.9) : .white.opacity(0.5)
+        }
+
+        switch viewModel.currentFrameMediaDisplayMode {
+        case .still:
+            return viewModel.currentFrameStillUsesFreshCaptureSource ? .blue.opacity(0.9) : .green.opacity(0.85)
+        case .decodedVideo:
+            return .cyan.opacity(0.9)
+        case .noContent:
+            return .white.opacity(0.5)
+        }
+    }
+
+    private var videoReencodeText: String {
+        guard let videoInfo = viewModel.displayedPrimaryVideoInfo else {
+            return "n/a"
+        }
+
+        return videoInfo.isVideoReencoded ? "yes" : "no"
+    }
+
+    private var videoReencodeColor: Color {
+        guard let videoInfo = viewModel.displayedPrimaryVideoInfo else {
+            return .blue.opacity(0.8)
+        }
+
+        return videoInfo.isVideoReencoded ? .green.opacity(0.85) : .white.opacity(0.75)
+    }
+
+    private var bitrateText: String {
+        guard let videoInfo = viewModel.displayedPrimaryVideoInfo,
+              let bitsPerSecond = videoInfo.averageBitrateBitsPerSecond,
+              bitsPerSecond.isFinite,
+              bitsPerSecond > 0 else {
+            return "--"
+        }
+
+        if bitsPerSecond >= 1_000_000 {
+            return String(format: "%.2f Mbps", bitsPerSecond / 1_000_000)
+        }
+
+        return String(format: "%.0f kbps", bitsPerSecond / 1_000)
+    }
+
+    private var kibPerFrameText: String {
+        guard let videoInfo = viewModel.displayedPrimaryVideoInfo,
+              let kibPerFrame = videoInfo.kibibytesPerFrame,
+              kibPerFrame.isFinite,
+              kibPerFrame > 0 else {
+            return "--"
+        }
+
+        return String(format: "%.1f", kibPerFrame)
+    }
+
     var body: some View {
         Button(action: {
             viewModel.copyCurrentFrameID()
@@ -6139,11 +7014,23 @@ struct DebugFrameIDBadge: View {
                             .foregroundColor(.white.opacity(0.5))
                     }
 
+                    Text("Memory JPEG: \(viewModel.currentFrameHasInMemoryJPEGCache ? "yes" : "no")")
+                        .font(.retraceMonoSmall)
+                        .foregroundColor(viewModel.currentFrameHasInMemoryJPEGCache ? .green.opacity(0.85) : .white.opacity(0.7))
+
                     // Debug: Show video frame index being requested
-                    if let videoInfo = viewModel.currentVideoInfo {
+                    if let videoInfo = viewModel.displayedPrimaryVideoInfo {
                         Text("VidIdx: \(videoInfo.frameIndex)")
                             .font(.retraceMonoSmall)
                             .foregroundColor(.orange.opacity(0.8))
+
+                        Text("Bitrate: \(bitrateText)")
+                            .font(.retraceMonoSmall)
+                            .foregroundColor(.white.opacity(0.85))
+
+                        Text("KiB/f: \(kibPerFrameText)")
+                            .font(.retraceMonoSmall)
+                            .foregroundColor(.white.opacity(0.78))
                     }
 
                     // Debug: Show processing status
@@ -6172,17 +7059,21 @@ struct DebugFrameIDBadge: View {
                             )
                     }
 
+                    Text("Re-encoded: \(videoReencodeText)")
+                        .font(.retraceMonoSmall)
+                        .foregroundColor(videoReencodeColor)
+
+                    Text("Shown: \(renderedMediaText)")
+                        .font(.retraceMonoSmall)
+                        .foregroundColor(renderedMediaColor)
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color(white: 0.15).opacity(0.9))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(isHovering ? Color.white.opacity(0.3) : Color.white.opacity(0.15), lineWidth: 0.5)
+            .timelineGlassSurface(
+                .chip,
+                cornerRadius: 8,
+                borderColor: isHovering ? Color.white.opacity(0.3) : Color.white.opacity(0.15)
             )
         }
         .buttonStyle(.plain)
@@ -6298,15 +7189,7 @@ struct DebugBrowserURLWindow: View {
             .frame(maxHeight: 170)
         }
         .frame(width: 720, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color(white: 0.1).opacity(0.95))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.white.opacity(0.2), lineWidth: 0.8)
-        )
-        .shadow(color: .black.opacity(0.4), radius: 20, y: 8)
+        .retraceMattePanel(addPadding: false, cornerRadius: 10)
         .offset(
             x: panelPosition.width + dragOffset.width,
             y: panelPosition.height + dragOffset.height
@@ -6328,6 +7211,60 @@ struct DebugBrowserURLWindow: View {
         }
 
         return lines.joined(separator: "\n")
+    }
+}
+
+/// The action stays in place while its spinner and label communicate progress.
+struct FrameTextScanButton: View {
+    @ObservedObject var viewModel: SimpleTimelineViewModel
+
+    private var title: String {
+        switch viewModel.frameTextScanState {
+        case .idle: return "Scan Text"
+        case .scanning: return "Scanning Text…"
+        case .ready: return "Text Ready"
+        case .empty: return "No Text Found"
+        case .failed: return "Scan Failed · Retry"
+        case .protected: return "Protected Frame"
+        }
+    }
+
+    private var symbol: String {
+        switch viewModel.frameTextScanState {
+        case .ready: return "checkmark.circle"
+        case .failed: return "arrow.clockwise"
+        case .protected: return "lock"
+        default: return "text.viewfinder"
+        }
+    }
+
+    var body: some View {
+        Button { viewModel.scanCurrentFrameText() } label: {
+            HStack(spacing: 6) {
+                if viewModel.frameTextScanState == .scanning {
+                    ProgressView().controlSize(.small)
+                        .frame(width: 16, height: 16)
+                } else {
+                    Image(systemName: symbol).frame(width: 16, height: 16)
+                }
+                Text(title)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                viewModel.frameTextScanState == .scanning ? Color.accentColor.opacity(0.25) : Color.black.opacity(0.65),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+            .foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
+        .disabled(!viewModel.canScanCurrentFrameText || viewModel.frameTextScanState == .scanning)
+        .help(viewModel.frameTextScanState == .protected
+              ? "Scanning is unavailable while privacy processing is pending or the frame contains redacted text."
+              : "Scan text in this frame (⌘⇧O). Text is available for this viewing session.")
+        .accessibilityLabel(title)
+        .accessibilityHint("Recognize text in the current frame. Command Shift O.")
     }
 }
 
@@ -6393,14 +7330,7 @@ struct OCRStatusIndicator: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color(white: 0.15).opacity(0.9))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(statusColor.opacity(0.4), lineWidth: 0.5)
-            )
+            .timelineGlassSurface(.chip, cornerRadius: 8, borderColor: statusColor.opacity(0.4))
             .transition(.opacity.combined(with: .scale(scale: 0.9)))
             .animation(.easeInOut(duration: 0.2), value: viewModel.ocrStatus)
         }
@@ -6417,7 +7347,7 @@ struct DeveloperActionsMenu: View {
     let onClose: () -> Void
     @State private var isHovering = false
     @State private var showReprocessFeedback = false
-    @AppStorage("showFrameIDs", store: timelineSettingsStore) private var showFrameIDs = SettingsDefaults.showFrameIDs
+    @AppStorage("showFrameIDs", store: timelineSettingsStore) private var showFrameCard = SettingsDefaults.showFrameIDs
 
     /// Whether the current frame can be reprocessed (only Retrace frames)
     private var canReprocess: Bool {
@@ -6432,8 +7362,8 @@ struct DeveloperActionsMenu: View {
                 }
             }) {
                 Label(
-                    showFrameIDs ? "Hide Frame ID" : "Show Frame ID",
-                    systemImage: "number.circle"
+                    showFrameCard ? "Hide Frame Card" : "Show Frame Card",
+                    systemImage: "info.square"
                 )
             }
 
@@ -6502,7 +7432,7 @@ struct DeveloperActionsMenu: View {
 
             // Open Video File button - opens in QuickTime at the current frame's timestamp
             Button(action: {
-                guard let videoInfo = viewModel.currentVideoInfo else { return }
+                guard let videoInfo = viewModel.displayedPrimaryVideoInfo else { return }
                 let originalPath = videoInfo.videoPath
                 let timeInSeconds = videoInfo.timeInSeconds
 
@@ -6547,7 +7477,7 @@ struct DeveloperActionsMenu: View {
             }) {
                 Label("Open Video File", systemImage: "play.rectangle")
             }
-            .disabled(viewModel.currentVideoInfo == nil)
+            .disabled(viewModel.displayedPrimaryVideoInfo == nil)
 
         } label: {
             HStack(spacing: 4) {
@@ -6560,13 +7490,10 @@ struct DeveloperActionsMenu: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color(white: 0.15).opacity(0.9))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(isHovering ? Color.orange.opacity(0.5) : Color.white.opacity(0.15), lineWidth: 0.5)
+            .timelineGlassSurface(
+                .chip,
+                cornerRadius: 8,
+                borderColor: isHovering ? Color.orange.opacity(0.5) : Color.white.opacity(0.15)
             )
         }
         .menuStyle(.borderlessButton)
@@ -6604,6 +7531,70 @@ struct DeveloperActionsMenu: View {
 }
 #endif
 
+// MARK: - Controls Hidden Restore Hint Banner
+
+/// Banner displayed after Cmd+H hides the timeline controls.
+/// Guides the user to right-click anywhere on the frame to restore them.
+struct ControlsHiddenRestoreHintBanner: View {
+    let onDismiss: () -> Void
+    private var scale: CGFloat { TimelineScaleFactor.current }
+
+    var body: some View {
+        TimelineHintBanner(style: .capsule, scale: scale, onDismiss: onDismiss) {
+            Image(systemName: "menubar.arrow.down.rectangle")
+                .font(.system(size: 16 * scale, weight: .medium))
+                .foregroundColor(.white.opacity(0.9))
+
+            Text("Controls hidden")
+                .font(.system(size: 15 * scale, weight: .medium))
+                .foregroundColor(.white.opacity(0.92))
+
+            Rectangle()
+                .fill(Color.white.opacity(0.28))
+                .frame(width: 1, height: 16 * scale)
+
+            KeyboardBadge(symbol: "Right-click")
+
+            Text("on screen to bring them back")
+                .font(.system(size: 14 * scale, weight: .medium))
+                .foregroundColor(.white.opacity(0.76))
+        }
+    }
+}
+
+/// Banner displayed after hidden-state cache expiry snaps the timeline to the newest frame.
+/// Reminds the user that Cmd+Z restores the previous playhead position.
+struct PositionRecoveryHintBanner: View {
+    let onDismiss: () -> Void
+    private var scale: CGFloat { TimelineScaleFactor.current }
+
+    var body: some View {
+        TimelineHintBanner(style: .capsule, scale: scale, onDismiss: onDismiss) {
+            Image(systemName: "arrow.uturn.backward.circle.fill")
+                .font(.system(size: 16 * scale, weight: .medium))
+                .foregroundColor(.white.opacity(0.9))
+
+            Text("Lost your place?")
+                .font(.system(size: 15 * scale, weight: .medium))
+                .foregroundColor(.white.opacity(0.92))
+
+            Rectangle()
+                .fill(Color.white.opacity(0.28))
+                .frame(width: 1, height: 16 * scale)
+
+            Text("Press")
+                .font(.system(size: 14 * scale, weight: .medium))
+                .foregroundColor(.white.opacity(0.76))
+
+            KeyboardBadge(symbol: "⌘ Z")
+
+            Text("to return to your previous position")
+                .font(.system(size: 14 * scale, weight: .medium))
+                .foregroundColor(.white.opacity(0.76))
+        }
+    }
+}
+
 // MARK: - Text Selection Hint Banner
 
 /// Banner displayed at the top of the screen when user attempts text selection
@@ -6612,7 +7603,7 @@ struct TextSelectionHintBanner: View {
     let onDismiss: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
+        TimelineHintBanner(style: .card, onDismiss: onDismiss) {
             // Info icon
             Image(systemName: "info.circle.fill")
                 .font(.retraceHeadline)
@@ -6646,17 +7637,27 @@ struct TextSelectionHintBanner: View {
                     .foregroundColor(.white.opacity(0.5))
                 KeyboardBadge(symbol: "⊹ Drag")
             }
+        }
+    }
+}
 
-            // Dismiss button
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.retraceCaption2Bold)
-                    .foregroundColor(.white.opacity(0.6))
-                    .frame(width: 24, height: 24)
-                    .background(Color.white.opacity(0.1))
-                    .clipShape(Circle())
-            }
-            .buttonStyle(.plain)
+/// Persistent banner shown while a display is pinned in the stack.
+struct PinnedDisplayBanner: View {
+    let displayLabel: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "pin.fill")
+                .font(.retraceHeadline)
+                .foregroundColor(.white.opacity(0.9))
+
+            Text("Pinned Display:")
+                .font(.retraceCaption)
+                .foregroundColor(.white.opacity(0.7))
+
+            Text(displayLabel)
+                .font(.retraceCaptionMedium)
+                .foregroundColor(.white.opacity(0.92))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -6672,13 +7673,113 @@ struct TextSelectionHintBanner: View {
     }
 }
 
+private struct SearchResultNavigationToast: View {
+    let state: SearchViewModel.ResultNavigationState
+    let onNavigatePrevious: () -> Void
+    let onNavigateNext: () -> Void
+    private var scale: CGFloat { TimelineScaleFactor.current }
+
+    var body: some View {
+        VStack(alignment: .center, spacing: 10 * scale) {
+            HStack(spacing: 10 * scale) {
+                Image(systemName: "text.magnifyingglass")
+                    .font(.system(size: 16 * scale, weight: .medium))
+                    .foregroundColor(.white.opacity(0.9))
+
+                Text("\(state.currentPosition) of \(state.loadedCount)\(state.canLoadMore || state.isLoadingMore ? "+" : "")")
+                    .font(.system(size: 15 * scale, weight: .medium))
+                    .foregroundColor(.white.opacity(0.88))
+                    .monospacedDigit()
+            }
+
+            HStack(spacing: 10 * scale) {
+                SearchResultNavigationButton(
+                    systemImage: "chevron.left",
+                    isDisabled: !state.canNavigatePrevious,
+                    tooltipText: "⌘ ⇧ ←",
+                    scale: scale,
+                    action: onNavigatePrevious
+                )
+
+                SearchResultNavigationButton(
+                    systemImage: "chevron.right",
+                    isDisabled: !state.canNavigateNext && !state.canLoadMore,
+                    tooltipText: "⌘ ⇧ →",
+                    scale: scale,
+                    action: onNavigateNext
+                )
+            }
+
+            if state.isLoadingMore {
+                HStack(spacing: 6 * scale) {
+                    SpinnerView(size: 12 * scale, lineWidth: 1.8, color: .white.opacity(0.85))
+                    Text("Loading more")
+                        .font(.system(size: 14 * scale, weight: .medium))
+                        .foregroundColor(.white.opacity(0.76))
+                }
+            }
+        }
+        .padding(.horizontal, 16 * scale)
+        .padding(.vertical, 12 * scale)
+        .timelineGlassSurface(.banner, cornerRadius: 18 * scale)
+    }
+}
+
+private struct SearchResultNavigationButton: View {
+    let systemImage: String
+    let isDisabled: Bool
+    let tooltipText: String
+    var scale: CGFloat = 1
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 12 * scale, weight: .semibold))
+                .foregroundColor(.white.opacity(isDisabled ? 0.38 : 0.88))
+                .frame(width: 34 * scale, height: 34 * scale)
+                .background(
+                    RoundedRectangle(cornerRadius: 10 * scale)
+                        .fill(buttonBackgroundColor)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10 * scale)
+                        .stroke(Color.white.opacity(isDisabled ? 0.08 : 0.16), lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .instantTooltip(tooltipText, isVisible: $isHovering)
+        .onHover { hovering in
+            isHovering = !isDisabled && hovering
+        }
+        .onChange(of: isDisabled) { disabled in
+            if disabled {
+                isHovering = false
+            }
+        }
+        .onDisappear {
+            isHovering = false
+        }
+    }
+
+    private var buttonBackgroundColor: Color {
+        if isDisabled {
+            return Color.white.opacity(0.04)
+        }
+        return Color.white.opacity(isHovering ? 0.18 : 0.1)
+    }
+}
+
 /// Banner shown when highlighted OCR text is near the timeline tape region.
 /// Suggests hiding controls or opening the context menu for better visibility/actions.
 struct SearchHighlightControlsHintBanner: View {
     let onDismiss: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
+        TimelineHintBanner(style: .card, onDismiss: onDismiss) {
             Image(systemName: "lightbulb.fill")
                 .font(.retraceHeadline)
                 .foregroundColor(.white.opacity(0.9))
@@ -6696,28 +7797,27 @@ struct SearchHighlightControlsHintBanner: View {
             Text("to hide/show controls, or right-click.")
                 .font(.retraceCaption)
                 .foregroundColor(.white.opacity(0.7))
-
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.retraceCaption2Bold)
-                    .foregroundColor(.white.opacity(0.6))
-                    .frame(width: 24, height: 24)
-                    .background(Color.white.opacity(0.1))
-                    .clipShape(Circle())
-            }
-            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color(white: 0.2).opacity(0.95))
-                .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.white.opacity(0.15), lineWidth: 1)
-        )
+    }
+}
+
+struct TimelineTapeRightClickHintBanner: View {
+    let onDismiss: () -> Void
+
+    var body: some View {
+        TimelineHintBanner(style: .card, onDismiss: onDismiss) {
+            Image(systemName: "lightbulb.fill")
+                .font(.retraceHeadline)
+                .foregroundColor(.white.opacity(0.9))
+
+            Text("Hint: You can also right-click the timeline tape to open the same tape menu!")
+                .font(.retraceCaptionMedium)
+                .foregroundColor(.white.opacity(0.9))
+
+            // Text("That works even if the hover bubble disappears while you scroll.")
+                .font(.retraceCaption)
+                .foregroundColor(.white.opacity(0.7))
+        }
     }
 }
 
@@ -6731,7 +7831,7 @@ struct ScrollOrientationHintBanner: View {
     @State private var isSwitchHovered = false
 
     var body: some View {
-        HStack(spacing: 12) {
+        TimelineHintBanner(style: .card, onDismiss: onDismiss) {
             // Direction icon
             Image(systemName: isHorizontal ? "arrow.up.arrow.down" : "arrow.left.arrow.right")
                 .font(.retraceHeadline)
@@ -6772,28 +7872,104 @@ struct ScrollOrientationHintBanner: View {
                 }
             }
 
-            // Dismiss button
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.retraceCaption2Bold)
-                    .foregroundColor(.white.opacity(0.6))
-                    .frame(width: 24, height: 24)
-                    .background(Color.white.opacity(0.1))
-                    .clipShape(Circle())
-            }
-            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color(white: 0.2).opacity(0.95))
-                .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.white.opacity(0.15), lineWidth: 1)
-        )
+    }
+}
+
+private struct TimelineHintOverlayStack<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    private var scale: CGFloat { TimelineScaleFactor.current }
+
+    var body: some View {
+        VStack(spacing: 10 * scale) {
+            content()
+        }
+        .padding(.top, 60)
+        .padding(.horizontal, .spacingL)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+}
+
+private enum TimelineHintBannerStyle {
+    case capsule
+    case card
+}
+
+private struct TimelineHintBanner<Content: View>: View {
+    let style: TimelineHintBannerStyle
+    var scale: CGFloat = 1
+    let onDismiss: (() -> Void)?
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        HStack(spacing: 12 * scale) {
+            content()
+
+            if let onDismiss {
+                TimelineHintDismissButton(scale: scale, onDismiss: onDismiss)
+            }
+        }
+        .padding(.horizontal, horizontalPadding)
+        .padding(.vertical, verticalPadding)
+        .timelineGlassSurface(.banner, cornerRadius: style.cornerRadius(scale: scale))
+    }
+
+    private var horizontalPadding: CGFloat {
+        switch style {
+        case .capsule:
+            18 * scale
+        case .card:
+            16
+        }
+    }
+
+    private var verticalPadding: CGFloat {
+        switch style {
+        case .capsule:
+            10 * scale
+        case .card:
+            10
+        }
+    }
+
+}
+
+private extension TimelineHintBannerStyle {
+    func cornerRadius(scale: CGFloat) -> CGFloat {
+        switch self {
+        case .capsule:
+            return 999
+        case .card:
+            return 10
+        }
+    }
+}
+
+private struct TimelineHintDismissButton: View {
+    var scale: CGFloat = 1
+    let onDismiss: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: onDismiss) {
+            Image(systemName: "xmark")
+                .font(.system(size: 11 * scale, weight: .bold))
+                .foregroundColor(.white.opacity(isHovering ? 0.88 : 0.66))
+                .frame(width: 24 * scale, height: 24 * scale)
+                .background(
+                    Circle()
+                        .fill(Color.white.opacity(isHovering ? 0.16 : 0.1))
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovering = hovering
+            if hovering {
+                NSCursor.pointingHand.push()
+            } else {
+                NSCursor.pop()
+            }
+        }
     }
 }
 
@@ -6830,15 +8006,7 @@ private struct RedactionReasonBanner: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .frame(maxWidth: 680)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color(white: 0.13).opacity(0.94))
-                .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.orange.opacity(0.35), lineWidth: 1)
-        )
+        .timelineGlassSurface(.banner, cornerRadius: 10, borderColor: Color.orange.opacity(0.35))
         .allowsHitTesting(false)
         .help("Current frame is redacted")
     }
@@ -7011,6 +8179,10 @@ struct RightClickOverlay: ViewModifier {
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { event in
             guard let window = event.window else { return event }
 
+            if FocusableTextInputSupport.shouldDeferRightClickToTextInput(window: window, event: event) {
+                return event
+            }
+
             // Get click location in window coordinates (origin at bottom-left of window)
             let windowLocation = event.locationInWindow
 
@@ -7125,7 +8297,7 @@ struct FloatingContextMenu: View {
     @Binding var isPresented: Bool
     let location: CGPoint
     let containerSize: CGSize
-    let highlightHideControlsRow: Bool
+    let highlightControlsVisibilityRow: Bool
 
     // Menu dimensions (approximate)
     private let menuWidth: CGFloat = 272
@@ -7147,7 +8319,7 @@ struct FloatingContextMenu: View {
             ContextMenuContent(
                 viewModel: viewModel,
                 showMenu: $isPresented,
-                highlightHideControlsRow: highlightHideControlsRow
+                highlightControlsVisibilityRow: highlightControlsVisibilityRow
             )
                 .retraceMenuContainer()
                 .fixedSize()
@@ -7247,6 +8419,8 @@ struct TimelineSegmentContextMenu: View {
     let location: CGPoint
     let containerSize: CGSize
 
+    @State private var showFilterSubmenu = false
+
     // Menu dimensions
     private let menuWidth: CGFloat = 208
     private let menuHeight: CGFloat = 172
@@ -7271,6 +8445,7 @@ struct TimelineSegmentContextMenu: View {
                     selectedTags: selectedTagsForContextMenu,
                     onHoverChanged: { isHovering in
                         viewModel.isHoveringAddTagButton = isHovering
+                        if isHovering { showFilterSubmenu = false }
                         if isHovering && !viewModel.showTagSubmenu {
                             viewModel.recordTagSubmenuOpen(source: "context_menu_hover")
                             withAnimation(.easeOut(duration: 0.15)) {
@@ -7280,6 +8455,7 @@ struct TimelineSegmentContextMenu: View {
                         }
                     }
                 ) {
+                    showFilterSubmenu = false
                     // Toggle on click as well
                     if !viewModel.showTagSubmenu {
                         viewModel.recordTagSubmenuOpen(source: "context_menu_click")
@@ -7296,6 +8472,7 @@ struct TimelineSegmentContextMenu: View {
                     title: "Add Comment",
                     shortcut: "⌥C",
                     onHoverChanged: { isHovering in
+                        if isHovering { showFilterSubmenu = false }
                         // Close tag submenu when hovering over other items
                         if isHovering && viewModel.showTagSubmenu {
                             withAnimation(.easeOut(duration: 0.15)) {
@@ -7313,24 +8490,20 @@ struct TimelineSegmentContextMenu: View {
                     Task { await viewModel.loadCommentsForSelectedTimelineBlock() }
                 }
 
-                // Filter button
+                // Filter submenu shares the tag submenu's hover/click interaction.
                 TimelineMenuButton(
                     icon: "line.3.horizontal.decrease",
-                    title: "Filter App",
-                    shortcut: "⌥F",
-                    onHoverChanged: { isHovering in
-                        // Close submenus when hovering over other items
-                        if isHovering && (viewModel.showTagSubmenu || viewModel.showCommentSubmenu) {
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                viewModel.showTagSubmenu = false
-                                viewModel.showCommentSubmenu = false
-                                viewModel.showNewTagInput = false
-                                viewModel.newTagName = ""
-                            }
-                        }
+                    title: viewModel.activeQuickFilters.isEmpty ? "Filter" : "Filter: " + viewModel.activeQuickFilterLabel,
+                    showChevron: true,
+                    onHoverChanged: { hovering in
+                        if hovering { openFilterSubmenu() }
                     }
                 ) {
-                    viewModel.toggleQuickAppFilterForSelectedTimelineSegment()
+                    if showFilterSubmenu {
+                        showFilterSubmenu = false
+                    } else {
+                        openFilterSubmenu()
+                    }
                 }
 
                 // Hide button
@@ -7339,6 +8512,7 @@ struct TimelineSegmentContextMenu: View {
                     title: "Hide",
                     shortcut: "⌥H",
                     onHoverChanged: { isHovering in
+                        if isHovering { showFilterSubmenu = false }
                         // Close submenus when hovering over other items
                         if isHovering && (viewModel.showTagSubmenu || viewModel.showCommentSubmenu) {
                             withAnimation(.easeOut(duration: 0.15)) {
@@ -7364,6 +8538,7 @@ struct TimelineSegmentContextMenu: View {
                     shortcut: "⌫",
                     isDestructive: true,
                     onHoverChanged: { isHovering in
+                        if isHovering { showFilterSubmenu = false }
                         // Close submenus when hovering over other items
                         if isHovering && (viewModel.showTagSubmenu || viewModel.showCommentSubmenu) {
                             withAnimation(.easeOut(duration: 0.15)) {
@@ -7383,6 +8558,27 @@ struct TimelineSegmentContextMenu: View {
             .retraceMenuContainer()
             .position(adjustedPosition)
 
+            if showFilterSubmenu {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(TimelineQuickFilter.allCases, id: \.self) { filter in
+                        TimelineMenuButton(
+                            icon: filter.icon,
+                            title: filter.title,
+                            shortcut: filter.shortcut,
+                            isSelected: filter.isActive(in: viewModel.filterCriteria),
+                            isDisabled: !isQuickFilterAvailable(filter)
+                        ) {
+                            viewModel.applyQuickFilterForSelectedTimelineSegment(filter)
+                        }
+                    }
+                }
+                .padding(.vertical, 8)
+                .frame(width: 208)
+                .retraceMenuContainer()
+                .position(filterSubmenuPosition)
+                .transition(.opacity)
+            }
+
             // Tag submenu (appears when "Add Tag" is hovered/clicked)
             if viewModel.showTagSubmenu {
                 TagSubmenu(viewModel: viewModel)
@@ -7400,6 +8596,28 @@ struct TimelineSegmentContextMenu: View {
         .animation(.easeOut(duration: 0.15), value: isPresented)
         .animation(.spring(response: 0.2, dampingFraction: 0.8), value: viewModel.showTagSubmenu)
         .animation(.spring(response: 0.2, dampingFraction: 0.8), value: viewModel.showCommentSubmenu)
+    }
+
+    private func openFilterSubmenu() {
+        viewModel.showTagSubmenu = false
+        viewModel.showCommentSubmenu = false
+        viewModel.showNewTagInput = false
+        viewModel.newTagName = ""
+        showFilterSubmenu = true
+    }
+
+    private func isQuickFilterAvailable(_ filter: TimelineQuickFilter) -> Bool {
+        if filter.isActive(in: viewModel.filterCriteria) { return true }
+        guard let index = viewModel.timelineContextMenuSegmentIndex,
+              viewModel.frames.indices.contains(index) else { return false }
+        return filter.criteria(for: viewModel.frames[index].frame.metadata) != nil
+    }
+
+    private var filterSubmenuPosition: CGPoint {
+        var position = submenuPosition(rowOffset: 110, submenuWidth: 208)
+        let halfHeight: CGFloat = 56
+        position.y = min(max(position.y, edgePadding + halfHeight), containerSize.height - edgePadding - halfHeight)
+        return position
     }
 
     /// Whether menu should appear above the click
@@ -7577,233 +8795,45 @@ struct TimelineTagMenuButton: View {
 
 /// Submenu showing available tags with search/create functionality
 struct TagSubmenu: View {
+    enum Presentation {
+        case contextMenu
+        case commentOverlay
+    }
+
     @ObservedObject var viewModel: SimpleTimelineViewModel
+    let presentation: Presentation
     @State private var isHoveringSubmenu = false
     @State private var closeTask: Task<Void, Never>?
-    @State private var searchText = ""
-    @State private var highlightedTagID: Int64?
-    @State private var isHoveringSettingsButton = false
-    @FocusState private var isSearchFocused: Bool
 
-    // Filter out the "hidden" tag, apply search filter, and sort with selected tags first
-    private var visibleTags: [Tag] {
-        let nonHidden = viewModel.availableTags.filter { !$0.isHidden }
-        let filtered = searchText.isEmpty
-            ? nonHidden
-            : nonHidden.filter { $0.name.localizedCaseInsensitiveContains(searchText) }
+    init(viewModel: SimpleTimelineViewModel, presentation: Presentation = .contextMenu) {
+        self.viewModel = viewModel
+        self.presentation = presentation
+    }
 
-        // Sort: selected tags first, then alphabetically within each group
-        return filtered.sorted { tag1, tag2 in
-            let tag1Selected = viewModel.selectedSegmentTags.contains(tag1.id)
-            let tag2Selected = viewModel.selectedSegmentTags.contains(tag2.id)
-
-            if tag1Selected != tag2Selected {
-                return tag1Selected // Selected tags come first
-            }
-            return tag1.name.localizedCaseInsensitiveCompare(tag2.name) == .orderedAscending
+    private var style: CommentTagPickerStyle {
+        switch presentation {
+        case .contextMenu:
+            return .contextMenu
+        case .commentOverlay:
+            return .commentOverlay
         }
-    }
-
-    // Check if search text matches an existing tag exactly
-    private var exactTagMatch: Bool {
-        viewModel.availableTags.contains { $0.name.lowercased() == searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-    }
-
-    // Show "Create" option if there's search text that doesn't match an existing tag
-    private var showCreateOption: Bool {
-        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !exactTagMatch
-    }
-
-    private var visibleTagIDs: [Int64] {
-        visibleTags.map { $0.id.value }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Search/Create input field - always visible
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12))
-                    .foregroundColor(.white.opacity(0.5))
-
-                TextField("Search or create...", text: $searchText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .foregroundColor(.white)
-                    .focused($isSearchFocused)
-                    .onSubmit {
-                        if showCreateOption {
-                            createTagFromSearch()
-                        } else if let highlightedTagID,
-                           let highlightedTag = visibleTags.first(where: { $0.id.value == highlightedTagID }) {
-                            viewModel.toggleTagOnSelectedSegment(tag: highlightedTag)
-                        }
-                    }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.white.opacity(0.08))
-            )
-            .contentShape(Rectangle())
-            .onTapGesture {
-                isSearchFocused = true
-            }
-            .padding(.horizontal, 8)
-            .padding(.top, 4)
-            .padding(.bottom, 6)
-
-            Divider()
-                .background(Color.white.opacity(0.1))
-                .padding(.horizontal, 8)
-
-            // Tag list
-            if visibleTags.isEmpty && !showCreateOption {
-                Text("No tags found")
-                    .font(.system(size: 12))
-                    .foregroundColor(.white.opacity(0.5))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        // Existing tags that match search
-                        ForEach(visibleTags) { tag in
-                            TagSubmenuRow(
-                                tag: tag,
-                                isSelected: viewModel.selectedSegmentTags.contains(tag.id),
-                                isKeyboardHighlighted: highlightedTagID == tag.id.value,
-                                onHoverChanged: { hovering in
-                                    if hovering {
-                                        highlightedTagID = tag.id.value
-                                    }
-                                }
-                            ) {
-                                viewModel.toggleTagOnSelectedSegment(tag: tag)
-                            }
-                        }
-
-                        // "Create [searchtext]" option if search text doesn't match existing tag
-                        if showCreateOption {
-                            Button(action: createTagFromSearch) {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(LinearGradient.retraceAccentGradient)
-
-                                    Text("Create \"\(searchText.trimmingCharacters(in: .whitespacesAndNewlines))\"")
-                                        .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(LinearGradient.retraceAccentGradient)
-
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .onHover { hovering in
-                                if hovering { NSCursor.pointingHand.push() }
-                                else { NSCursor.pop() }
-                            }
-                        }
-                    }
-                }
-                .frame(maxHeight: 120) // Limit height for scrolling
-            }
-
-            Divider()
-                .background(Color.white.opacity(0.1))
-                .padding(.horizontal, 8)
-                .padding(.top, 6)
-
-            Button(action: openTagSettings) {
-                HStack(spacing: 10) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.white.opacity(0.72))
-
-                    Text("Tag Settings")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(.white.opacity(0.9))
-
-                    Spacer()
-                }
-                .padding(.leading, 0)
-                .padding(.trailing, 12)
-                .padding(.vertical, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(isHoveringSettingsButton ? Color.white.opacity(0.1) : Color.clear)
-                )
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 8)
-            .padding(.top, 4)
-            .padding(.bottom, 6)
-            .onHover { hovering in
-                withAnimation(.easeOut(duration: 0.1)) {
-                    isHoveringSettingsButton = hovering
-                }
-                if hovering { NSCursor.pointingHand.push() }
-                else { NSCursor.pop() }
-            }
-        }
-        .padding(.vertical, 2)
-        .frame(width: 180)
-        .retraceMenuContainer()
-        .onAppear {
-            // Delay focus slightly to ensure the view is in the responder chain
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                isSearchFocused = true
-            }
-            syncHighlightedTagToFirstVisibleResult()
-        }
-        .onChange(of: searchText) { _ in
-            syncHighlightedTagToFirstVisibleResult()
-        }
-        .onChange(of: visibleTagIDs) { _ in
-            syncHighlightedTagToFirstVisibleResult()
-        }
-        .onHover { hovering in
-            isHoveringSubmenu = hovering
-            if !hovering {
-                // Small delay before closing to allow mouse to move back to main menu or Add Tag button
-                closeTask?.cancel()
-                closeTask = Task {
-                    try? await Task.sleep(for: .nanoseconds(Int64(150_000_000)), clock: .continuous) // 150ms delay
-                    if !Task.isCancelled && !isHoveringSubmenu && !viewModel.isHoveringAddTagButton {
-                        await MainActor.run {
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                viewModel.showTagSubmenu = false
-                                searchText = ""
-                            }
-                        }
-                    }
-                }
-            } else {
-                // Cancel any pending close
-                closeTask?.cancel()
-            }
-        }
-    }
-
-    private func syncHighlightedTagToFirstVisibleResult() {
-        if let highlightedTagID, visibleTagIDs.contains(highlightedTagID) {
-            return
-        }
-        highlightedTagID = visibleTagIDs.first
-    }
-
-    private func createTagFromSearch() {
-        let tagName = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !tagName.isEmpty else { return }
-
-        viewModel.newTagName = tagName
-        viewModel.createAndAddTag()
-        searchText = ""
+        CommentTagPickerMenu(
+            tags: viewModel.availableTags.filter { !$0.isHidden },
+            selectedTagIDs: viewModel.selectedSegmentTags,
+            style: style,
+            onHoverChanged: handleHoverChange,
+            onSelectTag: { tag in
+                viewModel.toggleTagOnSelectedSegment(tag: tag)
+            },
+            onCreateTag: { tagName in
+                viewModel.newTagName = tagName
+                viewModel.createAndAddTag()
+            },
+            onOpenSettings: openTagSettings
+        )
     }
 
     private func openTagSettings() {
@@ -7811,13 +8841,31 @@ struct TagSubmenu: View {
         withAnimation(.easeOut(duration: 0.12)) {
             viewModel.showTagSubmenu = false
             viewModel.showTimelineContextMenu = false
-            searchText = ""
         }
 
         TimelineWindowController.shared.hideToShowDashboard()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
             DashboardWindowController.shared.show()
             NotificationCenter.default.post(name: .openSettingsTags, object: nil)
+        }
+    }
+
+    private func handleHoverChange(_ hovering: Bool) {
+        isHoveringSubmenu = hovering
+        if !hovering {
+            closeTask?.cancel()
+            closeTask = Task {
+                try? await Task.sleep(for: .nanoseconds(Int64(220_000_000)), clock: .continuous)
+                if !Task.isCancelled && !isHoveringSubmenu && !viewModel.isHoveringAddTagButton {
+                    await MainActor.run {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            viewModel.showTagSubmenu = false
+                        }
+                    }
+                }
+            }
+        } else {
+            closeTask?.cancel()
         }
     }
 }
@@ -7848,12 +8896,15 @@ struct CommentSubmenu: View {
     @State private var isRequestingNewerCommentPage = false
     @State private var pendingAnchorPinnedCommentID: SegmentCommentID?
     @State private var isNavigatingLinkedCommentFrame = false
+    @State private var commentTargetPreviewImage: NSImage?
+    @State private var isLoadingCommentTargetPreview = false
     @FocusState private var isAllCommentsSearchFieldFocused: Bool
     @FocusState private var isLinkFieldFocused: Bool
-    private let submenuWidth: CGFloat = 420
-    private let submenuHeight: CGFloat = 560
+    private let submenuWidth: CGFloat = 450
+    private let submenuHeight: CGFloat = 720
     private let sectionCornerRadius: CGFloat = 14
     private let allCommentsPageSize: Int = 10
+    private let commentTargetTagOverlayOffsetY: CGFloat = 30
 
     private enum CommentBrowserMode {
         case thread
@@ -7891,6 +8942,14 @@ struct CommentSubmenu: View {
         Self.normalizedURL(from: pendingLinkURL)
     }
 
+    private var commentTarget: CommentComposerTargetDisplayInfo? {
+        viewModel.selectedCommentComposerTarget
+    }
+
+    private var commentTargetFrameIDValue: Int64? {
+        commentTarget?.frameID.value
+    }
+
     private var isDeleteConfirmationPresented: Binding<Bool> {
         Binding(
             get: { pendingDeleteComment != nil },
@@ -7903,13 +8962,31 @@ struct CommentSubmenu: View {
         )
     }
 
+    private var shouldShowThreadSection: Bool {
+        commentBrowserMode == .thread
+    }
+
+    private var commentHeaderTitle: String {
+        commentBrowserMode == .allComments ? "All Comments" : "Comments"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             commentHeader
             if commentBrowserMode == .thread {
-                commentThreadSection
-                    .frame(maxHeight: .infinity)
-                    .layoutPriority(1)
+                commentTargetSection
+                    .fixedSize(horizontal: false, vertical: true)
+                if shouldShowThreadSection {
+                    commentThreadSection
+                        .frame(maxHeight: .infinity)
+                        .layoutPriority(1)
+                        .transition(
+                            .asymmetric(
+                                insertion: .move(edge: .top).combined(with: .opacity),
+                                removal: .scale(scale: 0.96, anchor: .top).combined(with: .opacity)
+                            )
+                        )
+                }
                 commentComposerSection
                     .fixedSize(horizontal: false, vertical: true)
             } else {
@@ -7923,6 +9000,8 @@ struct CommentSubmenu: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 15)
         .retraceMenuContainer(addPadding: false)
+        .animation(.spring(response: 0.26, dampingFraction: 0.88), value: shouldShowThreadSection)
+        .animation(.spring(response: 0.26, dampingFraction: 0.88), value: commentBrowserMode)
         .onAppear {
             installCommentKeyboardMonitor()
             commentBrowserMode = .thread
@@ -7936,12 +9015,12 @@ struct CommentSubmenu: View {
             highlightedCommentSearchResultID = nil
             isAllCommentsSearchFieldFocused = false
             viewModel.isAllCommentsBrowserActive = false
+            commentTargetPreviewImage = nil
+            isLoadingCommentTargetPreview = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 isCommentFocused = true
             }
-            if viewModel.selectedBlockComments.isEmpty && !viewModel.isLoadingBlockComments {
-                Task { await viewModel.loadCommentsForSelectedTimelineBlock() }
-            }
+            Task { await viewModel.loadTags() }
         }
         .onChange(of: commentBrowserMode) { mode in
             viewModel.isAllCommentsBrowserActive = (mode == .allComments)
@@ -7967,6 +9046,17 @@ struct CommentSubmenu: View {
         .onChange(of: viewModel.commentSearchResults.map { $0.id.value }) { _ in
             syncHighlightedCommentSearchSelection()
         }
+        .onChange(of: viewModel.showTagSubmenu) { isPresented in
+            if isPresented {
+                // Prevent the markdown editor from stealing first responder
+                // while the tag submenu search field is trying to become active.
+                isCommentFocused = false
+            } else if commentBrowserMode == .thread && !isLinkPopoverPresented {
+                DispatchQueue.main.async {
+                    isCommentFocused = true
+                }
+            }
+        }
         .onChange(of: isLinkPopoverPresented) { isPresented in
             viewModel.isCommentLinkPopoverPresented = isPresented
         }
@@ -7980,7 +9070,12 @@ struct CommentSubmenu: View {
             viewModel.isCommentLinkPopoverPresented = false
             viewModel.isAllCommentsBrowserActive = false
             isAllCommentsSearchFieldFocused = false
+            commentTargetPreviewImage = nil
+            isLoadingCommentTargetPreview = false
             viewModel.resetCommentTimelineState()
+        }
+        .task(id: commentTargetFrameIDValue) {
+            await refreshCommentTargetPreview()
         }
         .alert(
             "Delete comment?",
@@ -8000,44 +9095,28 @@ struct CommentSubmenu: View {
     }
 
     private var commentHeader: some View {
-        HStack(spacing: 12) {
+        CommentChromeHeader(title: commentHeaderTitle, onClose: onClose) {
             if commentBrowserMode == .allComments {
-                Button(action: exitAllCommentsView) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.retracePrimary.opacity(0.9))
-                        .frame(width: 24, height: 24)
-                        .background(
-                            Circle()
-                                .fill(Color.white.opacity(0.08))
-                        )
-                }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    if hovering { NSCursor.pointingHand.push() }
-                    else { NSCursor.pop() }
-                }
-            }
-
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color.white.opacity(0.08))
-                .frame(width: 34, height: 34)
-                .overlay(
-                    Image(systemName: "text.bubble.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.retracePrimary.opacity(0.92))
+                CommentChromeCircleButton(
+                    icon: "chevron.left",
+                    action: exitAllCommentsView,
+                    iconFont: .system(size: 12, weight: .semibold),
+                    baseForeground: Color.retracePrimary.opacity(0.9),
+                    hoverForeground: Color.retracePrimary.opacity(0.98),
+                    baseFill: Color.white.opacity(0.08),
+                    hoverFill: Color.white.opacity(0.12),
+                    baseStroke: .clear,
+                    hoverStroke: .clear
                 )
-
-            VStack(alignment: .leading, spacing: 0) {
-                Text(commentBrowserMode == .allComments ? "All Comments" : "Comments")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.retracePrimary)
             }
-
-            Spacer()
-
+        } accessory: {
             if commentBrowserMode == .thread {
-                Button(action: { openAllComments(anchoredAt: allCommentsLaunchAnchorComment) }) {
+                CommentChromeCapsuleButton(
+                    action: { openAllComments(anchoredAt: allCommentsLaunchAnchorComment) },
+                    horizontalPadding: 9,
+                    verticalPadding: 5,
+                    style: .accentOutline
+                ) {
                     HStack(spacing: 6) {
                         Image(systemName: "list.bullet")
                             .font(.system(size: 10, weight: .semibold))
@@ -8048,98 +9127,206 @@ struct CommentSubmenu: View {
                             .foregroundColor(.retraceSecondary.opacity(0.85))
                             .padding(.leading, 2)
                     }
-                    .foregroundColor(.retracePrimary.opacity(0.9))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(
-                        Capsule()
-                            .fill(Color.white.opacity(0.08))
-                    )
-                    .overlay(
-                        Capsule()
-                            .stroke(Color.white.opacity(0.14), lineWidth: 1)
-                    )
                 }
-                .buttonStyle(.plain)
                 .help("Open All Comments (Option+A)")
-                .onHover { hovering in
-                    if hovering { NSCursor.pointingHand.push() }
-                    else { NSCursor.pop() }
-                }
-            }
-
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.retraceSecondary)
-                    .frame(width: 24, height: 24)
-                    .background(
-                        Circle()
-                            .fill(Color.white.opacity(0.08))
-                    )
-            }
-            .buttonStyle(.plain)
-            .onHover { hovering in
-                if hovering { NSCursor.pointingHand.push() }
-                else { NSCursor.pop() }
             }
         }
     }
 
     private var commentThreadSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(threadCountLabel)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.retraceSecondary)
-            }
-
-            if viewModel.isLoadingBlockComments {
+        CommentChromeSectionCard(cornerRadius: sectionCornerRadius) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Loading thread...")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(.retraceSecondary)
-                }
-                .frame(maxWidth: .infinity, minHeight: 58, alignment: .center)
-            } else if let loadError = viewModel.blockCommentsLoadError {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(threadCountLabel)
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.retraceDanger.opacity(0.9))
-                    Text(loadError)
-                        .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.retraceSecondary)
                 }
-                .frame(maxWidth: .infinity, minHeight: 58, alignment: .center)
-            } else if viewModel.selectedBlockComments.isEmpty {
-                Text("No comments yet. Start the thread below.")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.retraceSecondary)
-                    .frame(maxWidth: .infinity, minHeight: 58, alignment: .center)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(viewModel.selectedBlockComments) { comment in
-                            commentThreadCard(comment)
-                        }
+
+                if viewModel.isLoadingBlockComments {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Loading thread...")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.retraceSecondary)
                     }
-                    .padding(.vertical, 3)
+                    .frame(maxWidth: .infinity, minHeight: 58, alignment: .center)
+                } else if let loadError = viewModel.blockCommentsLoadError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.retraceDanger.opacity(0.9))
+                        Text(loadError)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.retraceSecondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 58, alignment: .center)
+                } else if viewModel.selectedBlockComments.isEmpty {
+                    commentThreadEmptyState
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(viewModel.selectedBlockComments) { comment in
+                                commentThreadCard(comment)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .zIndex(0)
+    }
+
+    private var commentThreadEmptyState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "text.bubble")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundColor(.retracePrimary.opacity(0.92))
+                .frame(width: 34, height: 34)
+                .background(
+                    Circle()
+                        .fill(Color.white.opacity(0.06))
+                )
+
+            Text("No comments yet.")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.retracePrimary.opacity(0.95))
+
+            Text("Start the thread below.")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(.retraceSecondary)
+        }
+        .frame(maxWidth: .infinity, minHeight: 72, alignment: .center)
+    }
+
+    @ViewBuilder
+    private var commentTargetSection: some View {
+        if let context = commentTarget {
+            CommentContextPreviewCard(
+                title: context.title,
+                subtitle: context.subtitle,
+                timestamp: context.timestamp,
+                appBundleID: context.appBundleID,
+                previewImage: commentTargetPreviewImage,
+                isPreviewLoading: isLoadingCommentTargetPreview,
+                shouldUseExpandedTitle: context.shouldUseExpandedWindowTitle,
+                metadataLayout: .stacked
+            ) {
+                commentTargetTagRow(context.tagNames)
+            }
+            .zIndex(viewModel.showTagSubmenu ? 8 : 1)
+        }
+    }
+
+    private func commentTargetTagRow(_ tagNames: [String]) -> some View {
+        let selectedTags = commentTargetDisplayTags(orderedBy: tagNames)
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(alignment: .center, spacing: 8) {
+                commentTargetAddTagPill
+
+                if !selectedTags.isEmpty {
+                    ForEach(selectedTags) { tag in
+                        commentTargetTagChip(tag)
+                    }
+                } else {
+                    ForEach(tagNames, id: \.self) { tagName in
+                        commentMetaChip(
+                            text: tagName,
+                            icon: "tag.fill",
+                            accent: Color.retracePrimary.opacity(0.9)
+                        )
+                    }
+                }
+            }
+            .padding(.vertical, 1)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .topLeading) {
+            if viewModel.showTagSubmenu {
+                TagSubmenu(viewModel: viewModel, presentation: .commentOverlay)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .offset(y: commentTargetTagOverlayOffsetY)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topLeading)))
+                    .zIndex(1)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: sectionCornerRadius)
-                .fill(Color.white.opacity(0.03))
+    }
+
+    private func commentTargetDisplayTags(orderedBy tagNames: [String]) -> [Tag] {
+        let preferredOrder = Dictionary(
+            uniqueKeysWithValues: tagNames.enumerated().map { (offset, name) in
+                (name, offset)
+            }
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: sectionCornerRadius)
-                .stroke(Color.white.opacity(0.06), lineWidth: 1)
-        )
+
+        return viewModel.availableTags
+            .filter { !($0.isHidden) && viewModel.selectedSegmentTags.contains($0.id) }
+            .sorted { lhs, rhs in
+                let lhsOrder = preferredOrder[lhs.name] ?? Int.max
+                let rhsOrder = preferredOrder[rhs.name] ?? Int.max
+                if lhsOrder != rhsOrder {
+                    return lhsOrder < rhsOrder
+                }
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+    }
+
+    private func commentTargetTagChip(_ tag: Tag) -> some View {
+        CommentChromeChip(
+            text: tag.name,
+            icon: "tag.fill",
+            foregroundColor: Color.retracePrimary.opacity(0.9),
+            backgroundColor: Color.white.opacity(0.08),
+            borderColor: Color.white.opacity(0.12)
+        ) { isHovering in
+            if isHovering {
+                Button {
+                    viewModel.toggleTagOnSelectedSegment(
+                        tag: tag,
+                        source: "comment_target_tag_chip_remove"
+                    )
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 7, weight: .bold))
+                        .foregroundColor(.white.opacity(0.9))
+                        .frame(width: 13, height: 13)
+                        .background(
+                            Circle()
+                                .fill(Color.white.opacity(0.12))
+                        )
+                }
+                .buttonStyle(.plain)
+                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            }
+        }
+    }
+
+    private var commentTargetAddTagPill: some View {
+        CommentChromeCapsuleButton(
+            action: {
+                isCommentFocused = false
+                viewModel.openTagSubmenuForSelectedCommentTarget(source: "comment_target_add_tag")
+            },
+            horizontalPadding: 11,
+            verticalPadding: 5,
+            style: .accentOutline,
+            onHoverChanged: { hovering in
+                viewModel.isHoveringAddTagButton = hovering
+            }
+        ) {
+            HStack(spacing: 7) {
+                Image(systemName: "plus")
+                    .font(.system(size: 10, weight: .bold))
+
+                Text("Add tag")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+        }
     }
 
     private var allCommentsAnchorIndex: Int? {
@@ -8413,100 +9600,74 @@ struct CommentSubmenu: View {
     }
 
     private var commentComposerSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                formattingButton(icon: "bold") { sendEditorCommand(.bold) }
-                formattingButton(icon: "italic") { sendEditorCommand(.italic) }
-                linkFormattingButton
-                formattingButton(icon: "clock") { viewModel.insertCommentTimestampMarkup() }
-                formattingButton(icon: "paperclip") { viewModel.selectCommentAttachmentFiles() }
-                Spacer()
-                Button(action: {
-                    viewModel.addCommentToSelectedSegment()
-                }) {
-                    HStack(spacing: 5) {
-                        if viewModel.isAddingComment {
-                            ProgressView()
-                                .controlSize(.small)
+        CommentChromeSectionCard(cornerRadius: sectionCornerRadius) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    formattingButton(icon: "bold") { sendEditorCommand(.bold) }
+                    formattingButton(icon: "italic") { sendEditorCommand(.italic) }
+                    linkFormattingButton
+                    formattingButton(icon: "clock") { viewModel.insertCommentTimestampMarkup() }
+                    formattingButton(icon: "paperclip") { viewModel.selectCommentAttachmentFiles() }
+                    Spacer()
+                    CommentChromeCapsuleButton(
+                        action: {
+                            viewModel.addCommentToSelectedSegment()
+                        },
+                        isEnabled: canSubmit,
+                        style: .submit
+                    ) {
+                        HStack(spacing: 5) {
+                            if viewModel.isAddingComment {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            Text(viewModel.isAddingComment ? "Adding..." : "Add Comment")
+                                .font(.system(size: 12, weight: .semibold))
                         }
-                        Text(viewModel.isAddingComment ? "Adding..." : "Add Comment")
-                            .font(.system(size: 12, weight: .semibold))
                     }
-                    .foregroundColor(canSubmit ? .white : .retraceSecondary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(
-                        Capsule()
-                            .fill(canSubmit ? Color.retraceSubmitAccent.opacity(0.92) : Color.white.opacity(0.08))
-                    )
-                    .overlay(
-                        Capsule()
-                            .stroke(canSubmit ? Color.retraceSubmitAccent.opacity(0.35) : Color.white.opacity(0.12), lineWidth: 1)
-                    )
                 }
-                .buttonStyle(.plain)
-                .disabled(!canSubmit)
-                .onHover { hovering in
-                    if hovering && canSubmit { NSCursor.pointingHand.push() }
-                    else { NSCursor.pop() }
-                }
-            }
-
-            ZStack(alignment: .topLeading) {
-                CommentMarkdownEditor(
-                    text: $viewModel.newCommentText,
-                    isFocused: $isCommentFocused,
-                    command: editorCommand,
-                    commandNonce: editorCommandNonce,
-                    onSubmit: submitCommentFromKeyboard,
-                    onRequestLink: presentLinkPopover
+                .padding(8)
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color.white.opacity(0.035))
                 )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                )
+
+                CommentChromeEditorSurface(
+                    isFocused: isCommentFocused,
+                    textIsEmpty: viewModel.newCommentText.isEmpty,
+                    placeholder: "Write a comment... Markdown supported."
+                ) {
+                    CommentMarkdownEditor(
+                        text: $viewModel.newCommentText,
+                        isFocused: $isCommentFocused,
+                        onSubmit: submitCommentFromKeyboard,
+                        formatting: .init(
+                            command: editorCommand,
+                            commandNonce: editorCommandNonce,
+                            onRequestLink: presentLinkPopover
+                        )
+                    )
                     .frame(minHeight: 78, maxHeight: 78)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
-
-                if viewModel.newCommentText.isEmpty {
-                    Text("Write a comment... Markdown supported.")
-                        .font(.system(size: 12))
-                        .foregroundColor(.retraceSecondary.opacity(0.75))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                        .allowsHitTesting(false)
                 }
-            }
-            .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.white.opacity(0.04))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(
-                        isCommentFocused ? Color.white.opacity(0.22) : Color.white.opacity(0.1),
-                        lineWidth: 1
-                    )
-            )
-            .animation(.easeOut(duration: 0.12), value: isCommentFocused)
 
-            if !viewModel.newCommentAttachmentDrafts.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(viewModel.newCommentAttachmentDrafts) { draft in
-                            draftAttachmentChip(draft)
+                if !viewModel.newCommentAttachmentDrafts.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(viewModel.newCommentAttachmentDrafts) { draft in
+                                draftAttachmentChip(draft)
+                            }
                         }
+                        .padding(.vertical, 1)
                     }
-                    .padding(.vertical, 1)
                 }
             }
         }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: sectionCornerRadius)
-                .fill(Color.white.opacity(0.03))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: sectionCornerRadius)
-                .stroke(Color.white.opacity(0.06), lineWidth: 1)
-        )
     }
 
     private func sendEditorCommand(_ command: CommentEditorCommand) {
@@ -8765,38 +9926,56 @@ struct CommentSubmenu: View {
         let isNavigable = true
         let isSearchHighlighted = row.id == highlightedCommentSearchResultID
         let isHoveringInteractiveRow = isNavigable && hoveredAllCommentsRowID == row.id
-        let rowHeaderLabel = row.context?.appBundleID ?? row.comment.author
+        let rowHeaderLabel = row.context?.appName ?? row.context?.appBundleID ?? row.comment.author
+        let rowHeaderSubtitle = row.context?.appName == nil ? nil : row.context?.appBundleID
 
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(rowHeaderLabel)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.retracePrimary.opacity(0.9))
-                    .lineLimit(1)
-
-                if let tagName = row.primaryTagName {
-                    Text(tagName)
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(.retracePrimary.opacity(0.88))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 10) {
+                if let bundleID = row.context?.appBundleID {
+                    AppIconView(bundleID: bundleID, size: 20)
+                        .frame(width: 20, height: 20)
+                } else {
+                    Image(systemName: "text.bubble")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.retracePrimary.opacity(0.9))
+                        .frame(width: 20, height: 20)
                         .background(
-                            Capsule()
-                                .fill(Color.white.opacity(0.08))
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color.white.opacity(0.07))
                         )
-                        .overlay(
-                            Capsule()
-                                .stroke(Color.white.opacity(0.13), lineWidth: 1)
-                        )
-                        .lineLimit(1)
                 }
 
-                Spacer()
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(rowHeaderLabel)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.retracePrimary.opacity(0.95))
+                        .lineLimit(1)
 
-                Text(Self.threadDateFormatter.string(from: row.comment.createdAt))
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(.retraceSecondary.opacity(0.85))
-                    .lineLimit(1)
+                    if let rowHeaderSubtitle {
+                        Text(rowHeaderSubtitle)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(.retraceSecondary.opacity(0.82))
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                VStack(alignment: .trailing, spacing: 6) {
+                    if let tagName = row.primaryTagName {
+                        commentMetaChip(
+                            text: tagName,
+                            icon: "tag.fill",
+                            accent: Color.retracePrimary.opacity(0.88)
+                        )
+                    }
+
+                    commentMetaChip(
+                        text: Self.threadDateFormatter.string(from: row.comment.createdAt),
+                        icon: "clock",
+                        accent: Color.retraceSecondary.opacity(0.88)
+                    )
+                }
             }
 
             Text(commentPreviewText(from: row.comment.body))
@@ -8806,10 +9985,15 @@ struct CommentSubmenu: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             if let browserURL = row.context?.browserURL {
-                Text(browserURL)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(.retraceSecondary.opacity(0.88))
-                    .lineLimit(1)
+                HStack(alignment: .top, spacing: 7) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.retraceSecondary.opacity(0.84))
+                    Text(browserURL)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.retraceSecondary.opacity(0.88))
+                        .lineLimit(1)
+                }
             }
         }
         .padding(.horizontal, 12)
@@ -8819,7 +10003,7 @@ struct CommentSubmenu: View {
                 .fill(
                     isAnchor
                     ? Color.retraceSubmitAccent.opacity(0.16)
-                    : (isSearchHighlighted ? Color.retraceSubmitAccent.opacity(0.12) : Color.white.opacity(0.05))
+                    : (isSearchHighlighted ? Color.retraceSubmitAccent.opacity(0.12) : Color.white.opacity(0.055))
                 )
         )
         .overlay(
@@ -8868,6 +10052,40 @@ struct CommentSubmenu: View {
         }
         let index = candidate.index(candidate.startIndex, offsetBy: 180)
         return "\(candidate[..<index])..."
+    }
+
+    private func commentMetaChip(text: String, icon: String, accent: Color) -> some View {
+        CommentChromeChip(
+            text: text,
+            icon: icon,
+            foregroundColor: accent,
+            backgroundColor: Color.white.opacity(0.08),
+            borderColor: Color.white.opacity(0.12)
+        )
+    }
+
+    private func refreshCommentTargetPreview() async {
+        if viewModel.isInLiveMode, let liveScreenshot = viewModel.liveScreenshot {
+            commentTargetPreviewImage = liveScreenshot
+            isLoadingCommentTargetPreview = false
+            return
+        }
+
+        guard let frameID = commentTarget?.frameID else {
+            commentTargetPreviewImage = nil
+            isLoadingCommentTargetPreview = false
+            return
+        }
+
+        commentTargetPreviewImage = nil
+        isLoadingCommentTargetPreview = true
+
+        let previewImage = await viewModel.loadCommentPreviewImage(for: frameID)
+        guard !Task.isCancelled else { return }
+        guard commentTarget?.frameID == frameID else { return }
+
+        commentTargetPreviewImage = previewImage
+        isLoadingCommentTargetPreview = false
     }
 
     private var linkFormattingButton: some View {
@@ -9055,7 +10273,7 @@ struct CommentSubmenu: View {
         let isNavigable = true
         let isHoveringInteractiveCard = isNavigable && isHoveringCard
 
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(comment.author)
                     .font(.system(size: 11, weight: .semibold))
@@ -9142,11 +10360,20 @@ struct CommentSubmenu: View {
             .padding(.vertical, 10)
             .background(
                 RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.white.opacity(0.05))
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.075),
+                                Color.white.opacity(0.038)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 12)
-                    .stroke(Color.white.opacity(0.1), lineWidth: 1)
+                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
             )
             .scaleEffect(isHoveringInteractiveCard ? 1.01 : 1.0)
             .animation(.easeOut(duration: 0.12), value: isHoveringInteractiveCard)
@@ -9209,6 +10436,36 @@ struct CommentSubmenu: View {
 
     private func handleCommentSubmenuKeyEvent(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+
+        if modifiers.isEmpty && event.keyCode == 53 {
+            guard pendingDeleteComment == nil else { return false }
+
+            if viewModel.showTagSubmenu {
+                withAnimation(.easeOut(duration: 0.12)) {
+                    viewModel.showTagSubmenu = false
+                    viewModel.showNewTagInput = false
+                    viewModel.newTagName = ""
+                    viewModel.isHoveringAddTagButton = false
+                }
+                return true
+            }
+
+            if isLinkPopoverPresented {
+                isLinkPopoverPresented = false
+                isCommentFocused = true
+                return true
+            }
+
+            if commentBrowserMode == .allComments {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    exitAllCommentsView()
+                }
+                return true
+            }
+
+            onClose()
+            return true
+        }
 
         // Option+A opens all-comments when currently in thread mode.
         if modifiers == [.option], event.keyCode == 0, commentBrowserMode == .thread {
@@ -9403,19 +10660,23 @@ struct CommentSubmenu: View {
     }
 }
 
-private enum CommentEditorCommand: Equatable {
+enum CommentEditorCommand: Equatable {
     case bold
     case italic
     case link(url: String)
 }
 
-private struct CommentMarkdownEditor: NSViewRepresentable {
+struct CommentMarkdownEditor: NSViewRepresentable {
+    struct FormattingBridge {
+        let command: CommentEditorCommand
+        let commandNonce: Int
+        let onRequestLink: (() -> Void)?
+    }
+
     @Binding var text: String
     @Binding var isFocused: Bool
-    let command: CommentEditorCommand
-    let commandNonce: Int
     let onSubmit: (() -> Void)?
-    let onRequestLink: (() -> Void)?
+    let formatting: FormattingBridge?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -9462,7 +10723,7 @@ private struct CommentMarkdownEditor: NSViewRepresentable {
             context.coordinator.apply(command: command, in: textView)
         }
         textView.requestLinkHandler = {
-            context.coordinator.parent.onRequestLink?()
+            context.coordinator.parent.formatting?.onRequestLink?()
         }
         textView.submitHandler = {
             context.coordinator.parent.onSubmit?()
@@ -9486,16 +10747,17 @@ private struct CommentMarkdownEditor: NSViewRepresentable {
             context.coordinator.lastSerializedMarkdown = text
         }
 
-        if context.coordinator.lastHandledCommandNonce != commandNonce {
-            context.coordinator.lastHandledCommandNonce = commandNonce
-            context.coordinator.apply(command: command, in: textView)
+        if let formatting,
+           context.coordinator.lastHandledCommandNonce != formatting.commandNonce {
+            context.coordinator.lastHandledCommandNonce = formatting.commandNonce
+            context.coordinator.apply(command: formatting.command, in: textView)
         }
 
         textView.submitHandler = {
             context.coordinator.parent.onSubmit?()
         }
         textView.requestLinkHandler = {
-            context.coordinator.parent.onRequestLink?()
+            context.coordinator.parent.formatting?.onRequestLink?()
         }
 
         if isFocused, let window = textView.window, window.firstResponder !== textView {
@@ -9506,7 +10768,7 @@ private struct CommentMarkdownEditor: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: CommentMarkdownEditor
         var isApplyingProgrammaticUpdate = false
-        var lastHandledCommandNonce: Int = -1
+        var lastHandledCommandNonce: Int?
         var lastSerializedMarkdown: String = ""
 
         private static let baseFont = NSFont.systemFont(ofSize: 12, weight: .regular)
@@ -9536,7 +10798,7 @@ private struct CommentMarkdownEditor: NSViewRepresentable {
 
         init(parent: CommentMarkdownEditor) {
             self.parent = parent
-            self.lastHandledCommandNonce = parent.commandNonce
+            self.lastHandledCommandNonce = parent.formatting?.commandNonce
             self.lastSerializedMarkdown = parent.text
         }
 
@@ -10127,7 +11389,7 @@ private struct CommentMarkdownEditor: NSViewRepresentable {
     }
 }
 
-private final class CommentMarkdownTextView: NSTextView {
+class CommentMarkdownTextView: NSTextView {
     var commandHandler: ((CommentEditorCommand) -> Void)?
     var submitHandler: (() -> Void)?
     var requestLinkHandler: (() -> Void)?
@@ -10153,6 +11415,18 @@ private final class CommentMarkdownTextView: NSTextView {
         }
 
         switch key {
+        case "a":
+            selectAll(nil)
+            return true
+        case "c":
+            copy(nil)
+            return true
+        case "x":
+            cut(nil)
+            return true
+        case "v":
+            paste(nil)
+            return true
         case "b":
             commandHandler?(.bold)
             return true
@@ -10160,8 +11434,11 @@ private final class CommentMarkdownTextView: NSTextView {
             commandHandler?(.italic)
             return true
         case "k":
-            requestLinkHandler?()
-            return true
+            if let requestLinkHandler {
+                requestLinkHandler()
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
         default:
             return super.performKeyEquivalent(with: event)
         }
@@ -10233,10 +11510,11 @@ struct TagSubmenuRow: View {
 
 /// Floating vertical card panel for timeline filtering
 /// Shared UserDefaults store for accessing settings
-private let filterPanelSettingsStore = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+private let filterPanelSettingsStore = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
 struct FilterPanel: View {
     @ObservedObject var viewModel: SimpleTimelineViewModel
+    @StateObject private var advancedFilterDraftState = TimelineAdvancedFilterDraftState()
     @GestureState private var dragOffset: CGSize = .zero
     @State private var panelPosition: CGSize = .zero
     @State private var escapeMonitor: Any?
@@ -10367,6 +11645,47 @@ struct FilterPanel: View {
         if hasApplyButton { return .apply }
         if hasClearButton { return .clear }
         return nil
+    }
+
+    /// Submit button target for advanced-field keyboard traversal.
+    private var submitActionButtonFocus: ActionButtonFocus? {
+        if hasApplyButton { return .apply }
+        if hasClearButton { return .clear }
+        return nil
+    }
+
+    private var clearButtonTitle: String {
+        isClearHovered ? "Clear (⌘⌫)" : "Clear"
+    }
+
+    private var applyButtonTitle: String {
+        isApplyHovered ? "Apply Filters (⌘↩)" : "Apply Filters"
+    }
+
+    private func commitAdvancedDraftInputs() {
+        advancedFilterDraftState.commitDraftInputs()
+        var pendingCriteria = viewModel.pendingFilterCriteria
+        advancedFilterDraftState.applyMetadataFilters(to: &pendingCriteria)
+        if pendingCriteria != viewModel.pendingFilterCriteria {
+            viewModel.pendingFilterCriteria = pendingCriteria
+        }
+    }
+
+    private func applyFiltersByCommittingAdvancedDrafts(dismissPanel: Bool = true) {
+        focusedActionButton = nil
+        commitAdvancedDraftInputs()
+        withAnimation(.easeOut(duration: 0.15)) {
+            viewModel.applyFilters(dismissPanel: dismissPanel)
+        }
+    }
+
+    private func clearFiltersByResettingAdvancedDrafts() {
+        focusedActionButton = nil
+        advancedFilterDraftState.clearDraftInputs()
+        viewModel.clearPendingFilters()
+        withAnimation(.easeOut(duration: 0.15)) {
+            viewModel.applyFilters(dismissPanel: false)
+        }
     }
 
     var body: some View {
@@ -10557,7 +11876,10 @@ struct FilterPanel: View {
                 .padding(.horizontal, 16)
 
             // Advanced filters section (collapsible)
-            AdvancedFiltersSection(viewModel: viewModel)
+            AdvancedFiltersSection(
+                viewModel: viewModel,
+                draftState: advancedFilterDraftState
+            )
 
             // Divider before apply button
             Rectangle()
@@ -10570,13 +11892,9 @@ struct FilterPanel: View {
                 // Clear button
                 if hasClearButton {
                     Button(action: {
-                        focusedActionButton = nil
-                        viewModel.clearPendingFilters()
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            viewModel.applyFilters(dismissPanel: false)
-                        }
+                        clearFiltersByResettingAdvancedDrafts()
                     }) {
-                        Text("Clear")
+                        Text(clearButtonTitle)
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(.white.opacity(0.7))
                             .frame(maxWidth: .infinity)
@@ -10608,12 +11926,9 @@ struct FilterPanel: View {
                 // Apply button
                 if hasApplyButton {
                     Button(action: {
-                        focusedActionButton = nil
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            viewModel.applyFilters()
-                        }
+                        applyFiltersByCommittingAdvancedDrafts()
                     }) {
-                        Text("Apply Filters")
+                        Text(applyButtonTitle)
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity)
@@ -10653,15 +11968,11 @@ struct FilterPanel: View {
             .padding(.bottom, 14)
         }
         .frame(width: 360)
-        .background(
+        .retraceMattePanel(addPadding: false, cornerRadius: 16)
+        .overlay(
             RoundedRectangle(cornerRadius: 16)
-                .fill(Color(white: 0.12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16)
-                        .stroke(themeBorderColor, lineWidth: 1)
-                )
+                .stroke(themeBorderColor, lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.4), radius: 30, y: 15)
         .offset(
             x: panelPosition.width + dragOffset.width,
             y: panelPosition.height + dragOffset.height
@@ -10706,35 +12017,37 @@ struct FilterPanel: View {
 
                 // Cmd+Enter applies filters from anywhere in the filter panel.
                 if (event.keyCode == 36 || event.keyCode == 76) && modifiers == [.command] {
-                    focusedActionButton = nil
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        viewModel.applyFilters(dismissPanel: hasApplyButton)
-                    }
+                    viewModel.recordKeyboardShortcut("timeline.filter_panel.apply")
+                    applyFiltersByCommittingAdvancedDrafts(dismissPanel: hasApplyButton)
                     return nil
                 }
 
-                // Handle Enter on Advanced highlight (expand and focus Window Name)
+                // Cmd+Backspace clears active filters without closing the panel.
+                if event.keyCode == 51 && modifiers == [.command] {
+                    guard hasClearButton else { return event }
+                    viewModel.recordKeyboardShortcut("timeline.filter_panel.clear")
+                    clearFiltersByResettingAdvancedDrafts()
+                    return nil
+                }
+
+                // Handle Enter on Advanced highlight (toggle while keeping header selected)
                 if (event.keyCode == 36 || event.keyCode == 76) &&
                     viewModel.activeFilterDropdown == .advanced &&
                     viewModel.advancedFocusedFieldIndex == 0 {
-                    // Enter on highlighted Advanced header → signal expand
-                    viewModel.advancedFocusedFieldIndex = -1  // Signal to expand
+                    // Enter on highlighted Advanced header toggles the section.
+                    // Tab then enters Window Name when the section is open,
+                    // preserving a predictable order:
+                    // header -> window -> browser -> submit.
+                    viewModel.advancedFocusedFieldIndex = -1
                     return nil
                 }
 
                 // Handle Enter while action buttons are keyboard-highlighted.
                 if (event.keyCode == 36 || event.keyCode == 76), let focusedButton = focusedActionButton {
                     if focusedButton == .clear {
-                        focusedActionButton = nil
-                        viewModel.clearPendingFilters()
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            viewModel.applyFilters(dismissPanel: false)
-                        }
+                        clearFiltersByResettingAdvancedDrafts()
                     } else {
-                        focusedActionButton = nil
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            viewModel.applyFilters()
-                        }
+                        applyFiltersByCommittingAdvancedDrafts()
                     }
                     return nil
                 }
@@ -10839,17 +12152,19 @@ struct FilterPanel: View {
                 // Handle Tab while action buttons are focused
                 if let focusedButton = focusedActionButton {
                     if isShiftHeld {
+                        if viewModel.activeFilterDropdown == .advanced {
+                            // Reverse traversal inside Advanced is:
+                            // submit -> browser -> window -> header.
+                            focusedActionButton = nil
+                            viewModel.advancedFocusedFieldIndex = -2
+                            return nil
+                        }
                         if focusedButton == .apply && hasClearButton {
                             focusedActionButton = .clear
                             return nil
                         }
-                        // Shift+Tab from Clear (or Apply when Clear is hidden) -> Browser URL field
-                        // (Advanced section will focus Browser URL on this sentinel value).
+                        // Shift+Tab from Clear (or Apply when Clear is hidden) -> previous focus target.
                         focusedActionButton = nil
-                        if viewModel.activeFilterDropdown == .advanced {
-                            viewModel.advancedFocusedFieldIndex = -2
-                            return nil
-                        }
                     } else {
                         if focusedButton == .clear {
                             if hasApplyButton {
@@ -10880,30 +12195,29 @@ struct FilterPanel: View {
                 if viewModel.activeFilterDropdown == .advanced {
                     let fieldIndex = viewModel.advancedFocusedFieldIndex
                     if fieldIndex == 0 {
-                        // Advanced header is highlighted: Tab goes to action buttons first.
+                        // Advanced header is highlighted: Tab enters the first field.
                         if !isShiftHeld {
-                            viewModel.advancedFocusedFieldIndex = -4
-                            focusedActionButton = leadingActionButtonFocus
+                            focusedActionButton = nil
+                            viewModel.advancedFocusedFieldIndex = 1
                             return nil
                         }
                     } else if !isShiftHeld && fieldIndex == 1 {
-                        // Tab on Window Name → let SwiftUI move focus to Browser URL
-                        return event
+                        // Tab on Window Name -> explicitly focus Browser URL.
+                        viewModel.advancedFocusedFieldIndex = 2
+                        return nil
                     } else if !isShiftHeld && fieldIndex == 2 {
-                        // Tab on Browser URL -> action buttons first (Clear, then Apply).
+                        // Tab on Browser URL -> submit button.
                         viewModel.advancedFocusedFieldIndex = -4
-                        focusedActionButton = leadingActionButtonFocus
+                        focusedActionButton = submitActionButtonFocus
                         return nil
                     } else if isShiftHeld && fieldIndex == 2 {
                         // Shift+Tab on Browser URL -> explicitly focus Window Name.
                         viewModel.advancedFocusedFieldIndex = -3
                         return nil
                     } else if isShiftHeld && fieldIndex == 1 {
-                        // Shift+Tab on Window Name → cycle to Date Range
-                        let nextAnchorFrame = viewModel.filterAnchorFrames[.dateRange] ?? .zero
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            viewModel.showFilterDropdown(.dateRange, anchorFrame: nextAnchorFrame)
-                        }
+                        // Shift+Tab on Window Name -> return to the Advanced header.
+                        focusedActionButton = nil
+                        viewModel.advancedFocusedFieldIndex = 0
                         return nil
                     }
                 }
@@ -10992,31 +12306,20 @@ struct FilterPanel: View {
 
 // MARK: - Advanced Filters Section
 
-/// Collapsible section for advanced text filters (Window Name and Browser URL)
-struct AdvancedFiltersSection: View {
-    @ObservedObject var viewModel: SimpleTimelineViewModel
-    @State private var isExpanded: Bool = false
-    @State private var isHeaderHovered = false
-    @State private var isWindowHovered = false
-    @State private var isBrowserHovered = false
-    @State private var windowInputText = ""
-    @State private var browserInputText = ""
-    @State private var windowNameIncludeTerms: [String] = []
-    @State private var windowNameExcludeTerms: [String] = []
-    @State private var windowNameFilterMode: AppFilterMode = .include
-    @State private var browserUrlIncludeTerms: [String] = []
-    @State private var browserUrlExcludeTerms: [String] = []
-    @State private var browserUrlFilterMode: AppFilterMode = .include
+@MainActor
+final class TimelineAdvancedFilterDraftState: ObservableObject {
+    @Published var windowInputText = ""
+    @Published var browserInputText = ""
+    @Published var windowNameIncludeTerms: [String] = []
+    @Published var windowNameExcludeTerms: [String] = []
+    @Published var windowNameFilterMode: AppFilterMode = .include
+    @Published var browserUrlIncludeTerms: [String] = []
+    @Published var browserUrlExcludeTerms: [String] = []
+    @Published var browserUrlFilterMode: AppFilterMode = .include
 
-    private enum AdvancedField: Hashable {
-        case windowName
-        case browserUrl
-    }
-    @FocusState private var focusedField: AdvancedField?
+    static let metadataFilterPrefix = "__retrace_meta_filter_v1__"
 
-    private static let metadataFilterPrefix = "__retrace_meta_filter_v1__"
-
-    private struct EncodedMetadataFilterPayload: Codable {
+    struct EncodedMetadataFilterPayload: Codable {
         let includeTerms: [String]?
         let excludeTerms: [String]?
         // Legacy fields for backward compatibility.
@@ -11024,7 +12327,7 @@ struct AdvancedFiltersSection: View {
         let terms: [String]?
     }
 
-    private struct DecodedMetadataFilter: Equatable {
+    struct DecodedMetadataFilter: Equatable {
         let includeTerms: [String]
         let excludeTerms: [String]
         let mode: AppFilterMode
@@ -11036,54 +12339,50 @@ struct AdvancedFiltersSection: View {
         }
     }
 
-    private struct MetadataChipTerm: Identifiable {
+    struct MetadataChipTerm: Identifiable {
         let term: String
         let mode: AppFilterMode
         var id: String { "\(mode.rawValue):\(term.lowercased())" }
     }
 
-    /// Whether any advanced filter is active
-    private var hasActiveAdvancedFilters: Bool {
-        viewModel.pendingFilterCriteria.hasAdvancedFilters
+    var windowNameChips: [MetadataChipTerm] {
+        Self.deduplicatedTerms(windowNameIncludeTerms).map { MetadataChipTerm(term: $0, mode: .include) } +
+        Self.deduplicatedTerms(windowNameExcludeTerms).map { MetadataChipTerm(term: $0, mode: .exclude) }
     }
 
-    /// Whether the advanced dropdown is active (for highlight)
-    private var isAdvancedActive: Bool {
-        viewModel.activeFilterDropdown == .advanced
+    var browserUrlChips: [MetadataChipTerm] {
+        Self.deduplicatedTerms(browserUrlIncludeTerms).map { MetadataChipTerm(term: $0, mode: .include) } +
+        Self.deduplicatedTerms(browserUrlExcludeTerms).map { MetadataChipTerm(term: $0, mode: .exclude) }
     }
 
-    /// Keyboard highlight when tab focus is on the Advanced header row.
-    private var isHeaderKeyboardHighlighted: Bool {
-        isAdvancedActive && viewModel.advancedFocusedFieldIndex == 0
+    func commitDraftInputs() {
+        commitWindowNameDraft()
+        commitBrowserUrlDraft()
     }
 
-    private func addWindowNameTermFromInput() {
+    func commitWindowNameDraft() {
         let candidate = windowInputText
         windowInputText = ""
-        guard let normalized = Self.normalizedTerm(candidate) else { return }
-        if windowNameFilterMode == .include {
-            windowNameIncludeTerms = Self.deduplicatedTerms(windowNameIncludeTerms + [normalized])
-            windowNameExcludeTerms.removeAll { $0.caseInsensitiveCompare(normalized) == .orderedSame }
-        } else {
-            windowNameExcludeTerms = Self.deduplicatedTerms(windowNameExcludeTerms + [normalized])
-            windowNameIncludeTerms.removeAll { $0.caseInsensitiveCompare(normalized) == .orderedSame }
-        }
+        Self.commit(
+            candidate,
+            mode: windowNameFilterMode,
+            includeTerms: &windowNameIncludeTerms,
+            excludeTerms: &windowNameExcludeTerms
+        )
     }
 
-    private func addBrowserUrlTermFromInput() {
+    func commitBrowserUrlDraft() {
         let candidate = browserInputText
         browserInputText = ""
-        guard let normalized = Self.normalizedTerm(candidate) else { return }
-        if browserUrlFilterMode == .include {
-            browserUrlIncludeTerms = Self.deduplicatedTerms(browserUrlIncludeTerms + [normalized])
-            browserUrlExcludeTerms.removeAll { $0.caseInsensitiveCompare(normalized) == .orderedSame }
-        } else {
-            browserUrlExcludeTerms = Self.deduplicatedTerms(browserUrlExcludeTerms + [normalized])
-            browserUrlIncludeTerms.removeAll { $0.caseInsensitiveCompare(normalized) == .orderedSame }
-        }
+        Self.commit(
+            candidate,
+            mode: browserUrlFilterMode,
+            includeTerms: &browserUrlIncludeTerms,
+            excludeTerms: &browserUrlExcludeTerms
+        )
     }
 
-    private func removeWindowNameTerm(_ term: String, mode: AppFilterMode) {
+    func removeWindowNameTerm(_ term: String, mode: AppFilterMode) {
         let needle = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !needle.isEmpty else { return }
         if mode == .include {
@@ -11097,7 +12396,7 @@ struct AdvancedFiltersSection: View {
         }
     }
 
-    private func removeBrowserUrlTerm(_ term: String, mode: AppFilterMode) {
+    func removeBrowserUrlTerm(_ term: String, mode: AppFilterMode) {
         let needle = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !needle.isEmpty else { return }
         if mode == .include {
@@ -11111,18 +12410,13 @@ struct AdvancedFiltersSection: View {
         }
     }
 
-    private var windowNameChips: [MetadataChipTerm] {
-        Self.deduplicatedTerms(windowNameIncludeTerms).map { MetadataChipTerm(term: $0, mode: .include) } +
-        Self.deduplicatedTerms(windowNameExcludeTerms).map { MetadataChipTerm(term: $0, mode: .exclude) }
+    func clearDraftInputs() {
+        windowInputText = ""
+        browserInputText = ""
     }
 
-    private var browserUrlChips: [MetadataChipTerm] {
-        Self.deduplicatedTerms(browserUrlIncludeTerms).map { MetadataChipTerm(term: $0, mode: .include) } +
-        Self.deduplicatedTerms(browserUrlExcludeTerms).map { MetadataChipTerm(term: $0, mode: .exclude) }
-    }
-
-    private func syncStateFromPendingFilters() {
-        let decodedWindowFilter = Self.decodeMetadataFilter(viewModel.pendingFilterCriteria.windowNameFilter)
+    func sync(from criteria: FilterCriteria) {
+        let decodedWindowFilter = Self.decodeMetadataFilter(criteria.windowNameFilter)
         if windowNameIncludeTerms != decodedWindowFilter.includeTerms {
             windowNameIncludeTerms = decodedWindowFilter.includeTerms
         }
@@ -11133,7 +12427,7 @@ struct AdvancedFiltersSection: View {
             windowNameFilterMode = decodedWindowFilter.mode
         }
 
-        let decodedBrowserFilter = Self.decodeMetadataFilter(viewModel.pendingFilterCriteria.browserUrlFilter)
+        let decodedBrowserFilter = Self.decodeMetadataFilter(criteria.browserUrlFilter)
         if browserUrlIncludeTerms != decodedBrowserFilter.includeTerms {
             browserUrlIncludeTerms = decodedBrowserFilter.includeTerms
         }
@@ -11145,21 +12439,18 @@ struct AdvancedFiltersSection: View {
         }
     }
 
-    private func updatePendingWindowFilter() {
-        let encoded = Self.encodedMetadataFilter(includeTerms: windowNameIncludeTerms, excludeTerms: windowNameExcludeTerms)
-        if viewModel.pendingFilterCriteria.windowNameFilter != encoded {
-            viewModel.pendingFilterCriteria.windowNameFilter = encoded
-        }
+    func applyMetadataFilters(to criteria: inout FilterCriteria) {
+        criteria.windowNameFilter = Self.encodedMetadataFilter(
+            includeTerms: windowNameIncludeTerms,
+            excludeTerms: windowNameExcludeTerms
+        )
+        criteria.browserUrlFilter = Self.encodedMetadataFilter(
+            includeTerms: browserUrlIncludeTerms,
+            excludeTerms: browserUrlExcludeTerms
+        )
     }
 
-    private func updatePendingBrowserFilter() {
-        let encoded = Self.encodedMetadataFilter(includeTerms: browserUrlIncludeTerms, excludeTerms: browserUrlExcludeTerms)
-        if viewModel.pendingFilterCriteria.browserUrlFilter != encoded {
-            viewModel.pendingFilterCriteria.browserUrlFilter = encoded
-        }
-    }
-
-    private static func encodedMetadataFilter(includeTerms: [String], excludeTerms: [String]) -> String? {
+    static func encodedMetadataFilter(includeTerms: [String], excludeTerms: [String]) -> String? {
         let normalizedIncludeTerms = deduplicatedTerms(includeTerms)
         let includeKeys = Set(normalizedIncludeTerms.map { $0.lowercased() })
         let normalizedExcludeTerms = deduplicatedTerms(excludeTerms).filter { !includeKeys.contains($0.lowercased()) }
@@ -11175,7 +12466,7 @@ struct AdvancedFiltersSection: View {
         return metadataFilterPrefix + data.base64EncodedString()
     }
 
-    private static func decodeMetadataFilter(_ rawValue: String?) -> DecodedMetadataFilter {
+    static func decodeMetadataFilter(_ rawValue: String?) -> DecodedMetadataFilter {
         guard let rawValue else { return .empty }
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .empty }
@@ -11210,7 +12501,7 @@ struct AdvancedFiltersSection: View {
         return DecodedMetadataFilter(includeTerms: normalizedLegacyTerms, excludeTerms: [], mode: .include)
     }
 
-    private static func deduplicatedTerms(_ terms: [String]) -> [String] {
+    static func deduplicatedTerms(_ terms: [String]) -> [String] {
         var seen = Set<String>()
         var normalizedTerms: [String] = []
 
@@ -11225,7 +12516,7 @@ struct AdvancedFiltersSection: View {
         return normalizedTerms
     }
 
-    private static func normalizedTerm(_ term: String) -> String? {
+    static func normalizedTerm(_ term: String) -> String? {
         let collapsed = term
             .split(whereSeparator: \.isWhitespace)
             .map(String.init)
@@ -11234,18 +12525,106 @@ struct AdvancedFiltersSection: View {
         return collapsed.isEmpty ? nil : collapsed
     }
 
+    private static func commit(
+        _ candidate: String,
+        mode: AppFilterMode,
+        includeTerms: inout [String],
+        excludeTerms: inout [String]
+    ) {
+        guard let normalized = normalizedTerm(candidate) else { return }
+        if mode == .include {
+            includeTerms = deduplicatedTerms(includeTerms + [normalized])
+            excludeTerms.removeAll { $0.caseInsensitiveCompare(normalized) == .orderedSame }
+        } else {
+            excludeTerms = deduplicatedTerms(excludeTerms + [normalized])
+            includeTerms.removeAll { $0.caseInsensitiveCompare(normalized) == .orderedSame }
+        }
+    }
+}
+
+/// Collapsible section for advanced text filters (Window Name and Browser URL)
+struct AdvancedFiltersSection: View {
+    @ObservedObject var viewModel: SimpleTimelineViewModel
+    @ObservedObject var draftState: TimelineAdvancedFilterDraftState
+    @State private var isExpanded: Bool = false
+    @State private var isHeaderHovered = false
+    @State private var isWindowHovered = false
+    @State private var isBrowserHovered = false
+    @State private var lastFocusedField: AdvancedField?
+
+    private enum AdvancedField: Hashable {
+        case windowName
+        case browserUrl
+    }
+    @State private var focusedField: AdvancedField?
+
+    /// Whether any advanced filter is active
+    private var hasActiveAdvancedFilters: Bool {
+        viewModel.pendingFilterCriteria.hasAdvancedFilters
+    }
+
+    /// Whether the advanced dropdown is active (for highlight)
+    private var isAdvancedActive: Bool {
+        viewModel.activeFilterDropdown == .advanced
+    }
+
+    /// Keyboard highlight when tab focus is on the Advanced header row.
+    private var isHeaderKeyboardHighlighted: Bool {
+        isAdvancedActive && viewModel.advancedFocusedFieldIndex == 0
+    }
+
+    private func commitDraftForPreviousFocus(_ previousField: AdvancedField?, newField: AdvancedField?) {
+        guard previousField != newField else { return }
+
+        switch previousField {
+        case .windowName:
+            draftState.commitWindowNameDraft()
+            updatePendingWindowFilter()
+        case .browserUrl:
+            draftState.commitBrowserUrlDraft()
+            updatePendingBrowserFilter()
+        case nil:
+            break
+        }
+    }
+
+    private func syncStateFromPendingFilters() {
+        draftState.sync(from: viewModel.pendingFilterCriteria)
+    }
+
+    private func updatePendingWindowFilter() {
+        let encoded = TimelineAdvancedFilterDraftState.encodedMetadataFilter(
+            includeTerms: draftState.windowNameIncludeTerms,
+            excludeTerms: draftState.windowNameExcludeTerms
+        )
+        if viewModel.pendingFilterCriteria.windowNameFilter != encoded {
+            viewModel.pendingFilterCriteria.windowNameFilter = encoded
+        }
+    }
+
+    private func updatePendingBrowserFilter() {
+        let encoded = TimelineAdvancedFilterDraftState.encodedMetadataFilter(
+            includeTerms: draftState.browserUrlIncludeTerms,
+            excludeTerms: draftState.browserUrlExcludeTerms
+        )
+        if viewModel.pendingFilterCriteria.browserUrlFilter != encoded {
+            viewModel.pendingFilterCriteria.browserUrlFilter = encoded
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Toggle header
             Button(action: {
+                let willExpand = !isExpanded
                 withAnimation(.easeInOut(duration: 0.2)) {
-                    isExpanded.toggle()
+                    isExpanded = willExpand
                 }
-                if isExpanded {
-                    // Focus window name field when manually expanding
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                        focusedField = .windowName
-                    }
+                focusedField = nil
+                if willExpand {
+                    viewModel.advancedFocusedFieldIndex = 0
+                } else {
+                    viewModel.advancedFocusedFieldIndex = 0
                 }
             }) {
                 HStack {
@@ -11303,16 +12682,23 @@ struct AdvancedFiltersSection: View {
                             .foregroundColor(.white.opacity(0.6))
 
                         HStack(spacing: 10) {
-                            TextField("Search titles...", text: $windowInputText)
-                                .focused($focusedField, equals: .windowName)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 13))
-                                .foregroundColor(.white)
-                                .onSubmit {
-                                    addWindowNameTermFromInput()
+                            FocusableTextInput(
+                                text: $draftState.windowInputText,
+                                placeholder: "Search titles...",
+                                onSubmit: {
+                                    draftState.commitWindowNameDraft()
+                                },
+                                isFocused: { focusedField == .windowName },
+                                setFocused: { isFocused in
+                                    if isFocused {
+                                        focusedField = .windowName
+                                    } else if focusedField == .windowName {
+                                        focusedField = nil
+                                    }
                                 }
+                            )
 
-                            IncludeExcludeModeToggle(mode: $windowNameFilterMode)
+                            IncludeExcludeModeToggle(mode: $draftState.windowNameFilterMode)
                                 .frame(width: 138)
                         }
                         .padding(.horizontal, 8)
@@ -11326,7 +12712,7 @@ struct AdvancedFiltersSection: View {
                                 .stroke(
                                     focusedField == .windowName
                                         ? RetraceMenuStyle.filterStrokeStrong
-                                        : (!windowNameChips.isEmpty
+                                        : (!draftState.windowNameChips.isEmpty
                                             ? RetraceMenuStyle.filterStrokeMedium
                                             : (isWindowHovered ? Color.white.opacity(0.65) : RetraceMenuStyle.filterStrokeSubtle)),
                                     lineWidth: 1
@@ -11340,12 +12726,12 @@ struct AdvancedFiltersSection: View {
                             focusedField = .windowName
                         }
 
-                        if !windowNameChips.isEmpty {
+                        if !draftState.windowNameChips.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
-                                    ForEach(windowNameChips) { chip in
+                                    ForEach(draftState.windowNameChips) { chip in
                                         TimelineMetadataTermChip(term: chip.term, mode: chip.mode) {
-                                            removeWindowNameTerm(chip.term, mode: chip.mode)
+                                            draftState.removeWindowNameTerm(chip.term, mode: chip.mode)
                                         }
                                     }
                                 }
@@ -11361,16 +12747,23 @@ struct AdvancedFiltersSection: View {
                             .foregroundColor(.white.opacity(0.6))
 
                         HStack(spacing: 10) {
-                            TextField("Search URLs...", text: $browserInputText)
-                                .focused($focusedField, equals: .browserUrl)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 13))
-                                .foregroundColor(.white)
-                                .onSubmit {
-                                    addBrowserUrlTermFromInput()
+                            FocusableTextInput(
+                                text: $draftState.browserInputText,
+                                placeholder: "Search URLs...",
+                                onSubmit: {
+                                    draftState.commitBrowserUrlDraft()
+                                },
+                                isFocused: { focusedField == .browserUrl },
+                                setFocused: { isFocused in
+                                    if isFocused {
+                                        focusedField = .browserUrl
+                                    } else if focusedField == .browserUrl {
+                                        focusedField = nil
+                                    }
                                 }
+                            )
 
-                            IncludeExcludeModeToggle(mode: $browserUrlFilterMode)
+                            IncludeExcludeModeToggle(mode: $draftState.browserUrlFilterMode)
                                 .frame(width: 138)
                         }
                         .padding(.horizontal, 8)
@@ -11384,7 +12777,7 @@ struct AdvancedFiltersSection: View {
                                 .stroke(
                                     focusedField == .browserUrl
                                         ? RetraceMenuStyle.filterStrokeStrong
-                                        : (!browserUrlChips.isEmpty
+                                        : (!draftState.browserUrlChips.isEmpty
                                             ? RetraceMenuStyle.filterStrokeMedium
                                             : (isBrowserHovered ? Color.white.opacity(0.65) : RetraceMenuStyle.filterStrokeSubtle)),
                                     lineWidth: 1
@@ -11398,12 +12791,12 @@ struct AdvancedFiltersSection: View {
                             focusedField = .browserUrl
                         }
 
-                        if !browserUrlChips.isEmpty {
+                        if !draftState.browserUrlChips.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
-                                    ForEach(browserUrlChips) { chip in
+                                    ForEach(draftState.browserUrlChips) { chip in
                                         TimelineMetadataTermChip(term: chip.term, mode: chip.mode) {
-                                            removeBrowserUrlTerm(chip.term, mode: chip.mode)
+                                            draftState.removeBrowserUrlTerm(chip.term, mode: chip.mode)
                                         }
                                     }
                                 }
@@ -11423,16 +12816,16 @@ struct AdvancedFiltersSection: View {
                 isExpanded = true
             }
         }
-        .onChange(of: windowNameIncludeTerms) { _ in
+        .onChange(of: draftState.windowNameIncludeTerms) { _ in
             updatePendingWindowFilter()
         }
-        .onChange(of: windowNameExcludeTerms) { _ in
+        .onChange(of: draftState.windowNameExcludeTerms) { _ in
             updatePendingWindowFilter()
         }
-        .onChange(of: browserUrlIncludeTerms) { _ in
+        .onChange(of: draftState.browserUrlIncludeTerms) { _ in
             updatePendingBrowserFilter()
         }
-        .onChange(of: browserUrlExcludeTerms) { _ in
+        .onChange(of: draftState.browserUrlExcludeTerms) { _ in
             updatePendingBrowserFilter()
         }
         .onChange(of: viewModel.pendingFilterCriteria.windowNameFilter) { _ in
@@ -11458,12 +12851,15 @@ struct AdvancedFiltersSection: View {
             } else if newValue == 2 {
                 focusedField = .browserUrl
             } else if newValue == -1 && viewModel.activeFilterDropdown == .advanced {
-                // Enter was pressed on the Advanced header — expand and focus Window Name
+                // Enter on the Advanced header toggles the section while keeping
+                // keyboard focus on the header.
+                let willExpand = !isExpanded
                 withAnimation(.easeInOut(duration: 0.2)) {
-                    isExpanded = true
+                    isExpanded = willExpand
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    focusedField = .windowName
+                focusedField = nil
+                DispatchQueue.main.async {
+                    viewModel.advancedFocusedFieldIndex = 0
                 }
             } else if (newValue == 0 || newValue == -4) && viewModel.activeFilterDropdown == .advanced {
                 // Advanced header (0) or action-button sentinel (-4): clear text-field focus/caret.
@@ -11487,6 +12883,8 @@ struct AdvancedFiltersSection: View {
             }
         }
         .onChange(of: focusedField) { newValue in
+            commitDraftForPreviousFocus(lastFocusedField, newField: newValue)
+            lastFocusedField = newValue
             // Sync focus state to viewModel for tab monitor
             switch newValue {
             case .windowName: viewModel.advancedFocusedFieldIndex = 1
@@ -11851,16 +13249,8 @@ struct FilterDropdownOverlay: View {
 
                         // Scroll events are handled at TimelineWindowController level
                         dropdownContent
-                            .background(
-                                RoundedRectangle(cornerRadius: 10)
-                                    .fill(Color(white: 0.12))
-                            )
+                            .retraceMattePanel(addPadding: false, cornerRadius: 10)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
-                            .shadow(color: .black.opacity(0.5), radius: 15, y: 8)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10)
-                                    .stroke(Color.white.opacity(0.15), lineWidth: 1)
-                            )
                             .fixedSize()
                             .background(
                                 GeometryReader { geo in
@@ -11986,6 +13376,8 @@ struct FilterDropdownOverlay: View {
                 selectedApps: viewModel.pendingFilterCriteria.selectedApps,
                 filterMode: viewModel.pendingFilterCriteria.appFilterMode,
                 allowMultiSelect: true,
+                isLoading: viewModel.isLoadingAppsForFilter,
+                isLoadingOtherApps: viewModel.isRefreshingRewindAppsForFilter,
                 onSelectApp: { bundleID in
                     if let bundleID = bundleID {
                         viewModel.toggleAppFilter(bundleID)
@@ -12068,6 +13460,12 @@ struct FilterDropdownOverlay: View {
                 },
                 onCalendarEditingChange: { isEditing in
                     viewModel.isDateRangeCalendarEditing = isEditing
+                },
+                onQuickPresetShortcut: { preset in
+                    viewModel.recordKeyboardShortcut("timeline.date_range.\(preset.rawValue)")
+                },
+                onClearShortcut: {
+                    viewModel.recordKeyboardShortcut("timeline.date_range.clear")
                 },
                 onDismiss: {
                     withAnimation(.easeOut(duration: 0.15)) {

@@ -83,6 +83,7 @@ public protocol QueryParserProtocol: Sendable {
 
 /// A parsed search query with extracted filters
 public struct ParsedQuery: Sendable {
+    public let rawQuery: String?          // Validated token order for Boolean query reconstruction
     public let searchTerms: [String]
     public let phrases: [String]          // Exact phrase matches
     public let excludedTerms: [String]    // Terms prefixed with -
@@ -91,11 +92,13 @@ public struct ParsedQuery: Sendable {
 
     public init(
         searchTerms: [String],
+        rawQuery: String? = nil,
         phrases: [String] = [],
         excludedTerms: [String] = [],
         appFilter: String? = nil,
         dateRange: (start: Date?, end: Date?) = (nil, nil)
     ) {
+        self.rawQuery = rawQuery
         self.searchTerms = searchTerms
         self.phrases = phrases
         self.excludedTerms = excludedTerms

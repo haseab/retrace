@@ -6,6 +6,96 @@ import Shared
 @testable import Database
 
 final class EncryptionReadinessTests: XCTestCase {
+    func testRequestedEncryptionWithoutAKeyCannotCreatePlaintextDatabase() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        XCTAssertThrowsError(try DatabaseManager.resolveDatabaseConnection(
+            at: path, preferredEncrypted: true, encryptedKeyAccounts: ["missing-test-" + UUID().uuidString]
+        ))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+    }
+
+    func testReadOnlyFactoryReadsEncryptedDatabaseWithSharedCipherSettings() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("read.db").path
+        let key = Data(repeating: 91, count: 32)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+        let writer = try XCTUnwrap(db)
+        try DatabaseManager.applyRetraceSQLCipherSettings(key, to: writer)
+        XCTAssertEqual(sqlite3_exec(writer, "CREATE TABLE sample(value TEXT); INSERT INTO sample VALUES('reader-canary');", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(writer)
+        let reader = try SQLiteReadOnlyConnectionFactory.makeRetraceConnection(databasePath: path, configureEncryption: { handle in
+            try DatabaseManager.applyRetraceSQLCipherSettings(key, to: handle)
+        })
+        defer { sqlite3_close_v2(reader.getConnection()) }
+        let statement = try reader.prepare(sql: "SELECT value FROM sample;")
+        defer { reader.finalize(statement) }
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_text(statement, 0).map { String(cString: $0) }, "reader-canary")
+        XCTAssertThrowsError(try reader.execute(sql: "INSERT INTO sample VALUES('blocked');"))
+    }
+
+    func testReadPoolReopensAgainstTheReplacedDatabaseGeneration() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("read.db").path
+        func seed(_ value: Int) throws {
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+            defer { sqlite3_close(db) }
+            XCTAssertEqual(sqlite3_exec(db, "CREATE TABLE t(value INTEGER); INSERT INTO t VALUES(\(value));", nil, nil, nil), SQLITE_OK)
+        }
+        func value(_ connection: DatabaseConnection) throws -> Int {
+            let stmt = try connection.prepare(sql: "SELECT value FROM t;")
+            defer { connection.finalize(stmt) }
+            XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+            return Int(sqlite3_column_int(stmt, 0))
+        }
+        try seed(1)
+        let pool = SQLiteReadConnectionPool(label: "migration-test", connectionFactory: {
+            try SQLiteReadOnlyConnectionFactory.makeRetraceConnection(databasePath: path, configureEncryption: { _ in })
+        })
+        let first = try await pool.withConnection(operation: "before") { try value($0) }
+        XCTAssertEqual(first, 1)
+        await pool.close()
+        try FileManager.default.removeItem(atPath: path)
+        try seed(2)
+        try await pool.reopen()
+        let second = try await pool.withConnection(operation: "after") { try value($0) }
+        XCTAssertEqual(second, 2)
+        await pool.close()
+    }
+
+    func testConcurrentInitializationJoinsOneRealSQLiteUpgrade() async throws {
+        let manager = DatabaseManager()
+        async let first: Void = manager.initialize()
+        async let second: Void = manager.initialize()
+        try await first
+        try await second
+        let ready = await manager.isReady()
+        XCTAssertTrue(ready)
+        try await manager.close()
+        try await manager.initialize()
+        let count = try await manager.readConnectionPool.withConnection(operation: "reopened-memory-schema") { connection in
+            let stmt = try connection.prepare(sql: "SELECT count(*) FROM schema_migrations WHERE version=23;")
+            defer { connection.finalize(stmt) }
+            guard sqlite3_step(stmt) == SQLITE_ROW else { throw NSError(domain: "sqlite", code: 1) }
+            return sqlite3_column_int(stmt, 0)
+        }
+        XCTAssertEqual(count, 1)
+        try await manager.close()
+    }
+
+    func testLegacyRecoveryErrorsDoNotEchoEnteredWordsInDiagnostics() {
+        let error = DatabaseRecoveryPhraseError.unknownWord("legacy-input-canary")
+        for message in [String(describing: error), String(reflecting: error), error.localizedDescription] {
+            XCTAssertFalse(message.contains("legacy-input-canary"))
+        }
+    }
+
     func testConnectionKeyErrorsRedactSecretsAcrossDiagnosticFormats() throws {
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(":memory:", &db), SQLITE_OK)

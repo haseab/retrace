@@ -8,6 +8,27 @@ final class MasterKeyManagerTests: XCTestCase {
         MasterKeyManager.resetCacheForTests()
     }
 
+    func testNewMasterKeyMustBeReadBackBeforeItCanEncryptData() throws {
+        let expected = Data(repeating: 42, count: 32)
+        try MasterKeyManager.verifyStoredMasterKey(expected: expected, account: "test-only", copyMatching: { query, result in
+            XCTAssertEqual((query as NSDictionary)[kSecAttrSynchronizable as String] as? Bool, true)
+            result?.pointee = expected as CFTypeRef
+            return errSecSuccess
+        })
+        XCTAssertThrowsError(try MasterKeyManager.verifyStoredMasterKey(expected: expected, account: "test-only", copyMatching: { _,_ in errSecItemNotFound }))
+        XCTAssertThrowsError(try MasterKeyManager.verifyStoredMasterKey(expected: expected, account: "test-only", copyMatching: { _, result in
+            result?.pointee = Data(repeating: 43, count: 32) as CFTypeRef
+            return errSecSuccess
+        }))
+    }
+
+    func testRecoveryErrorsDoNotEchoEnteredWordsInDiagnostics() {
+        let error = MasterKeyManagerError.invalidRecoveryPhraseWord("recovery-input-canary")
+        for message in [String(describing: error), String(reflecting: error), error.localizedDescription] {
+            XCTAssertFalse(message.contains("recovery-input-canary"))
+        }
+    }
+
     func testRecoveryPhraseRoundTripsMasterKeyData() throws {
         let keyData = Data((0..<32).map { UInt8($0) })
 

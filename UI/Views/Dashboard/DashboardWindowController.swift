@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Combine
 import App
 import Shared
 
@@ -23,6 +24,8 @@ public class DashboardWindowController: NSObject {
 
     private(set) var window: NSWindow?
     private var coordinator: AppCoordinator?
+    private var dashboardViewModel: DashboardViewModel?
+    private var deeplinkTask: Task<Void, Never>?
 
     /// Whether the dashboard window is currently visible
     public private(set) var isVisible = false
@@ -51,6 +54,10 @@ public class DashboardWindowController: NSObject {
     /// Configure with the app coordinator (call once during app launch)
     public func configure(coordinator: AppCoordinator) {
         self.coordinator = coordinator
+    }
+
+    nonisolated static func shouldPerformCloseSideEffects(isApplicationTerminating: Bool) -> Bool {
+        !isApplicationTerminating
     }
 
     // MARK: - Show/Hide
@@ -142,6 +149,50 @@ public class DashboardWindowController: NSObject {
         NotificationCenter.default.post(name: .openDashboard, object: nil)
     }
 
+    /// Apply the filter before creating/showing the window, including on a cold launch.
+    /// Keeping the model in the controller prevents a lost first-window notification
+    /// and avoids starting an unfiltered storage scan before the range is applied.
+    public func openDeeplink(dateRange: DateRangeCriterion?) {
+        guard let coordinator else {
+            Log.error("[DashboardWindowController] Cannot open dashboard deeplink before configuration", category: .ui)
+            return
+        }
+        deeplinkTask?.cancel()
+        let appWasHidden = NSApp.isHidden
+        let dashboardWasVisible = isVisible
+        let viewModel = getDashboardViewModel(coordinator: coordinator)
+        UIMetricsRecorder.recordDictionary(
+            coordinator: coordinator,
+            type: .launchSurfaceReveal,
+            payload: [
+                "source": "dashboard_deeplink",
+                "action": "open_dashboard",
+                "appWasHidden": appWasHidden,
+                "dashboardWasVisible": dashboardWasVisible,
+                "isInitialized": true,
+                "hasDateRange": dateRange != nil
+            ]
+        )
+        deeplinkTask = Task { [weak self] in
+            if let dateRange {
+                await viewModel.setAppUsageDateRange(
+                    from: dateRange, source: "dashboard_deeplink", reloadStatistics: false
+                )
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.showDashboard()
+            await viewModel.loadStatistics(reason: "dashboard_deeplink")
+            Log.info("[DashboardWindowController] Dashboard deeplink presented range=\(viewModel.appUsageRangeLabel)", category: .ui)
+        }
+    }
+
+    private func getDashboardViewModel(coordinator: AppCoordinator) -> DashboardViewModel {
+        if let dashboardViewModel { return dashboardViewModel }
+        let viewModel = DashboardViewModel(coordinator: coordinator)
+        dashboardViewModel = viewModel
+        return viewModel
+    }
+
     /// Update the dashboard window title used for metadata/window-list consumers.
     func updateWindowTitle(_ title: String) {
         window?.title = title
@@ -151,7 +202,10 @@ public class DashboardWindowController: NSObject {
 
     private func createWindow(coordinator: AppCoordinator) -> NSWindow {
         // Create the SwiftUI view for the dashboard content
-        let dashboardContent = DashboardContentView(coordinator: coordinator)
+        let dashboardContent = DashboardContentView(
+            coordinator: coordinator,
+            dashboardViewModel: getDashboardViewModel(coordinator: coordinator)
+        )
 
         // Create hosting controller
         let hostingController = NSHostingController(rootView: dashboardContent)
@@ -222,6 +276,12 @@ extension DashboardWindowController: NSWindowDelegate {
         Log.info("[DashboardWindowController] windowWillClose state(before)=\(windowStateSnapshot())", category: .ui)
         isVisible = false
         Log.info("[DashboardWindowController] windowWillClose state(after)=\(windowStateSnapshot())", category: .ui)
+
+        if !Self.shouldPerformCloseSideEffects(isApplicationTerminating: AppDelegate.isApplicationTerminating) {
+            Log.info("[DashboardWindowController] windowWillClose skipping app-hide/close-notification during termination", category: .ui)
+            return
+        }
+
         hideAppIfNoForegroundWindows(ignoring: window)
         NotificationCenter.default.post(name: .dashboardDidClose, object: nil)
     }
@@ -234,9 +294,13 @@ extension DashboardWindowController: NSWindowDelegate {
 
 private extension DashboardWindowController {
     func hideAppIfNoForegroundWindows(ignoring dashboardWindow: NSWindow?) {
+        guard Self.shouldPerformCloseSideEffects(isApplicationTerminating: AppDelegate.isApplicationTerminating) else {
+            Log.info("[DashboardWindowController] skipping app hide while application is terminating", category: .ui)
+            return
+        }
+
         let hasOtherForegroundWindows = NSApp.windows.contains { candidate in
-            guard candidate !== dashboardWindow else { return false }
-            return candidate.level.rawValue == 0 && candidate.isVisible
+            isForegroundAppWindow(candidate, ignoring: dashboardWindow)
         }
 
         guard !hasOtherForegroundWindows else {
@@ -246,6 +310,17 @@ private extension DashboardWindowController {
 
         Log.info("[DashboardWindowController] hiding app after dashboard hide (no foreground windows visible)", category: .ui)
         NSApp.hide(nil)
+    }
+
+    func isForegroundAppWindow(_ candidate: NSWindow, ignoring ignoredWindow: NSWindow?) -> Bool {
+        guard candidate !== ignoredWindow else { return false }
+        guard candidate.isVisible, !candidate.isMiniaturized else { return false }
+        guard candidate.alphaValue > 0.01 else { return false }
+
+        return candidate.canBecomeKey
+            || candidate.canBecomeMain
+            || candidate.isKeyWindow
+            || candidate.isMainWindow
     }
 
     func windowStateSnapshot() -> String {
@@ -279,165 +354,26 @@ struct DashboardContentView: View {
     @StateObject private var dashboardViewModel: DashboardViewModel
 
     @State private var selectedView: DashboardSelectedView = .dashboard
+    @State private var smarterSearchFocusRequest: UUID?
     @State private var currentSettingsTabTitle = SettingsTab.general.rawValue
     @State private var showFeedbackSheet = false
     @State private var showOnboarding: Bool? = nil
+    @State private var initialDatabaseEncryptionRequestID: UUID?
     @State private var initialSettingsTab: SettingsTab? = nil
     @State private var initialSettingsScrollTargetID: String? = nil
-    @State private var initialDatabaseEncryptionRequestID: UUID? = nil
     @State private var hasLoadedDashboard = false
     /// Forces a SwiftUI refresh when global appearance preferences change.
     @State private var appearanceRefreshTick = 0
 
-    init(coordinator: AppCoordinator) {
+    init(coordinator: AppCoordinator, dashboardViewModel: DashboardViewModel) {
         self.coordinator = coordinator
         self._coordinatorWrapper = StateObject(wrappedValue: AppCoordinatorWrapper(coordinator: coordinator))
         self._launchOnLoginReminderManager = StateObject(wrappedValue: LaunchOnLoginReminderManager(coordinator: coordinator))
         self._milestoneCelebrationManager = StateObject(wrappedValue: MilestoneCelebrationManager(coordinator: coordinator))
-        self._dashboardViewModel = StateObject(wrappedValue: DashboardViewModel(coordinator: coordinator))
+        self._dashboardViewModel = StateObject(wrappedValue: dashboardViewModel)
     }
 
-    var body: some View {
-        configuredBody
-    }
-
-    private var configuredBody: some View {
-        secondaryConfiguredBody
-        .onReceive(NotificationCenter.default.publisher(for: .settingsSelectedTabDidChange)) { notification in
-            guard let tab = notification.userInfo?["tab"] as? String, !tab.isEmpty else {
-                return
-            }
-            currentSettingsTabTitle = tab
-            if selectedView == .settings {
-                updateDashboardWindowTitle()
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .openFeedback)) { _ in
-            showFeedbackSheet = true
-            DashboardWindowController.shared.show()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .openSystemMonitor)) { _ in
-            withAnimation(.easeInOut(duration: 0.2)) {
-                selectedView = .monitor
-            }
-            DashboardWindowController.shared.show()
-            updateDashboardWindowTitle()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .toggleSystemMonitor)) { _ in
-            if selectedView == .monitor,
-               DashboardWindowController.shared.isVisible,
-               let window = DashboardWindowController.shared.window,
-               (window.isKeyWindow || window.attachedSheet != nil) && NSApp.isActive {
-                DashboardWindowController.shared.hide()
-            } else {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    selectedView = .monitor
-                }
-                DashboardWindowController.shared.show()
-                updateDashboardWindowTitle()
-            }
-        }
-        .sheet(isPresented: $showFeedbackSheet) {
-            FeedbackFormView()
-                .environmentObject(coordinatorWrapper)
-        }
-    }
-
-    private var secondaryConfiguredBody: some View {
-        primaryConfiguredBody
-        .onReceive(NotificationCenter.default.publisher(for: .openSettingsAppearance)) { _ in
-            openSettingsView(initialTab: nil, scrollTargetID: nil, title: nil)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .openSettingsPower)) { _ in
-            openSettingsView(initialTab: .power, scrollTargetID: nil, title: SettingsTab.power.rawValue)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .openSettingsTags)) { _ in
-            openSettingsView(initialTab: .tags, scrollTargetID: nil, title: SettingsTab.tags.rawValue)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .openSettingsPauseReminderInterval)) { _ in
-            openSettingsView(
-                initialTab: .capture,
-                scrollTargetID: SettingsView.pauseReminderIntervalTargetID,
-                title: SettingsTab.capture.rawValue
-            )
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .openSettingsPowerOCRCard)) { _ in
-            openSettingsView(
-                initialTab: .power,
-                scrollTargetID: SettingsView.powerOCRCardTargetID,
-                title: SettingsTab.power.rawValue
-            )
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .openSettingsPowerOCRPriority)) { _ in
-            openSettingsView(
-                initialTab: .power,
-                scrollTargetID: SettingsView.powerOCRPriorityTargetID,
-                title: SettingsTab.power.rawValue
-            )
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .openSettingsDatabaseEncryption)) { _ in
-            openSettingsView(
-                initialTab: .privacy,
-                scrollTargetID: SettingsView.databaseEncryptionTargetID,
-                title: SettingsTab.privacy.rawValue,
-                initialDatabaseEncryptionRequestID: coordinator.migrationStatusHolder.status.isActive
-                    ? nil
-                    : UUID()
-            )
-        }
-    }
-
-    private var primaryConfiguredBody: some View {
-        dashboardRoot
-        .frame(
-            minWidth: DashboardWindowSizing.minWidth,
-            minHeight: DashboardWindowSizing.minHeight
-        )
-        .task {
-            await checkOnboarding()
-        }
-        .onAppear {
-            updateDashboardWindowTitle()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .openDashboard)) { notification in
-            let target = notification.userInfo?["target"] as? String
-            withAnimation(.easeInOut(duration: 0.2)) {
-                if coordinator.migrationStatusHolder.status.isActive {
-                    selectedView = .monitor
-                } else {
-                    selectedView = target == "changelog" ? .changelog : .dashboard
-                }
-            }
-            updateDashboardWindowTitle()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .dashboardShowSettings)) { _ in
-            withAnimation(.easeInOut(duration: 0.2)) {
-                selectedView = coordinator.migrationStatusHolder.status.isActive ? .monitor : .settings
-            }
-            updateDashboardWindowTitle()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .colorThemeDidChange)) { _ in
-            appearanceRefreshTick &+= 1
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .fontStyleDidChange)) { _ in
-            appearanceRefreshTick &+= 1
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .toggleSettings)) { _ in
-            withAnimation(.easeInOut(duration: 0.2)) {
-                if coordinator.migrationStatusHolder.status.isActive {
-                    selectedView = .monitor
-                } else {
-                    selectedView = selectedView == .settings ? .dashboard : .settings
-                }
-            }
-            updateDashboardWindowTitle()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .openSettings)) { _ in
-            openSettingsView(initialTab: nil, scrollTargetID: nil, title: nil)
-        }
-    }
-
-    private var dashboardRoot: some View {
+    private var dashboardWithAppearanceNotifications: some View {
         ZStack {
             if let showOnboarding = showOnboarding {
                 if showOnboarding {
@@ -465,67 +401,212 @@ struct DashboardContentView: View {
                     .ignoresSafeArea()
             }
         }
+        .frame(
+            minWidth: DashboardWindowSizing.minWidth,
+            minHeight: DashboardWindowSizing.minHeight
+        )
+        .task {
+            await checkOnboarding()
+        }
+        .onAppear {
+            updateDashboardWindowTitle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openDashboard)) { notification in
+            let target = notification.userInfo?["target"] as? String
+            withAnimation(.easeInOut(duration: 0.2)) {
+                selectedView = target == "changelog" ? .changelog : .dashboard
+            }
+            updateDashboardWindowTitle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .dashboardShowSettings)) { _ in
+            withAnimation(.easeInOut(duration: 0.2)) {
+                selectedView = .settings
+            }
+            updateDashboardWindowTitle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .colorThemeDidChange)) { _ in
+            appearanceRefreshTick &+= 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .fontStyleDidChange)) { _ in
+            appearanceRefreshTick &+= 1
+        }
+    }
+
+    private var dashboardWithSettingsNotifications: some View {
+        dashboardWithAppearanceNotifications
+        .onReceive(NotificationCenter.default.publisher(for: .toggleSettings)) { _ in
+            // Toggle: if on settings go to dashboard, otherwise go to settings
+            let targetView: DashboardSelectedView
+            switch selectedView {
+            case .settings: targetView = .dashboard
+            default: targetView = .settings
+            }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                selectedView = targetView
+            }
+            updateDashboardWindowTitle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openSettings)) { _ in
+            initialSettingsTab = nil
+            initialSettingsScrollTargetID = nil
+            withAnimation(.easeInOut(duration: 0.2)) {
+                selectedView = .settings
+            }
+            DashboardWindowController.shared.show()
+            updateDashboardWindowTitle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openSettingsAppearance)) { _ in
+            initialSettingsTab = nil
+            initialSettingsScrollTargetID = nil
+            withAnimation(.easeInOut(duration: 0.2)) {
+                selectedView = .settings
+            }
+            DashboardWindowController.shared.show()
+            // General tab contains Appearance settings - it's the default tab
+            updateDashboardWindowTitle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openSettingsDatabaseEncryption)) { _ in
+            initialSettingsTab = .privacy
+            initialSettingsScrollTargetID = SettingsView.databaseEncryptionTargetID
+            initialDatabaseEncryptionRequestID = UUID()
+            selectedView = .settings
+            DashboardWindowController.shared.show()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openSettingsPower)) { _ in
+            initialSettingsTab = .power
+            initialSettingsScrollTargetID = nil
+            currentSettingsTabTitle = SettingsTab.power.rawValue
+            withAnimation(.easeInOut(duration: 0.2)) {
+                selectedView = .settings
+            }
+            DashboardWindowController.shared.show()
+            updateDashboardWindowTitle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openSettingsTags)) { _ in
+            initialSettingsTab = .tags
+            initialSettingsScrollTargetID = nil
+            currentSettingsTabTitle = SettingsTab.tags.rawValue
+            withAnimation(.easeInOut(duration: 0.2)) {
+                selectedView = .settings
+            }
+            DashboardWindowController.shared.show()
+            updateDashboardWindowTitle()
+        }
+    }
+
+    var body: some View {
+        dashboardWithSettingsNotifications
+        .onReceive(NotificationCenter.default.publisher(for: .openSettingsPauseReminderInterval)) { _ in
+            initialSettingsTab = .capture
+            initialSettingsScrollTargetID = SettingsView.pauseReminderIntervalTargetID
+            currentSettingsTabTitle = SettingsTab.capture.rawValue
+            withAnimation(.easeInOut(duration: 0.2)) {
+                selectedView = .settings
+            }
+            DashboardWindowController.shared.show()
+            updateDashboardWindowTitle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openSettingsPowerOCRCard)) { _ in
+            initialSettingsTab = .power
+            initialSettingsScrollTargetID = SettingsView.powerOCRCardTargetID
+            currentSettingsTabTitle = SettingsTab.power.rawValue
+            withAnimation(.easeInOut(duration: 0.2)) {
+                selectedView = .settings
+            }
+            DashboardWindowController.shared.show()
+            updateDashboardWindowTitle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openSettingsPowerOCRPriority)) { _ in
+            initialSettingsTab = .power
+            initialSettingsScrollTargetID = SettingsView.powerOCRPriorityTargetID
+            currentSettingsTabTitle = SettingsTab.power.rawValue
+            withAnimation(.easeInOut(duration: 0.2)) {
+                selectedView = .settings
+            }
+            DashboardWindowController.shared.show()
+            updateDashboardWindowTitle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .settingsSelectedTabDidChange)) { notification in
+            guard let tab = notification.userInfo?["tab"] as? String, !tab.isEmpty else {
+                return
+            }
+            currentSettingsTabTitle = tab
+            if selectedView == .settings {
+                updateDashboardWindowTitle()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openFeedback)) { _ in
+            showFeedbackSheet = true
+            DashboardWindowController.shared.show()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openSystemMonitor)) { notification in
+            smarterSearchFocusRequest = notification.userInfo?["target"] as? String == "smarter-search-progress" ? UUID() : nil
+            withAnimation(.easeInOut(duration: 0.2)) {
+                selectedView = .monitor
+            }
+            DashboardWindowController.shared.show()
+            updateDashboardWindowTitle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .toggleSystemMonitor)) { _ in
+            if selectedView == .monitor,
+               DashboardWindowController.shared.isVisible,
+               let window = DashboardWindowController.shared.window,
+               (window.isKeyWindow || window.attachedSheet != nil) && NSApp.isActive {
+                // Already showing monitor and frontmost — toggle monitor off by hiding window
+                DashboardWindowController.shared.hide()
+            } else {
+                // Show system monitor
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    selectedView = .monitor
+                }
+                DashboardWindowController.shared.show()
+                updateDashboardWindowTitle()
+            }
+        }
+        .sheet(isPresented: $showFeedbackSheet) {
+            FeedbackFormView()
+                .environmentObject(coordinatorWrapper)
+        }
     }
 
     @ViewBuilder
     private var selectedContent: some View {
         if coordinator.migrationStatusHolder.status.isActive {
             SystemMonitorView(coordinator: coordinator)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            switch selectedView {
-            case .dashboard:
-                DashboardView(
-                    viewModel: dashboardViewModel,
-                    coordinator: coordinator,
-                    launchOnLoginReminderManager: launchOnLoginReminderManager,
-                    milestoneCelebrationManager: milestoneCelebrationManager,
-                    hasLoadedInitialData: $hasLoadedDashboard
-                )
+        switch selectedView {
+        case .dashboard:
+            DashboardView(
+                viewModel: dashboardViewModel,
+                coordinator: coordinator,
+                launchOnLoginReminderManager: launchOnLoginReminderManager,
+                milestoneCelebrationManager: milestoneCelebrationManager,
+                debugLaunchOnboarding: triggerDebugOnboardingRelaunch,
+                hasLoadedInitialData: $hasLoadedDashboard
+            )
 
-            case .settings:
-                SettingsView(
-                    initialTab: initialSettingsTab,
-                    initialScrollTargetID: initialSettingsScrollTargetID,
-                    initialDatabaseEncryptionRequestID: initialDatabaseEncryptionRequestID
-                )
-                .environmentObject(coordinatorWrapper)
-                .onDisappear {
-                    // Clear the initial tab when leaving settings
-                    initialSettingsTab = nil
-                    initialSettingsScrollTargetID = nil
-                    initialDatabaseEncryptionRequestID = nil
-                }
-
-            case .changelog:
-                ChangelogView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            case .monitor:
-                SystemMonitorView(coordinator: coordinator)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .settings:
+            SettingsView(
+                initialTab: initialSettingsTab,
+                initialScrollTargetID: initialSettingsScrollTargetID,
+                initialDatabaseEncryptionRequestID: initialDatabaseEncryptionRequestID
+            )
+            .environmentObject(coordinatorWrapper)
+            .onDisappear {
+                // Clear the initial tab when leaving settings
+                initialSettingsTab = nil
+                initialSettingsScrollTargetID = nil
             }
-        }
-    }
 
-    private func openSettingsView(
-        initialTab: SettingsTab?,
-        scrollTargetID: String?,
-        title: String?,
-        initialDatabaseEncryptionRequestID: UUID? = nil
-    ) {
-        initialSettingsTab = initialTab
-        initialSettingsScrollTargetID = scrollTargetID
-        self.initialDatabaseEncryptionRequestID = initialDatabaseEncryptionRequestID
-        if let title {
-            currentSettingsTabTitle = title
-        }
+        case .changelog:
+            ChangelogView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-        withAnimation(.easeInOut(duration: 0.2)) {
-            selectedView = coordinator.migrationStatusHolder.status.isActive ? .monitor : .settings
+        case .monitor:
+            SystemMonitorView(coordinator: coordinator, smarterSearchFocusRequest: smarterSearchFocusRequest)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        DashboardWindowController.shared.show()
-        updateDashboardWindowTitle()
+        }
     }
 
     private func checkOnboarding() async {
@@ -535,12 +616,22 @@ struct DashboardContentView: View {
         }
     }
 
-    private func updateDashboardWindowTitle() {
-        if coordinator.migrationStatusHolder.status.isActive {
-            DashboardWindowController.shared.updateWindowTitle("System Monitor")
-            return
-        }
+    private func triggerDebugOnboardingRelaunch() {
+        DashboardViewModel.recordDebugOnboardingRelaunchTriggered(coordinator: coordinator)
 
+        Task {
+            await coordinator.onboardingManager.resetCompletionStateForDebug()
+
+            await MainActor.run {
+                OnboardingView.resetPersistedProgressForDebug()
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showOnboarding = true
+                }
+            }
+        }
+    }
+
+    private func updateDashboardWindowTitle() {
         let title: String
         switch selectedView {
         case .dashboard:
@@ -600,5 +691,4 @@ extension Notification.Name {
     static let dashboardDidBecomeKey = Notification.Name("dashboardDidBecomeKey")
     static let toggleSettings = Notification.Name("toggleSettings")
     static let settingsSelectedTabDidChange = Notification.Name("settingsSelectedTabDidChange")
-    static let openSettingsDatabaseEncryption = Notification.Name("openSettingsDatabaseEncryption")
 }

@@ -827,7 +827,8 @@ enum DatabaseIdentityStore {
         at path: String,
         keychainAccount: String? = nil,
         storageRootPath: String? = nil,
-        appSupportRootPath: String? = nil
+        appSupportRootPath: String? = nil,
+        keyData: Data? = nil
     ) throws -> DatabaseIdentity {
         let expandedPath = NSString(string: path).expandingTildeInPath
         let expandedVaultPath = NSString(
@@ -853,12 +854,15 @@ enum DatabaseIdentityStore {
 
         let fileState = DatabaseManager.databaseFileEncryptionState(at: expandedPath)
         if fileState.isEncrypted {
-            let resolution = try DatabaseManager.resolveDatabaseConnection(
-                at: expandedPath,
-                preferredEncrypted: true,
-                encryptedKeyAccounts: [keychainAccount ?? AppPaths.keychainAccount]
-            )
-            try DatabaseManager.applyDatabaseConnectionResolution(resolution, to: db)
+            if let keyData {
+                try DatabaseManager.applyRetraceSQLCipherSettings(keyData, to: db)
+            } else {
+                let resolution = try DatabaseManager.resolveDatabaseConnection(
+                    at: expandedPath, preferredEncrypted: true,
+                    encryptedKeyAccounts: [keychainAccount ?? AppPaths.keychainAccount]
+                )
+                try DatabaseManager.applyDatabaseConnectionResolution(resolution, to: db)
+            }
         }
 
         let current = try ensureIdentity(

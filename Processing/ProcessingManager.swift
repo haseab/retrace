@@ -1,11 +1,31 @@
 import Foundation
 import Shared
 
+private struct BuildExtractedTextOutput {
+    let extractedText: ExtractedText
+    let attributedResidualBytes: Int64
+    let outputPayloadBytes: Int64
+}
+
+private enum OCRExtractionMode: Equatable {
+    case fullFrame
+    case regionBased
+}
+
+private struct OCRExtractionOutput {
+    let regions: [TextRegion]
+    let mode: OCRExtractionMode
+}
+
 // MARK: - ProcessingManager
 
 /// Main actor implementing ProcessingProtocol
 /// Coordinates OCR, Accessibility API, and text merging
 public actor ProcessingManager: ProcessingProtocol {
+    private static let memoryLedgerPreviousFrameTag = "processing.ocr.previousFrame"
+    private static let memoryLedgerRegionCacheTag = "processing.ocr.fullFrameRegionCache"
+    private static let memoryLedgerTileGridTag = "processing.ocr.fullFrameTileGrid"
+    private static let memoryLedgerSummaryIntervalSeconds: TimeInterval = 30
 
     // MARK: - Dependencies
 
@@ -17,13 +37,11 @@ public actor ProcessingManager: ProcessingProtocol {
 
     private var config: ProcessingConfig
 
-    // Processing queue
-    private var processingQueue: [(CapturedFrame, (Result<ExtractedText, ProcessingError>) -> Void)] = []
-    private var isProcessing = false
-
     // Region-based OCR state
     private var fullFrameCache: FullFrameOCRCache?
     private var previousFrame: CapturedFrame?
+    private var extractingFrame = false
+    private var extractionWaiters: [CheckedContinuation<Void, Never>] = []
     private var useRegionBasedOCR: Bool = true
 
 
@@ -54,25 +72,80 @@ public actor ProcessingManager: ProcessingProtocol {
 
 
     public func extractText(from frame: CapturedFrame) async throws -> ExtractedText {
+        // Actor methods reenter across OCR awaits. Keep the previous pixels and OCR cache
+        // in one ordered frame transaction while requests within a frame can run concurrently.
+        await beginFrameExtraction()
+        defer { endFrameExtraction() }
+        try Task.checkCancellation()
+        let instrumentation = await ProcessingExtractRequestInstrumentation.begin()
         let startTime = Date()
-        let ocrRegions = try await extractOCRRegions(from: frame)
-        return try await buildExtractedText(
-            timestamp: frame.timestamp,
-            frameHeight: frame.height,
-            metadata: frame.metadata,
-            ocrRegions: ocrRegions,
-            startTime: startTime
-        )
+        do {
+            let ocrExtraction = try await extractOCRRegions(
+                from: frame,
+                instrumentation: instrumentation
+            )
+            let windowRegions = frame.metadata.ocrRegions.map {
+                WindowOCRPlanner.pixelRegions($0, width: frame.width, height: frame.height) ?? []
+            }
+            let orderedOCRRegions = OCRReadingOrder.ordered(ocrExtraction.regions, windows: windowRegions)
+            let ocrRegions: [TextRegion]
+            if config.accessibilityEnabled, let snapshot = frame.accessibilitySnapshot {
+                ocrRegions = await AccessibilityOCRCorrector.correct(
+                    orderedOCRRegions, snapshot: snapshot,
+                    recognitionLanguages: config.recognitionLanguages,
+                    windowRegions: windowRegions
+                )
+            } else {
+                ocrRegions = orderedOCRRegions
+            }
+            let ocrStage = await instrumentation.recordOCRStage(
+                ocrRegions: ocrRegions,
+                schedulesReturnResidualProbes: ocrExtraction.mode == .fullFrame
+            )
+
+            let buildOutput = try await buildExtractedText(
+                timestamp: frame.timestamp,
+                frameHeight: frame.height,
+                metadata: frame.metadata,
+                ocrRegions: ocrRegions,
+                startTime: startTime,
+                instrumentation: instrumentation
+            )
+            await instrumentation.recordExtractCompletion(
+                ocrStage: ocrStage,
+                attributedResidualBytes: buildOutput.attributedResidualBytes,
+                outputPayloadBytes: buildOutput.outputPayloadBytes
+            )
+
+            await instrumentation.finish()
+            return buildOutput.extractedText
+        } catch {
+            await instrumentation.finish()
+            throw error
+        }
     }
 
-    private func extractOCRRegions(from frame: CapturedFrame) async throws -> [TextRegion] {
+    private func beginFrameExtraction() async {
+        if !extractingFrame { extractingFrame = true; return }
+        await withCheckedContinuation { extractionWaiters.append($0) }
+    }
+
+    private func endFrameExtraction() {
+        if extractionWaiters.isEmpty { extractingFrame = false }
+        else { extractionWaiters.removeFirst().resume() }
+    }
+
+    private func extractOCRRegions(
+        from frame: CapturedFrame,
+        instrumentation: ProcessingExtractRequestInstrumentation
+    ) async throws -> OCRExtractionOutput {
         // Ensure full-frame cache is initialized for region-based OCR
         if fullFrameCache == nil {
             fullFrameCache = FullFrameOCRCache()
         }
 
         // Perform OCR (region-based or full-frame)
-        let ocrRegions: [TextRegion]
+        let ocrOutput: OCRExtractionOutput
 
         if useRegionBasedOCR, let cache = fullFrameCache {
             // Use region-based OCR for energy efficiency
@@ -81,9 +154,13 @@ public actor ProcessingManager: ProcessingProtocol {
                 frame: frame,
                 previousFrame: previousFrame,
                 cache: cache,
-                config: config
+                config: config,
+                extractInstrumentation: instrumentation
             )
-            ocrRegions = result.regions
+            ocrOutput = OCRExtractionOutput(
+                regions: result.regions,
+                mode: .regionBased
+            )
 
             // Track energy savings
             regionOCRFrameCount += 1
@@ -95,18 +172,24 @@ public actor ProcessingManager: ProcessingProtocol {
             }
         } else {
             // Fallback to full-frame OCR
-            ocrRegions = try await ocr.recognizeText(
+            let regions = try await ocr.recognizeText(
                 imageData: frame.imageData,
                 width: frame.width,
                 height: frame.height,
                 bytesPerRow: frame.bytesPerRow,
-                config: config
+                config: config,
+                extractInstrumentation: instrumentation
+            )
+            ocrOutput = OCRExtractionOutput(
+                regions: regions,
+                mode: .fullFrame
             )
         }
 
         // Store frame for next comparison (region-based OCR)
         previousFrame = frame
-        return ocrRegions
+        await updateMemoryLedger()
+        return ocrOutput
     }
 
     private func buildExtractedText(
@@ -114,8 +197,11 @@ public actor ProcessingManager: ProcessingProtocol {
         frameHeight: Int,
         metadata frameMetadata: FrameMetadata,
         ocrRegions: [TextRegion],
-        startTime: Date
-    ) async throws -> ExtractedText {
+        startTime: Date,
+        instrumentation: ProcessingExtractRequestInstrumentation
+    ) async throws -> BuildExtractedTextOutput {
+        let buildStage = await instrumentation.beginBuildStage()
+
         // Separate UI chrome from main content
         // Chrome = top 5% (menu bar/status bar) + bottom 5% (dock)
         // Coordinates are now in pixel space with Y flipped (0 = top)
@@ -140,43 +226,11 @@ public actor ProcessingManager: ProcessingProtocol {
                 mainRegions.append(region)
             }
         }
-
-        // Extract accessibility text (if enabled and permitted)
-        var axResult: AccessibilityResult? = nil
-        var axText: String? = nil
-        if config.accessibilityEnabled {
-            let hasPermission = await accessibility.hasPermission()
-            if hasPermission {
-                do {
-                    axResult = try await accessibility.getFocusedAppText()
-                    axText = axResult?.textElements.map(\.text).joined(separator: " ")
-                } catch {
-                    Log.debug("[ProcessingManager] Accessibility text extraction failed (non-critical): \(error.localizedDescription)", category: .processing)
-                    axResult = nil
-                }
-            }
-        }
-
-        // Build OCR text from main regions only (chrome text stored separately)
-        let ocrText = mainRegions.map(\.text).joined(separator: " ")
+        // AX corrections have already been applied to the OCR regions. Never query
+        // the current foreground app for a historical frame or append AX-only text.
+        let fullText = mainRegions.map(\.text).joined(separator: " ")
         let chromeText = chromeRegions.map(\.text).joined(separator: " ")
-
-        // Merge OCR and accessibility text
-        let fullText = merger.mergeText(ocrText: ocrText, accessibilityText: axText)
-
-        // Merge accessibility metadata with existing metadata
-        // Preserve browserURL from capture phase if accessibility doesn't provide one
-        var metadata = frameMetadata
-        if let axResult = axResult {
-            metadata = FrameMetadata(
-                appBundleID: axResult.appInfo.bundleID,
-                appName: axResult.appInfo.name,
-                windowName: axResult.appInfo.windowName,
-                browserURL: axResult.appInfo.browserURL ?? frameMetadata.browserURL,
-                redactionReason: frameMetadata.redactionReason,
-                displayID: frameMetadata.displayID
-            )
-        }
+        let metadata = frameMetadata
 
         // Create ExtractedText with separated main/chrome regions
         // Note: CapturedFrame doesn't have an ID yet (assigned by database on insert)
@@ -189,6 +243,7 @@ public actor ProcessingManager: ProcessingProtocol {
             chromeText: chromeText,      // UI chrome text
             metadata: metadata
         )
+        let outputPayloadBytes = buildStage.recordOutputPayload(extractedText)
 
         // Update statistics
         let ocrTime = Date().timeIntervalSince(startTime) * 1000  // Convert to ms
@@ -196,7 +251,15 @@ public actor ProcessingManager: ProcessingProtocol {
         totalOCRTimeMs += ocrTime
         totalTextLength += extractedText.wordCount
 
-        return extractedText
+        let buildResidualBytes = await buildStage.recordBuildResidual(
+            outputPayloadBytes: outputPayloadBytes
+        )
+
+        return BuildExtractedTextOutput(
+            extractedText: extractedText,
+            attributedResidualBytes: buildResidualBytes,
+            outputPayloadBytes: outputPayloadBytes
+        )
     }
 
     public func extractTextViaOCR(from frame: CapturedFrame) async throws -> [TextRegion] {
@@ -230,30 +293,6 @@ public actor ProcessingManager: ProcessingProtocol {
                 bounds: .zero,  // AX doesn't provide spatial info
                 confidence: 1.0  // AX text is always accurate
             )
-        }
-    }
-
-    // MARK: - Processing Queue
-
-    public func queueFrame(
-        _ frame: CapturedFrame,
-        completion: @escaping @Sendable (Result<ExtractedText, ProcessingError>) -> Void
-    ) async {
-        processingQueue.append((frame, completion))
-
-        // Start processing if not already running
-        if !isProcessing {
-            await processQueue()
-        }
-    }
-
-    public var queuedFrameCount: Int {
-        return processingQueue.count
-    }
-
-    public func waitForQueueDrain() async {
-        while !processingQueue.isEmpty || isProcessing {
-            try? await Task.sleep(for: .nanoseconds(Int64(100_000_000)), clock: .continuous)  // 100ms
         }
     }
 
@@ -293,14 +332,14 @@ public actor ProcessingManager: ProcessingProtocol {
     /// Enable or disable region-based OCR
     /// When enabled, only changed regions are OCR'd for energy efficiency
     /// Tiles are used for change detection only - bounding boxes remain paragraph-level
-    public func setRegionBasedOCR(enabled: Bool) {
+    public func setRegionBasedOCR(enabled: Bool) async {
+        await beginFrameExtraction()
+        defer { endFrameExtraction() }
         useRegionBasedOCR = enabled
         if !enabled {
-            // Clear cache and previous frame when disabled
-            Task {
-                await fullFrameCache?.invalidateAll()
-            }
+            await fullFrameCache?.invalidateAll()
             previousFrame = nil
+            await updateMemoryLedger()
         }
     }
 
@@ -311,33 +350,49 @@ public actor ProcessingManager: ProcessingProtocol {
 
     /// Invalidate the OCR cache (useful when significant UI changes occur)
     public func invalidateTileCache() async {
+        await beginFrameExtraction()
+        defer { endFrameExtraction() }
         await fullFrameCache?.invalidateAll()
         previousFrame = nil
+        await updateMemoryLedger()
     }
 
-    // MARK: - Private Methods
+    private func updateMemoryLedger() async {
+        let previousFrameBytes = Int64(previousFrame?.imageData.count ?? 0)
+        let cacheEstimate = await fullFrameCache?.memoryEstimate()
 
-    private func processQueue() async {
-        isProcessing = true
-
-        while !processingQueue.isEmpty {
-            let (frame, completion) = processingQueue.removeFirst()
-
-            do {
-                let text = try await extractText(from: frame)
-                completion(.success(text))
-            } catch let error as ProcessingError {
-                errorCount += 1
-                Log.error("[ProcessingManager] Queue processing failed for frame: \(error)", category: .processing)
-                completion(.failure(error))
-            } catch {
-                errorCount += 1
-                Log.error("[ProcessingManager] Queue processing failed for frame: \(error.localizedDescription)", category: .processing, error: error)
-                completion(.failure(.ocrFailed(underlying: error.localizedDescription)))
-            }
-        }
-
-        isProcessing = false
+        MemoryLedger.set(
+            tag: Self.memoryLedgerPreviousFrameTag,
+            bytes: previousFrameBytes,
+            count: previousFrame == nil ? 0 : 1,
+            unit: "frames",
+            function: "processing.ocr",
+            kind: "previous-frame",
+            note: "estimated"
+        )
+        MemoryLedger.set(
+            tag: Self.memoryLedgerRegionCacheTag,
+            bytes: cacheEstimate?.regionBytes ?? 0,
+            count: cacheEstimate?.regionCount ?? 0,
+            unit: "regions",
+            function: "processing.ocr",
+            kind: "region-cache",
+            note: "estimated"
+        )
+        MemoryLedger.set(
+            tag: Self.memoryLedgerTileGridTag,
+            bytes: cacheEstimate?.tileGridBytes ?? 0,
+            count: cacheEstimate?.tileCount ?? 0,
+            unit: "tiles",
+            function: "processing.ocr",
+            kind: "tile-grid-cache",
+            note: "estimated"
+        )
+        MemoryLedger.emitSummary(
+            reason: "processing.ocr.functional_memory",
+            category: .processing,
+            minIntervalSeconds: Self.memoryLedgerSummaryIntervalSeconds
+        )
     }
 }
 

@@ -442,6 +442,69 @@ final class DatabaseMigrationEngineTests: XCTestCase {
         XCTAssertTrue(DatabaseManager.hasDatabaseKeyInKeychain(account: AppPaths.keychainAccount))
     }
 
+    func testReplacementFailureLeavesLiveDatabaseReadableAndRetryable() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let live = root.appendingPathComponent("retrace.db")
+        let target = URL(fileURLWithPath: live.path + ".migration.shadow_b")
+        try createPlaintextDatabase(at: live.path, rowCount: 2)
+        try createPlaintextDatabase(at: target.path, rowCount: 3)
+        let engine = DatabaseMigrationEngine(databasePath: live.path, storageRootPath: root.path, beforeReplacingDatabase: {
+            XCTAssertTrue(DatabaseManager.canOpenDatabase(at: live.path), "Live database must remain readable up to atomic replacement")
+            throw NSError(domain: "injected-replacement-failure", code: 1)
+        })
+        let job = DatabaseMigrationJob(kind: .decrypt, phase: .swap, databasePath: live.path, storageRootPath: root.path)
+        do { _ = try await engine.run(job: job); XCTFail("Expected replacement failure") } catch {}
+        XCTAssertTrue(DatabaseManager.canOpenDatabase(at: live.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+        let pending = try await engine.loadPendingJob()
+        XCTAssertEqual(pending?.phase, .preflight)
+        XCTAssertTrue(DatabaseManager.canOpenDatabase(at: live.path))
+    }
+
+    func testCleanupFailureKeepsJobPendingUntilArtifactsAreRemoved() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let live = root.appendingPathComponent("retrace.db")
+        let shadow = URL(fileURLWithPath: live.path + ".migration.shadow_a")
+        try createPlaintextDatabase(at: live.path)
+        try createPlaintextDatabase(at: shadow.path)
+        let engine = DatabaseMigrationEngine(databasePath: live.path, storageRootPath: root.path, beforeRemovingArtifact: { url in
+            if url == shadow { throw NSError(domain: "injected-cleanup-failure", code: 1) }
+        })
+        let job = DatabaseMigrationJob(kind: .encrypt, phase: .cleanup, databasePath: live.path, storageRootPath: root.path)
+        do { _ = try await engine.run(job: job); XCTFail("Expected cleanup failure") } catch {}
+        let pending = try await engine.loadPendingJob()
+        XCTAssertEqual(pending?.phase, .cleanup)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: shadow.path))
+        let resumed = DatabaseMigrationEngine(databasePath: live.path, storageRootPath: root.path)
+        let result = try await resumed.resumeIfNeeded()
+        XCTAssertEqual(result?.phase, .completed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shadow.path))
+    }
+
+    func testBusyWALCheckpointBlocksMigrationBeforeAnyCopy() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        var writer: OpaquePointer?
+        var reader: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &writer), SQLITE_OK)
+        defer { sqlite3_close_v2(reader); sqlite3_close_v2(writer) }
+        XCTAssertEqual(sqlite3_exec(writer, "PRAGMA journal_mode=WAL; CREATE TABLE t(value INTEGER); INSERT INTO t VALUES(1);", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_open(path, &reader), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(reader, "BEGIN; SELECT * FROM t;", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(writer, "INSERT INTO t VALUES(2);", nil, nil, nil), SQLITE_OK)
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path)
+        let job = try await engine.scheduleJob(kind: .encrypt)
+        do { _ = try await engine.run(job: job); XCTFail("Migration must not copy a database with an uncheckpointed WAL") } catch {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path + ".migration.shadow_a"))
+        XCTAssertEqual(DatabaseManager.databaseFileEncryptionState(at: path), .plaintext)
+    }
+
     private func createPlaintextDatabase(
         at path: String,
         rowCount: Int = 1,

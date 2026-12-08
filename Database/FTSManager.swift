@@ -26,7 +26,7 @@ public actor FTSManager: FTSProtocol {
     public func initialize() async throws {
         let expandedPath = NSString(string: databasePath).expandingTildeInPath
         let isInMemory = databasePath == ":memory:" || databasePath.contains("mode=memory")
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
         // Use sqlite3_open_v2 with SQLITE_OPEN_URI to support URI filenames like:
         // file:memdb_xxx?mode=memory&cache=shared (used by tests to share one in-memory DB)
@@ -54,6 +54,7 @@ public actor FTSManager: FTSProtocol {
         if resolution.mode == .encrypted {
             Log.debug("[FTSManager] Opened encrypted FTS connection", category: .database)
         }
+        SQLiteRuntimeDiagnostics.log(label: "FTSManager/open", db: db)
     }
 
     /// Close the database connection
@@ -96,9 +97,14 @@ public actor FTSManager: FTSProtocol {
         }
 
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            let errorMessage = String(cString: sqlite3_errmsg(db))
+            Log.error(
+                "[FTSManager] Failed to prepare search statement: \(errorMessage). Runtime: \(SQLiteRuntimeDiagnostics.summary(db: db))",
+                category: .database
+            )
             throw DatabaseError.queryFailed(
                 query: sql,
-                underlying: String(cString: sqlite3_errmsg(db))
+                underlying: errorMessage
             )
         }
 
@@ -188,9 +194,14 @@ public actor FTSManager: FTSProtocol {
         }
 
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            let errorMessage = String(cString: sqlite3_errmsg(db))
+            Log.error(
+                "[FTSManager] Failed to prepare count statement: \(errorMessage). Runtime: \(SQLiteRuntimeDiagnostics.summary(db: db))",
+                category: .database
+            )
             throw DatabaseError.queryFailed(
                 query: sql,
-                underlying: String(cString: sqlite3_errmsg(db))
+                underlying: errorMessage
             )
         }
 

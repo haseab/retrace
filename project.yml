@@ -18,10 +18,14 @@ settings:
       OTHER_LDFLAGS: "-Xlinker -export_dynamic"
     Release:
       SWIFT_COMPILATION_MODE: wholemodule
-      STRIP_INSTALLED_PRODUCT: NO
+      STRIP_INSTALLED_PRODUCT: YES
+      STRIP_STYLE: debugging
       COPY_PHASE_STRIP: NO
       STRIP_SWIFT_SYMBOLS: NO
       DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+      OTHER_SWIFT_FLAGS: '$(inherited) -file-prefix-map "$(SRCROOT)=/usr/src/retrace"'
+      OTHER_CFLAGS: '$(inherited) -ffile-prefix-map="$(SRCROOT)=/usr/src/retrace"'
+      OTHER_CPLUSPLUSFLAGS: '$(inherited) -ffile-prefix-map="$(SRCROOT)=/usr/src/retrace"'
       ARCHS: arm64
 
 targets:
@@ -42,6 +46,9 @@ targets:
           copyFiles:
             destination: wrapper
             subpath: Contents/Library/LaunchAgents
+      # Licence notices for llama.cpp and the code ported from DigUp, both inside RetraceEmbeddingHelper.
+      - path: THIRD_PARTY_NOTICES.md
+        buildPhase: resources
     dependencies:
       - target: RetraceCrashRecoveryHelper
         embed: true
@@ -49,6 +56,18 @@ targets:
         copy:
           destination: wrapper
           subpath: Contents/Library/Helpers
+      - target: RetraceEmbeddingHelper
+        embed: true
+        codeSign: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Library/Helpers
+      - target: RetraceCLI
+        embed: true
+        codeSign: true
+        copy:
+          destination: wrapper
+          subpath: Contents/MacOS
       - target: CrashRecoverySupport
       - target: Shared
       - target: App
@@ -66,8 +85,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.retrace.app
         INFOPLIST_FILE: UI/Info.plist
-        MARKETING_VERSION: "0.8.5"
-        CURRENT_PROJECT_VERSION: "10"
+        MARKETING_VERSION: "0.9.6"
+        CURRENT_PROJECT_VERSION: "18"
         CODE_SIGN_ENTITLEMENTS: UI/Retrace.entitlements
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "Developer ID Application"
@@ -95,6 +114,60 @@ targets:
         DEVELOPMENT_TEAM: 5X5W7C3L9D
         CODE_SIGNING_REQUIRED: YES
         CODE_SIGNING_ALLOWED: YES
+
+  # Semantic search's embedding model, as a child process. Links the llama.cpp static library that
+  # scripts/build_llama_embedding.sh builds into Vendors/llamacpp (run it before generating the project).
+  RetraceEmbeddingHelper:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Sources/RetraceEmbeddingHelper
+    # Without the library the build would stop at an obscure "llama.h not found" or linker error: say what to do instead.
+    preBuildScripts:
+      - name: Check llama.cpp is built
+        basedOnDependencyAnalysis: false
+        script: |
+          if [ ! -f "${SRCROOT}/Vendors/llamacpp/lib/libllamacpp.a" ]; then
+            echo "error: Vendors/llamacpp/lib/libllamacpp.a is missing: run scripts/build_llama_embedding.sh, then build again"
+            exit 1
+          fi
+    settings:
+      base:
+        PRODUCT_NAME: RetraceEmbeddingHelper
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: io.retrace.app.embeddinghelper
+        SKIP_INSTALL: YES
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Sources/CLlamaEmbedding"
+        LIBRARY_SEARCH_PATHS: "$(SRCROOT)/Vendors/llamacpp/lib"
+        OTHER_LDFLAGS: "-lllamacpp -lc++ -framework Accelerate -framework Metal -framework MetalKit"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "Developer ID Application"
+        DEVELOPMENT_TEAM: 5X5W7C3L9D
+        CODE_SIGNING_REQUIRED: YES
+        CODE_SIGNING_ALLOWED: YES
+        ENABLE_HARDENED_RUNTIME: YES
+
+  RetraceCLI:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Sources/RetraceCLI
+    dependencies:
+      - target: App
+      - target: Shared
+    settings:
+      base:
+        PRODUCT_NAME: RetraceCLI
+        OTHER_SWIFT_FLAGS: "$(inherited) -parse-as-library"
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: io.retrace.app.cli
+        SKIP_INSTALL: YES
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "Developer ID Application"
+        DEVELOPMENT_TEAM: 5X5W7C3L9D
+        CODE_SIGNING_REQUIRED: YES
+        CODE_SIGNING_ALLOWED: YES
+        ENABLE_HARDENED_RUNTIME: YES
 
   CrashRecoverySupport:
     type: framework
@@ -210,11 +283,15 @@ targets:
     sources:
       - path: Search
         excludes:
+          - Reranker
           - Tests
           - VectorSearchTODO
           - README.md
           - AGENTS.md
           - PROGRESS.md
+      - path: Search/Reranker
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: Shared
     settings:
@@ -262,6 +339,7 @@ targets:
       - target: Migration
       - package: swift-sqlcipher
         product: SQLCipher
+      - package: SwiftyChrono
     settings:
       base:
         CODE_SIGNING_REQUIRED: NO
@@ -280,10 +358,10 @@ schemes:
 packages:
   swift-sqlcipher:
     url: https://github.com/skiptools/swift-sqlcipher.git
-    from: "1.0.0"
+    exactVersion: "1.7.0"
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle.git
-    from: "2.6.0"
+    exactVersion: "2.8.1"
   SwiftyChrono:
     url: https://github.com/batmac/SwiftyChrono.git
     revision: "e1bf3bde0f09112909157360b6bf39302f10ae5f"

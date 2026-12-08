@@ -4,16 +4,22 @@
 # =============================================================================
 # This script automates the release process:
 # 1. Builds the app (Release configuration)
-# 2. Creates a signed ZIP
-# 3. Generates the signature for Sparkle
-# 4. Updates the appcast.xml
-# 5. Outputs instructions for uploading
+# 2. Exports a Developer ID signed app
+# Packaging, notarization, Sparkle signing, and publication follow separately.
 #
 # Usage: ./scripts/create-release.sh [version]
 # Example: ./scripts/create-release.sh 1.0.1
 # =============================================================================
 
-set -e
+set -euo pipefail
+
+run_xcodebuild() {
+    if command -v xcbeautify > /dev/null 2>&1; then
+        xcodebuild -packageAuthorizationProvider netrc "$@" | xcbeautify
+    else
+        xcodebuild -packageAuthorizationProvider netrc "$@"
+    fi
+}
 
 # Configuration
 APP_NAME="Retrace"
@@ -21,6 +27,10 @@ BUNDLE_ID="io.retrace.app"
 BUILD_DIR="build/Release"
 RELEASES_DIR="releases"
 APPCAST_FILE="appcast.xml"
+XCODE_PROJECT_PATH="Retrace.xcodeproj"
+DERIVED_DATA_PATH="build/DerivedData"
+SWIFTPM_RESOLVED_SOURCE="Package.resolved"
+SWIFTPM_RESOLVED_DEST="${XCODE_PROJECT_PATH}/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
 
 # Colors for output
 RED='\033[0;31m'
@@ -28,6 +38,16 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
+
+sync_swiftpm_resolution() {
+    if [ ! -f "$SWIFTPM_RESOLVED_SOURCE" ]; then
+        echo -e "${RED}ERROR: Missing ${SWIFTPM_RESOLVED_SOURCE}${NC}"
+        exit 1
+    fi
+
+    mkdir -p "$(dirname "$SWIFTPM_RESOLVED_DEST")"
+    cp "$SWIFTPM_RESOLVED_SOURCE" "$SWIFTPM_RESOLVED_DEST"
+}
 
 echo -e "${BLUE}================================================${NC}"
 echo -e "${BLUE}  Retrace Release Builder${NC}"
@@ -58,9 +78,29 @@ echo ""
 echo -e "${GREEN}Building version: ${VERSION}${NC}"
 echo ""
 
+# Synchronizable Keychain uses restricted identity entitlements. Validate the
+# private profile/certificate before changing version metadata or starting a build.
+: "${RETRACE_RELEASE_PROVISIONING_PROFILE:?Set a matching Developer ID macOS provisioning profile}"
+: "${RETRACE_RELEASE_SIGNING_IDENTITY:?Set the existing Developer ID signing certificate fingerprint}"
+python3 scripts/keychain_signing.py check --profile "$RETRACE_RELEASE_PROVISIONING_PROFILE" --bundle-id "$BUNDLE_ID" --identity "$RETRACE_RELEASE_SIGNING_IDENTITY"
+RETRACE_PROFILE_UUID="$(python3 scripts/keychain_signing.py install --profile "$RETRACE_RELEASE_PROVISIONING_PROFILE" --bundle-id "$BUNDLE_ID")"
+
 echo -e "${YELLOW}Preflight: Running sleep API guard...${NC}"
 ./scripts/check_no_nanoseconds_sleep.sh
 echo -e "${GREEN}  Sleep API guard passed${NC}"
+
+# The RetraceEmbeddingHelper target links llama.cpp from Vendors/llamacpp (not tracked by git).
+# Built here, before project.yml is touched, so a failed llama.cpp build leaves nothing modified.
+echo -e "${YELLOW}Preflight: Building llama.cpp for the semantic search helper...${NC}"
+./scripts/build_llama_embedding.sh
+echo -e "${GREEN}  llama.cpp ready${NC}"
+
+# Smarter Search must never ship an invitation that requires a developer Python setup.
+if [ ! -x "Search/Reranker/Runtime/RetraceRerankerHelper" ] || [ ! -f "Search/Reranker/Runtime/runtime-info.json" ]; then
+    echo "ERROR: Prepare the standalone reranker with scripts/build_ettin_runtime.py before releasing."
+    exit 1
+fi
+bash scripts/sign_ettin_runtime.sh "Search/Reranker/Runtime" "Developer ID Application"
 
 # Create releases directory
 mkdir -p "$RELEASES_DIR"
@@ -75,6 +115,14 @@ echo ""
 echo -e "${YELLOW}Step 2: Generating Xcode project...${NC}"
 if command -v xcodegen &> /dev/null; then
     xcodegen generate
+    sync_swiftpm_resolution
+    rm -rf "$DERIVED_DATA_PATH"
+    xcodebuild -resolvePackageDependencies -packageAuthorizationProvider netrc \
+        -project "$XCODE_PROJECT_PATH" \
+        -scheme Retrace \
+        -derivedDataPath "$DERIVED_DATA_PATH" \
+        -disableAutomaticPackageResolution \
+        -onlyUsePackageVersionsFromResolvedFile
     echo "  Xcode project generated"
 else
     echo -e "${RED}  ERROR: xcodegen not found. Install with: brew install xcodegen${NC}"
@@ -90,6 +138,8 @@ GIT_COMMIT_FULL=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
 GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")
 BUILD_DATE=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
 XCODE_BUILDINFO_ARGS=(
+    'OTHER_CFLAGS=$(inherited)'" -ffile-prefix-map=\"$PWD=/usr/src/retrace\""
+    'OTHER_CPLUSPLUSFLAGS=$(inherited)'" -ffile-prefix-map=\"$PWD=/usr/src/retrace\""
     "INFOPLIST_KEY_RetraceVersion=${VERSION}"
     "INFOPLIST_KEY_RetraceBuildNumber=${BUILD_NUMBER}"
     "INFOPLIST_KEY_RetraceGitCommit=${GIT_COMMIT}"
@@ -109,20 +159,17 @@ echo -e "${YELLOW}Step 3: Archiving...${NC}"
 ARCHIVE_PATH="build/${APP_NAME}.xcarchive"
 rm -rf "$ARCHIVE_PATH"
 
-xcodebuild -project Retrace.xcodeproj \
+run_xcodebuild -project "$XCODE_PROJECT_PATH" \
     -scheme Retrace \
     -configuration Release \
     -archivePath "$ARCHIVE_PATH" \
+    -derivedDataPath "$DERIVED_DATA_PATH" \
+    -disableAutomaticPackageResolution \
+    -onlyUsePackageVersionsFromResolvedFile \
     clean archive \
     "${XCODE_BUILDINFO_ARGS[@]}" \
-    CODE_SIGN_IDENTITY="Developer ID Application" \
-    | xcbeautify || xcodebuild -project Retrace.xcodeproj \
-    -scheme Retrace \
-    -configuration Release \
-    -archivePath "$ARCHIVE_PATH" \
-    clean archive \
-    "${XCODE_BUILDINFO_ARGS[@]}" \
-    CODE_SIGN_IDENTITY="Developer ID Application"
+    PROVISIONING_PROFILE_SPECIFIER="$RETRACE_PROFILE_UUID" \
+    CODE_SIGN_IDENTITY="$RETRACE_RELEASE_SIGNING_IDENTITY"
 
 if [ ! -d "$ARCHIVE_PATH" ]; then
     echo -e "${RED}ERROR: Archive failed${NC}"
@@ -137,33 +184,27 @@ echo -e "${YELLOW}Step 4: Exporting...${NC}"
 
 # Create export options plist
 EXPORT_OPTIONS_PATH="build/ExportOptions.plist"
-cat > "$EXPORT_OPTIONS_PATH" << 'EXPORTPLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>method</key>
-    <string>developer-id</string>
-    <key>signingStyle</key>
-    <string>automatic</string>
-    <key>teamID</key>
-    <string>5X5W7C3L9D</string>
-</dict>
-</plist>
+python3 - "$RETRACE_RELEASE_PROVISIONING_PROFILE" "$EXPORT_OPTIONS_PATH" <<'EXPORTPLIST'
+import pathlib, plistlib, sys
+sys.path.insert(0, "scripts")
+from keychain_signing import read_profile
+profile = read_profile(pathlib.Path(sys.argv[1]))
+options = dict(method="developer-id", signingStyle="manual", teamID=profile["TeamIdentifier"][0],
+               provisioningProfiles={"io.retrace.app": profile["UUID"]})
+pathlib.Path(sys.argv[2]).write_bytes(plistlib.dumps(options))
 EXPORTPLIST
 
 EXPORT_PATH="build/Build/Products/Release"
 rm -rf "$EXPORT_PATH"
 mkdir -p "$EXPORT_PATH"
 
-xcodebuild -exportArchive \
-    -archivePath "$ARCHIVE_PATH" \
-    -exportPath "$EXPORT_PATH" \
-    -exportOptionsPlist "$EXPORT_OPTIONS_PATH" \
-    | xcbeautify || xcodebuild -exportArchive \
+run_xcodebuild -exportArchive \
     -archivePath "$ARCHIVE_PATH" \
     -exportPath "$EXPORT_PATH" \
     -exportOptionsPlist "$EXPORT_OPTIONS_PATH"
+
+python3 scripts/keychain_signing.py sign --app "$EXPORT_PATH/$APP_NAME.app" --profile "$RETRACE_RELEASE_PROVISIONING_PROFILE" --bundle-id "$BUNDLE_ID" --identity "$RETRACE_RELEASE_SIGNING_IDENTITY"
+
 
 APP_PATH="$EXPORT_PATH/${APP_NAME}.app"
 
@@ -171,6 +212,8 @@ if [ ! -d "$APP_PATH" ]; then
     echo -e "${RED}ERROR: Export failed - app not found at ${APP_PATH}${NC}"
     exit 1
 fi
+
+python3 scripts/check_no_bundled_models.py "$APP_PATH"
 
 echo -e "${GREEN}  Export successful!${NC}"
 

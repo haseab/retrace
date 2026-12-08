@@ -17,7 +17,7 @@ protocol Migration {
 
 /// Handles execution of database migrations in order
 actor MigrationRunner {
-    static let latestVersion = 21
+    static let latestVersion = 23
 
     private let db: OpaquePointer
 
@@ -109,7 +109,9 @@ actor MigrationRunner {
             V18_DailyMetricsRecencyIndex(),
             V19_FrameEncodedAt(),
             V20_PartialProcessingStatusIndex(),
-            V21_DatabaseIdentity()
+            V21_MultiDisplaySupport(),
+            V22_FrameEmbeddings(),
+            V23_DatabaseIdentity()
         ]
     }
 
