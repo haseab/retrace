@@ -72,6 +72,8 @@ retrace/
 ├── THIRD_PARTY_NOTICES.md       # Licence notices: llama.cpp, code ported from DigUp, the EmbeddingGemma 2 model
 ├── Package.swift                # Swift Package Manager configuration
 ├── scripts/                     # Build/release/validation scripts
+│   ├── check_no_bundled_models.py # Release guard: reject model weights in the app bundle
+│   ├── test_no_bundled_models.py # Filesystem regression checks for the release guard
 │   ├── create-release.sh        # Signed Release archive/export helper
 │   ├── validate_metal_bf16.py # Real-kernel BF16 regression and embedding parity check
 │   ├── patches/llama-metal-bf16-language.patch # Match BF16 runtime support to Metal shader language
@@ -189,7 +191,7 @@ retrace/
 │   ├── NaturalLanguageDateParser.swift # Shared natural-language date parsing for CLI + timeline date jumps
 │   ├── ServiceContainer.swift   # Dependency injection container
 │   ├── AppLifecycle.swift       # App lifecycle management
-│   ├── ModelManager.swift       # Model downloads (EmbeddingGemma 2 text model + image encoder, pinned checksums, progress)
+│   ├── ModelManager.swift       # Model downloads from the Retrace R2 CDN (pinned checksums, progress)
 │   ├── OnboardingManager.swift  # First-run onboarding flow
 │   ├── RetentionDeletionJournal.swift # Durable retries for database-first video deletion
 │   ├── RetentionManager.swift   # Data retention policies
@@ -584,7 +586,7 @@ Metal integration. Setup uses `scripts/setup_ettin_reranker.py`; it downloads
 public pinned assets separately from local inference and can register an existing
 verified runtime. Settings exposes the optional switch after runtime preparation.
 
-Smarter Search consent and storage estimates use shared SemanticCoverage, SmarterSearchStorageEstimate and SmarterSearchSettings in Shared/Protocols/SemanticSearchProtocol.swift. scripts/build_ettin_runtime.py freezes an optional relocatable Ettin helper into ignored Search/Reranker/Runtime resources before release; setup weights remain pinned and separately downloaded.
+Smarter Search consent and storage estimates use shared SemanticCoverage, SmarterSearchStorageEstimate and SmarterSearchSettings in Shared/Protocols/SemanticSearchProtocol.swift. scripts/build_ettin_runtime.py freezes an optional relocatable Ettin helper into ignored Search/Reranker/Runtime resources before release; setup weights remain pinned and separately downloaded from the Retrace R2 CDN. The signed app bundles inference code, never model weights; create-release.sh enforces this with check_no_bundled_models.py.
 
 `scripts/sign_ettin_runtime.sh` signs generated nested reranker code before the release archive. `create-release.sh` now requires a packaged standalone runtime; developer-only Python registration is not a release fallback.
 

@@ -890,7 +890,7 @@ public actor ServiceContainer {
                 throw CocoaError(.fileReadCorruptFile)
             }
             return ModelManager.ModelInfo(name: "Ettin 68M", filename: "ettin-68m/" + name,
-                url: "https://huggingface.co/\(identity.repo)/resolve/\(identity.revision)/\(name)",
+                url: "https://cdn.retrace.to/models/ettin-68m/\(identity.revision)/\(name)",
                 sizeBytes: size, purpose: "Local OCR relevance reranking", sha256: checksum)
         }
     }
