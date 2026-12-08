@@ -49,6 +49,52 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         XCTAssertFalse(dismissed.shouldShowAnnouncement)
     }
 
+    func testDetailedStorageIsLazyAndCannotReplaceActivationCapacity() async throws {
+        let backend = StubBackend()
+        let suite = "test.storage-details.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: defaults)
+        model.requestActivation()
+        try await waitUntil { model.estimate != nil }
+        XCTAssertEqual(backend.storageDetailReads, 0)
+        let activationEstimate = model.estimate
+        backend.freeBytes = 0
+        await model.loadStorageDetails()
+        XCTAssertEqual(backend.storageDetailReads, 1)
+        XCTAssertEqual(model.estimate, activationEstimate)
+        XCTAssertNotNil(model.storageDetails)
+        XCTAssertTrue(model.estimate?.hasCapacity == true)
+        XCTAssertFalse(model.storageDetails?.hasCapacity == true)
+        await model.loadStorageDetails()
+        XCTAssertEqual(backend.storageDetailReads, 1, "Reopening details reuses the result")
+        model.closeConfirmation()
+        model.requestActivation()
+        XCTAssertNil(model.storageDetails, "A new confirmation must not reuse old details")
+        model.closeConfirmation()
+    }
+
+    func testStorageDetailsFailureDoesNotDisableActivation() async throws {
+        let backend = StubBackend()
+        backend.failStorageDetails = true
+        let suite = "test.storage-details-failure.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: defaults)
+        model.requestActivation()
+        try await waitUntil { model.estimate != nil }
+        await model.loadStorageDetails()
+        XCTAssertNotNil(model.storageDetailsError)
+        XCTAssertNil(model.estimateError)
+        XCTAssertFalse(model.isEstimating)
+        XCTAssertTrue(model.estimate?.hasCapacity == true)
+        backend.failStorageDetails = false
+        await model.loadStorageDetails()
+        XCTAssertNil(model.storageDetailsError)
+        XCTAssertNotNil(model.storageDetails)
+        model.closeConfirmation()
+    }
+
     func testSmarterSearchPauseDoesNotDisableSearch() {
         let backend = StubBackend(enabled: true)
         let suite = "test.smarter-search.\(UUID().uuidString)"
@@ -613,6 +659,13 @@ private final class StubBackend: SemanticSearchSettingsBackend, @unchecked Senda
     }
     var freeBytes: Int64 = 10_000_000_000
     var previewCoverage: SemanticCoverage?
+    var storageDetailReads = 0
+    var failStorageDetails = false
+    func smarterSearchStorageDetails() async throws -> SmarterSearchStorageEstimate {
+        storageDetailReads += 1
+        if failStorageDetails { throw CocoaError(.fileReadUnknown) }
+        return try await smarterSearchStorageEstimate()
+    }
     func smarterSearchCoverage() async throws -> SemanticCoverage { previewCoverage ?? SemanticCoverage(total: 0) }
     func smarterSearchStorageEstimate() async throws -> SmarterSearchStorageEstimate {
         SmarterSearchStorageEstimate(coverage: previewCoverage ?? SemanticCoverage(total: 0),
