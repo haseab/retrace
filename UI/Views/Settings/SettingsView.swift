@@ -491,7 +491,10 @@ public struct SettingsView: View {
         }
         .task(id: initialDatabaseEncryptionRequestID) {
             guard initialDatabaseEncryptionRequestID != nil else { return }
-            hasMasterKeyInKeychain = await MasterKeyManager.hasMasterKeyAsync()
+            // This request can arrive before the encryption card's own task.
+            // Resolve the on-disk state before checking migration readiness.
+            await refreshDetectedDatabaseEncryptionState()
+            guard !Task.isCancelled else { return }
             openDatabaseMigrationWizard(kind: .encrypt)
         }
         .alert(item: $pendingMasterKeyFeature) { feature in

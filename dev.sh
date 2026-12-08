@@ -72,6 +72,18 @@ with (contents/'Info.plist').open('wb') as f: plistlib.dump(info,f)
 PY
 install_name_tool -add_rpath @executable_path/../Frameworks "$RETRACE_STAGE/Retrace Dev.app/Contents/MacOS/Retrace Dev"
 install_name_tool -add_rpath @executable_path/../Frameworks "$RETRACE_STAGE/Retrace Dev.app/Contents/MacOS/RetraceCLI"
+# Hardened runtime requires the bundled framework and its helpers to share
+# the app's signing team. Sign nested code before sealing the framework.
+RETRACE_SPARKLE="$RETRACE_STAGE/Retrace Dev.app/Contents/Frameworks/Sparkle.framework"
+while IFS= read -r -d '' binary; do
+    if /usr/bin/file -b "$binary" | /usr/bin/grep -q 'Mach-O'; then
+        codesign --force --preserve-metadata=identifier,entitlements --options runtime --timestamp --sign "$RETRACE_DEV_IDENTITY" "$binary"
+    fi
+done < <(find "$RETRACE_SPARKLE" -type f -print0)
+while IFS= read -r -d '' bundle; do
+    codesign --force --preserve-metadata=identifier,entitlements --options runtime --timestamp --sign "$RETRACE_DEV_IDENTITY" "$bundle"
+done < <(find "$RETRACE_SPARKLE" -depth -type d \( -name '*.app' -o -name '*.xpc' \) -print0)
+codesign --force --preserve-metadata=identifier,entitlements --options runtime --timestamp --sign "$RETRACE_DEV_IDENTITY" "$RETRACE_SPARKLE"
 scripts/sign_ettin_runtime.sh "$RETRACE_STAGE/Retrace Dev.app/Contents/Resources/Retrace_Search.bundle/Contents/Resources/Reranker/Runtime" "$RETRACE_DEV_IDENTITY"
 for helper in "$RETRACE_STAGE/Retrace Dev.app/Contents/Library/Helpers/"* "$RETRACE_STAGE/Retrace Dev.app/Contents/MacOS/RetraceCLI"; do
     codesign --force --sign "$RETRACE_DEV_IDENTITY" "$helper"
