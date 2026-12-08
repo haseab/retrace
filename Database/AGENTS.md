@@ -2,7 +2,7 @@
 
 You are responsible for the **Database** module of Retrace. Your job is to implement SQLite database operations including schema, migrations, CRUD operations, and full-text search indexing.
 
-**Status**: ✅ Core tables fully implemented (segments, frames, searchRanking FTS5). Uses SQLCipher for optional encryption and Rewind database import compatibility. **Advanced tables not yet implemented** (app_sessions, encoding_queue, junction tables - planned for future release). Audio tables exist in schema but are not yet used.
+**Status**: ✅ Core tables fully implemented (segments, frames, searchRanking FTS5). Uses SQLCipher for default encryption of new libraries, verified explicit migration of existing libraries, and Rewind database import compatibility. **Advanced tables not yet implemented** (app_sessions, encoding_queue, junction tables - planned for future release). Audio tables exist in schema but are not yet used.
 
 ## Your Directory
 
@@ -43,7 +43,7 @@ Database/
 │   └── V23_DatabaseIdentity.swift
 ├── Queries/                    # CRUD, FTS, embeddings, displays, metrics and OCR regions
 └── Tests/
-    ├── EncryptionReadinessTests.swift
+    ├── EncryptionReadinessTests.swift # Locking, content fidelity, key failures and subprocess crash recovery
     ├── EncryptionMigrationLineageTests.swift
     ├── DatabaseMigrationEngineTests.swift
     ├── EncryptionSnapshotTests.swift

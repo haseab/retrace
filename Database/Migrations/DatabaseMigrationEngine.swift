@@ -2,6 +2,7 @@ import Foundation
 import SQLCipher
 import Shared
 import Darwin
+import CryptoKit
 
 public actor DatabaseMigrationEngine {
     private static let migrationDirectoryName = "Migration"
@@ -15,6 +16,7 @@ public actor DatabaseMigrationEngine {
 
     private let keyLoader: @Sendable (String, DatabaseKeyMaterialSource?) throws -> Data
     private let beforeReplacingDatabase: @Sendable () throws -> Void
+    private let beforeVerifyingDatabase: @Sendable () throws -> Void
     private let beforeRemovingArtifact: @Sendable (URL) throws -> Void
 
     public init(
@@ -24,6 +26,7 @@ public actor DatabaseMigrationEngine {
         self.appSupportRootPath = AppPaths.expandedAppSupportRoot
         self.keyLoader = { try DatabaseManager.loadDatabaseKeyFromKeychain(account: $0, source: $1) }
         self.beforeReplacingDatabase = {}
+        self.beforeVerifyingDatabase = {}
         self.beforeRemovingArtifact = { _ in }
         self.defaultDatabasePath = NSString(string: databasePath).expandingTildeInPath
         self.defaultStorageRootPath = NSString(string: storageRootPath).expandingTildeInPath
@@ -33,6 +36,7 @@ public actor DatabaseMigrationEngine {
     init(databasePath: String, storageRootPath: String,
          beforeReplacingDatabase: @escaping @Sendable () throws -> Void = {},
          beforeRemovingArtifact: @escaping @Sendable (URL) throws -> Void = { _ in },
+         beforeVerifyingDatabase: @escaping @Sendable () throws -> Void = {},
          keyLoader: @escaping @Sendable (String, DatabaseKeyMaterialSource?) throws -> Data = { try DatabaseManager.loadDatabaseKeyFromKeychain(account: $0, source: $1) }) {
         self.defaultDatabasePath = NSString(string: databasePath).expandingTildeInPath
         self.defaultStorageRootPath = NSString(string: storageRootPath).expandingTildeInPath
@@ -40,6 +44,7 @@ public actor DatabaseMigrationEngine {
         self.keyLoader = keyLoader
         self.beforeReplacingDatabase = beforeReplacingDatabase
         self.beforeRemovingArtifact = beforeRemovingArtifact
+        self.beforeVerifyingDatabase = beforeVerifyingDatabase
     }
 
     private func loadKey(account: String, source: DatabaseKeyMaterialSource? = nil) throws -> Data {
@@ -71,10 +76,16 @@ public actor DatabaseMigrationEngine {
     }
 
     public func persist(job: DatabaseMigrationJob) throws {
+        let migrationLock = try acquireMigrationLock()
+        defer { releaseMigrationLock(migrationLock) }
+        try validateJobPaths(job)
+        if let pending = try loadPendingJob(), pending.id != job.id {
+            throw verificationFailure("A different migration owns the recovery state. Its job was not replaced.")
+        }
         try persistJob(job)
     }
 
-    public func clearPendingJob() throws {
+    private func clearPendingJob() throws {
         let url = Self.jobFileURL(storageRootPath: defaultStorageRootPath)
         if fileManager.fileExists(atPath: url.path) {
             try fileManager.removeItem(at: url)
@@ -88,6 +99,31 @@ public actor DatabaseMigrationEngine {
         databasePath: String? = nil,
         storageRootPath: String? = nil
     ) throws -> DatabaseMigrationJob {
+        let migrationLock = try acquireMigrationLock()
+        defer { releaseMigrationLock(migrationLock) }
+        if var pending = try loadPendingJob(), pending.phase != .completed {
+            // Explicit retry of the same failed operation keeps its recovery ID.
+            // A different operation must never overwrite unresolved artifacts.
+            guard pending.phase == .failed, pending.kind == kind,
+                  pending.keychainAccount == keychainAccount,
+                  pending.keyMaterialSource == keyMaterialSource,
+                  databasePath == nil, storageRootPath == nil else {
+                throw verificationFailure("A migration already needs attention. Resume or resolve it before scheduling another migration.")
+            }
+            try validateJobPaths(pending)
+            pending.phase = .preflight
+            pending.updatedAt = Date()
+            pending.lastMessage = "Retrying migration from the current source database"
+            try persistJob(pending)
+            return pending
+        }
+        if try loadPendingJob() == nil {
+            for suffix in [".migration.shadow_a", ".migration.shadow_b", ".migration.backup"] {
+                guard !fileManager.fileExists(atPath: defaultDatabasePath + suffix) else {
+                    throw verificationFailure("Recovery copies exist without a migration job. Keep these files intact and resolve the previous migration before starting another.")
+                }
+            }
+        }
         let dbPath = NSString(string: databasePath ?? defaultDatabasePath).expandingTildeInPath
         let rootPath = NSString(string: storageRootPath ?? defaultStorageRootPath).expandingTildeInPath
         var job = DatabaseMigrationJob(
@@ -99,6 +135,7 @@ public actor DatabaseMigrationEngine {
             keyMaterialSource: keyMaterialSource
         )
 
+        try validateJobPaths(job)
         let footprint = try sourceFootprintBytes(databasePath: dbPath)
         job.observedFootprintBytes = footprint
         job.requiredFreeSpaceBytes = requiredFreeSpace(forFootprintBytes: footprint, kind: kind)
@@ -130,7 +167,33 @@ public actor DatabaseMigrationEngine {
         job: DatabaseMigrationJob,
         progress: (@Sendable (DatabaseMigrationStatus) -> Void)? = nil
     ) async throws -> DatabaseMigrationJob {
+        let migrationLock = try acquireMigrationLock()
+        defer { releaseMigrationLock(migrationLock) }
+        try validateJobPaths(job)
+        guard job.phase != .failed else {
+            throw verificationFailure("This migration previously failed. Retry the same operation from Settings after resolving the error.")
+        }
+        if let version = job.scheduledSchemaVersion, version > MigrationRunner.latestVersion {
+            throw verificationFailure("This migration was created by a newer Retrace version. Use that version or newer; recovery copies were left untouched.")
+        }
+        if let pending = try loadPendingJob(), pending.id != job.id {
+            throw verificationFailure("A different migration owns the recovery state. Reload the pending job before continuing.")
+        }
+        var sourceLock: OpaquePointer?
+        defer {
+            if let sourceLock {
+                sqlite3_exec(sourceLock, "ROLLBACK;", nil, nil, nil)
+                sqlite3_close_v2(sourceLock)
+            }
+        }
         var job = job
+        if job.kind != .schema, !job.isTerminal,
+           job.phase != .cleanup,
+           !(try swapAlreadyApplied(job: job, sourceURL: URL(fileURLWithPath: job.databasePath), shadowB: shadowBURL(for: job))) {
+            // After a crash the app may have accepted writes. Never promote a
+            // persisted shadow from an earlier run over the current live source.
+            job.phase = .preflight
+        }
         if job.startedAt == nil {
             job.startedAt = Date()
         }
@@ -145,9 +208,13 @@ public actor DatabaseMigrationEngine {
 
         do {
             while !job.isTerminal {
+                try Task.checkCancellation()
                 switch job.phase {
                 case .preflight:
                     try performPreflight(job: &job)
+                    if job.kind != .schema {
+                        sourceLock = try lockSourceForMigration(job: job)
+                    }
                     job.phase = .shadowA
                 case .shadowA:
                     try performShadowACopy(job: &job)
@@ -160,6 +227,11 @@ public actor DatabaseMigrationEngine {
                     job.phase = .swap
                 case .swap:
                     try performSwap(job: &job)
+                    if let locked = sourceLock {
+                        sqlite3_exec(locked, "ROLLBACK;", nil, nil, nil)
+                        sqlite3_close_v2(locked)
+                        sourceLock = nil
+                    }
                     job.phase = .cleanup
                 case .cleanup:
                     try performCleanup(job: &job)
@@ -181,7 +253,8 @@ public actor DatabaseMigrationEngine {
             if job.phase == .swap {
                 // The app may reopen the original database and accept writes after
                 // failure. Rebuild from that live state instead of swapping a stale copy.
-                job.phase = .preflight
+                let applied = (try? swapAlreadyApplied(job: job, sourceURL: URL(fileURLWithPath: job.databasePath), shadowB: shadowBURL(for: job))) == true
+                job.phase = applied ? .cleanup : .preflight
             } else if job.phase != .cleanup {
                 job.phase = .failed
             }
@@ -204,7 +277,9 @@ public actor DatabaseMigrationEngine {
     public func estimateDuration(forFootprintBytes footprintBytes: Int64, kind: DatabaseMigrationKind) -> TimeInterval {
         switch kind {
         case .encrypt, .decrypt:
-            let copiedBytes = max(Double(footprintBytes) * 2.0, 1)
+            // Copy, export, full-content verification, rollback backup and the
+            // post-swap integrity pass all perform I/O over the database.
+            let copiedBytes = max(Double(footprintBytes) * 9.0, 1)
             return max(45, copiedBytes / Self.sourceThroughputBytesPerSecond)
         case .schema:
             return 30
@@ -216,12 +291,14 @@ public actor DatabaseMigrationEngine {
         kind: DatabaseMigrationKind = .encrypt
     ) -> Int64 {
         let safeFootprint = max(footprintBytes, 0)
-        let headroom = max(Int64(512 * 1024 * 1024), Int64(Double(safeFootprint) * 0.10))
+        let headroom = max(Int64(512 * 1024 * 1024), safeFootprint / 10)
         switch kind {
         case .encrypt, .decrypt:
             // Peak usage keeps the live source DB plus shadow A, shadow B,
             // and the rollback backup created during swap.
-            return safeFootprint * 3 + headroom
+            let (copies, copyOverflow) = safeFootprint.multipliedReportingOverflow(by: 3)
+            let (required, totalOverflow) = copies.addingReportingOverflow(headroom)
+            return copyOverflow || totalOverflow ? Int64.max : required
         case .schema:
             return headroom
         }
@@ -288,7 +365,7 @@ public actor DatabaseMigrationEngine {
 
         let footprint = try sourceFootprintBytes(databasePath: job.databasePath)
         let required = requiredFreeSpace(forFootprintBytes: footprint, kind: job.kind)
-        let available = try availableCapacityBytes(at: URL(fileURLWithPath: job.storageRootPath))
+        let available = try availableCapacityBytes(at: URL(fileURLWithPath: job.databasePath).deletingLastPathComponent())
 
         job.observedFootprintBytes = footprint
         job.requiredFreeSpaceBytes = required
@@ -327,10 +404,10 @@ public actor DatabaseMigrationEngine {
             try await runSchemaMigration(job: job)
         case .encrypt:
             job.lastMessage = "Transforming database to encrypted format"
-            try transformDatabase(job: job, toEncrypted: true)
+            job.targetGenerationID = try transformDatabase(job: job, toEncrypted: true)
         case .decrypt:
             job.lastMessage = "Transforming database to plaintext format"
-            try transformDatabase(job: job, toEncrypted: false)
+            job.targetGenerationID = try transformDatabase(job: job, toEncrypted: false)
         }
 
         let targetPath: String = {
@@ -346,6 +423,7 @@ public actor DatabaseMigrationEngine {
     }
 
     private func performVerification(job: inout DatabaseMigrationJob) throws {
+        try beforeVerifyingDatabase()
         job.lastMessage = "Verifying migrated database"
 
         switch job.kind {
@@ -377,16 +455,14 @@ public actor DatabaseMigrationEngine {
                 keychainAccount: nil,
                 keyMaterialSource: nil
             )
+            defer { sqlite3_close_v2(sourceDB) }
             let targetDB = try openVerificationDatabase(
                 at: shadowBURL(for: job).path,
                 isEncrypted: true,
                 keychainAccount: job.keychainAccount ?? AppPaths.keychainAccount,
                 keyMaterialSource: job.keyMaterialSource
             )
-            defer {
-                sqlite3_close_v2(sourceDB)
-                sqlite3_close_v2(targetDB)
-            }
+            defer { sqlite3_close_v2(targetDB) }
 
             try verifyIntegrity(of: sourceDB, label: "shadow source database")
             try verifyIntegrity(of: targetDB, label: "encrypted migrated database")
@@ -399,16 +475,14 @@ public actor DatabaseMigrationEngine {
                 keychainAccount: job.keychainAccount ?? AppPaths.keychainAccount,
                 keyMaterialSource: job.keyMaterialSource
             )
+            defer { sqlite3_close_v2(sourceDB) }
             let targetDB = try openVerificationDatabase(
                 at: shadowBURL(for: job).path,
                 isEncrypted: false,
                 keychainAccount: nil,
                 keyMaterialSource: nil
             )
-            defer {
-                sqlite3_close_v2(sourceDB)
-                sqlite3_close_v2(targetDB)
-            }
+            defer { sqlite3_close_v2(targetDB) }
 
             try verifyIntegrity(of: sourceDB, label: "shadow source database")
             try verifyIntegrity(of: targetDB, label: "plaintext migrated database")
@@ -432,39 +506,12 @@ public actor DatabaseMigrationEngine {
             return
         }
 
-        let promotedKeyContext: (
-            sourceAccount: String,
-            keyMaterialSource: DatabaseKeyMaterialSource,
-            deleteCanonicalOnRollback: Bool,
-            previousCanonicalKeyData: Data?
-        )? = try {
-            guard job.kind == .encrypt else { return nil }
-
-            let sourceAccount = job.keychainAccount ?? AppPaths.keychainAccount
-            let keyMaterialSource = job.keyMaterialSource ?? .legacyDatabaseKey
-            guard sourceAccount != AppPaths.keychainAccount else {
-                return (sourceAccount, keyMaterialSource, false, nil)
+        if job.kind == .encrypt, job.keyMaterialSource != .masterKeyDerived {
+            let account = job.keychainAccount ?? AppPaths.keychainAccount
+            if account != AppPaths.keychainAccount {
+                try DatabaseManager.restoreLegacyDatabaseKey(loadKey(account: account, source: .legacyDatabaseKey))
             }
-
-            guard keyMaterialSource == .legacyDatabaseKey else {
-                return nil
-            }
-
-            let previousCanonicalKeyData = try? loadKey(
-                account: AppPaths.keychainAccount,
-                source: keyMaterialSource
-            )
-            let deleteCanonicalOnRollback = !DatabaseManager.hasDatabaseKeyInKeychain(
-                account: AppPaths.keychainAccount,
-                source: keyMaterialSource
-            )
-            let keyData = try loadKey(
-                account: sourceAccount,
-                source: keyMaterialSource
-            )
-            try DatabaseManager.saveDatabaseKeyToKeychain(keyData, account: AppPaths.keychainAccount)
-            return (sourceAccount, keyMaterialSource, deleteCanonicalOnRollback, previousCanonicalKeyData)
-        }()
+        }
 
         do {
             // Preflight checkpointed the old generation and all app connections
@@ -474,32 +521,40 @@ public actor DatabaseMigrationEngine {
             if fileManager.fileExists(atPath: sourceURL.path) {
                 try copyReplacing(sourceURL, backup)
             }
+            try synchronizeFile(at: backup.path)
+            try synchronizeFile(at: shadowB.path)
             try beforeReplacingDatabase()
             // Both files are siblings. POSIX rename replaces the live pathname atomically:
             // readers see either the original or the verified target, including on crash.
             guard Darwin.rename(shadowB.path, sourceURL.path) == 0 else {
                 throw DatabaseError.connectionFailed(underlying: "Atomic database replacement failed (errno: \(errno))")
             }
+            try synchronizeFile(at: sourceURL.deletingLastPathComponent().path)
         } catch {
-            // A failed rename leaves the original database in place.
-            if let promotedKeyContext {
-                if let previousCanonicalKeyData = promotedKeyContext.previousCanonicalKeyData {
-                    try? DatabaseManager.saveDatabaseKeyToKeychain(previousCanonicalKeyData, account: AppPaths.keychainAccount)
-                } else if promotedKeyContext.deleteCanonicalOnRollback {
-                    DatabaseManager.deleteDatabaseKeyFromKeychain(account: AppPaths.keychainAccount)
-                }
-            }
+            // Retain all key material even when replacement fails. A synchronized
+            // key may already protect a library on another Mac.
             throw error
         }
-
     }
+
 
     private func performCleanup(job: inout DatabaseMigrationJob) throws {
         job.lastMessage = "Cleaning migration artifacts"
+        // A schema job never owns transform copies left by another operation.
+        guard job.kind != .schema else { return }
+        if job.kind != .schema {
+            guard try swapAlreadyApplied(job: job, sourceURL: URL(fileURLWithPath: job.databasePath), shadowB: shadowBURL(for: job)) else {
+                throw verificationFailure("Cannot confirm the migrated database generation. Recovery copies have been preserved; do not delete or replace them.")
+            }
+            let live = try openVerificationDatabase(at: job.databasePath, isEncrypted: job.kind == .encrypt,
+                keychainAccount: job.keychainAccount, keyMaterialSource: job.keyMaterialSource)
+            defer { sqlite3_close_v2(live) }
+            try verifyIntegrity(of: live, label: "live migrated database before recovery-copy cleanup")
+        }
 
         // A successful encryption must not silently leave plaintext copies behind.
         for artifact in [shadowAURL(for: job), shadowBURL(for: job), backupURL(for: job)] {
-            for suffix in ["", "-wal", "-shm"] {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
                 let url = URL(fileURLWithPath: artifact.path + suffix)
                 if fileManager.fileExists(atPath: url.path) {
                     try beforeRemovingArtifact(url)
@@ -508,35 +563,28 @@ public actor DatabaseMigrationEngine {
             }
         }
 
-        switch job.kind {
-        case .encrypt:
-            if let pendingAccount = job.keychainAccount,
-               pendingAccount != AppPaths.keychainAccount {
-                DatabaseManager.deleteDatabaseKeyFromKeychain(account: pendingAccount)
-            }
-        case .decrypt:
-            break
-        case .schema:
-            break
-        }
+        try synchronizeFile(at: URL(fileURLWithPath: job.databasePath).deletingLastPathComponent().path)
+        // Database cleanup never deletes Keychain entries. A synced key may
+        // still unlock another library or an offline backup.
     }
 
     // MARK: - Helpers
 
-    private func transformDatabase(job: DatabaseMigrationJob, toEncrypted: Bool) throws {
+    private func transformDatabase(job: DatabaseMigrationJob, toEncrypted: Bool) throws -> String {
         let sourcePath = shadowAURL(for: job).path
         let targetPath = shadowBURL(for: job).path
         let targetURL = URL(fileURLWithPath: targetPath)
 
         try removeIfPresent(targetURL)
-        try? removeIfPresent(URL(fileURLWithPath: targetPath + "-wal"))
-        try? removeIfPresent(URL(fileURLWithPath: targetPath + "-shm"))
+        for suffix in ["-wal", "-shm", "-journal"] {
+            try removeIfPresent(URL(fileURLWithPath: targetPath + suffix))
+        }
         try fileManager.createDirectory(
             at: targetURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
         if !fileManager.fileExists(atPath: targetPath),
-           !fileManager.createFile(atPath: targetPath, contents: Data()) {
+           !fileManager.createFile(atPath: targetPath, contents: Data(), attributes: [.posixPermissions: 0o600]) {
             throw DatabaseError.connectionFailed(
                 underlying: "Failed to create migration target database at \(targetPath)"
             )
@@ -554,6 +602,7 @@ public actor DatabaseMigrationEngine {
             throw DatabaseError.connectionFailed(underlying: "Failed to open shadow source database")
         }
 
+        try executeSQL(db: db, sql: "PRAGMA temp_store=MEMORY;")
         if !toEncrypted {
             let sourceAccount = job.keychainAccount ?? AppPaths.keychainAccount
             let sourceKey = try loadKey(
@@ -580,16 +629,21 @@ public actor DatabaseMigrationEngine {
             )
         }
         try executeSQL(db: db, sql: "SELECT sqlcipher_export('migrated');")
+        let userVersion = try queryInt(db: db, sql: "PRAGMA main.user_version;")
+        let applicationID = try queryInt(db: db, sql: "PRAGMA main.application_id;")
+        try executeSQL(db: db, sql: "PRAGMA migrated.user_version = \(userVersion);")
+        try executeSQL(db: db, sql: "PRAGMA migrated.application_id = \(applicationID);")
         try executeSQL(db: db, sql: "DETACH DATABASE migrated;")
 
         let targetKeychainAccount = toEncrypted ? (job.keychainAccount ?? AppPaths.keychainAccount) : nil
-        _ = try DatabaseIdentityStore.rollGeneration(
+        let identity = try DatabaseIdentityStore.rollGeneration(
             at: targetPath,
             keychainAccount: targetKeychainAccount,
             storageRootPath: job.storageRootPath,
             appSupportRootPath: appSupportRootPath,
             keyData: targetKey
         )
+        return identity.generationID
     }
 
     private func runSchemaMigration(job: DatabaseMigrationJob) async throws {
@@ -656,7 +710,6 @@ public actor DatabaseMigrationEngine {
 
         let checkpoint = try runWALCheckpoint(db: db)
         let walURL = URL(fileURLWithPath: path + "-wal")
-        let shmURL = URL(fileURLWithPath: path + "-shm")
         let walBytes = try fileSizeIfPresent(at: walURL)
 
         guard checkpoint.busyFrames == 0, walBytes == 0 else {
@@ -669,8 +722,9 @@ public actor DatabaseMigrationEngine {
             )
         }
 
-        try? removeIfPresent(walURL)
-        try? removeIfPresent(shmURL)
+        // SQLite owns the live sidecars. Another connection could write after
+        // the checkpoint result, so never unlink WAL/SHM here. The subsequent
+        // exclusive DELETE-mode lock drains them through SQLite itself.
     }
 
     private func swapAlreadyApplied(
@@ -686,6 +740,7 @@ public actor DatabaseMigrationEngine {
             return false
         }
 
+        guard let expectedGeneration = job.targetGenerationID else { return false }
         switch job.kind {
         case .encrypt:
             guard DatabaseManager.databaseFileEncryptionState(at: sourceURL.path) == .encrypted else {
@@ -694,13 +749,13 @@ public actor DatabaseMigrationEngine {
 
             for account in [job.keychainAccount, AppPaths.keychainAccount].compactMap({ $0 }) {
                 guard let key = try? loadKey(account: account, source: job.keyMaterialSource) else { continue }
-                if (try? DatabaseManager.verifyDatabaseAccess(at: sourceURL.path, keyData: key)) != nil { return true }
+                if let identity = try? DatabaseIdentityStore.readIdentity(at: sourceURL.path, keyData: key), identity.generationID == expectedGeneration { return true }
             }
             return false
 
         case .decrypt:
-            return DatabaseManager.databaseFileEncryptionState(at: sourceURL.path) == .plaintext
-                && DatabaseManager.canOpenDatabase(at: sourceURL.path)
+            return try DatabaseManager.databaseFileEncryptionState(at: sourceURL.path) == .plaintext
+                && DatabaseIdentityStore.readIdentity(at: sourceURL.path)?.generationID == expectedGeneration
 
         case .schema:
             return false
@@ -733,6 +788,7 @@ public actor DatabaseMigrationEngine {
         }
 
         do {
+            try executeSQL(db: db, sql: "PRAGMA temp_store=MEMORY;")
             if isEncrypted {
                 let account = keychainAccount ?? AppPaths.keychainAccount
                 let keyData = try loadKey(
@@ -761,6 +817,12 @@ public actor DatabaseMigrationEngine {
         targetDB: OpaquePointer,
         job: DatabaseMigrationJob
     ) throws {
+        let schemaSQL = "SELECT type || ':' || length(name) || ':' || name || ':' || COALESCE(sql, '') FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND tbl_name != 'database_identity' ORDER BY type, name;"
+        guard try queryStrings(db: sourceDB, sql: schemaSQL) == queryStrings(db: targetDB, sql: schemaSQL),
+              (try queryInt(db: sourceDB, sql: "PRAGMA user_version;")) == (try queryInt(db: targetDB, sql: "PRAGMA user_version;")),
+              (try queryInt(db: sourceDB, sql: "PRAGMA application_id;")) == (try queryInt(db: targetDB, sql: "PRAGMA application_id;")) else {
+            throw verificationFailure("Database schema or metadata changed during migration. The original database has been preserved.")
+        }
         let sourceTables = try logicalTableNames(db: sourceDB)
         let targetTables = try logicalTableNames(db: targetDB)
         guard sourceTables == targetTables else {
@@ -779,41 +841,29 @@ public actor DatabaseMigrationEngine {
                 sql: "SELECT COUNT(*) FROM \"\(tableName.sqlIdentifierEscaped())\";"
             )
 
-            guard sourceCount == targetCount else {
+            guard sourceCount == targetCount,
+                  try tableContentDigest(db: sourceDB, table: tableName) == tableContentDigest(db: targetDB, table: tableName) else {
                 throw verificationFailure(
-                    "Row-count parity failed for table '\(tableName)' during \(job.kind.rawValue) verification (source=\(sourceCount), target=\(targetCount))"
+                    "Content parity failed for table '\(tableName)' during \(job.kind.rawValue) verification (source=\(sourceCount), target=\(targetCount))"
                 )
             }
         }
     }
 
     private func logicalTableNames(db: OpaquePointer) throws -> [String] {
-        let virtualTables = Set(
-            try queryStrings(
-                db: db,
-                sql: """
-                SELECT name
-                FROM sqlite_master
-                WHERE type='table'
-                  AND sql LIKE 'CREATE VIRTUAL TABLE%';
-                """
-            )
-        )
         let allTables = try queryStrings(
             db: db,
             sql: """
             SELECT name
             FROM sqlite_master
             WHERE type='table'
-              AND name NOT LIKE 'sqlite_%'
+              AND (name NOT LIKE 'sqlite_%' OR name = 'sqlite_sequence')
               AND name != 'database_identity'
             ORDER BY name;
             """
         )
 
-        return allTables.filter { tableName in
-            !virtualTables.contains(where: { tableName.hasPrefix($0 + "_") })
-        }
+        return allTables
     }
 
     private func emit(
@@ -872,6 +922,128 @@ public actor DatabaseMigrationEngine {
         case .failed:
             return 0.0
         }
+    }
+
+    private func acquireMigrationLock() throws -> Int32 {
+        let lockPath = defaultDatabasePath + ".migration.lock"
+        let descriptor = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else {
+            throw verificationFailure("Cannot create the migration lock. Check that the database folder is connected and writable.")
+        }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            Darwin.close(descriptor)
+            throw verificationFailure("Another database migration is running. Close other Retrace instances before retrying.")
+        }
+        return descriptor
+    }
+
+    private func releaseMigrationLock(_ descriptor: Int32) {
+        flock(descriptor, LOCK_UN)
+        Darwin.close(descriptor)
+        // Keep the lock inode: unlinking it can let two processes lock different files.
+    }
+
+    private func validateJobPaths(_ job: DatabaseMigrationJob) throws {
+        guard URL(fileURLWithPath: job.databasePath).standardizedFileURL.path == URL(fileURLWithPath: defaultDatabasePath).standardizedFileURL.path,
+              URL(fileURLWithPath: job.storageRootPath).standardizedFileURL.path == URL(fileURLWithPath: defaultStorageRootPath).standardizedFileURL.path else {
+            throw verificationFailure("Migration recovery belongs to a different database folder. Reopen the original library before continuing.")
+        }
+        for path in [job.databasePath, shadowAURL(for: job).path, shadowBURL(for: job).path, backupURL(for: job).path] {
+            if let attributes = try? fileManager.attributesOfItem(atPath: path),
+               attributes[.type] as? FileAttributeType != .typeRegular {
+                throw verificationFailure("A migration database path is not a regular file. Keep the original files intact and select a library without database-file links.")
+            }
+        }
+    }
+
+    private func lockSourceForMigration(job: DatabaseMigrationJob) throws -> OpaquePointer {
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(job.databasePath, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+              let handle else {
+            if let handle { sqlite3_close_v2(handle) }
+            throw verificationFailure("Cannot open the source database for exclusive migration access.")
+        }
+        do {
+            if DatabaseManager.databaseFileEncryptionState(at: job.databasePath).isEncrypted {
+                try applySQLCipherKey(loadKey(account: job.keychainAccount ?? AppPaths.keychainAccount, source: job.keyMaterialSource), to: handle)
+            }
+            // In WAL mode BEGIN EXCLUSIVE still allows readers. DELETE mode
+            // requires all old readers/writers to drain before we copy or swap.
+            let modes = try queryStrings(db: handle, sql: "PRAGMA journal_mode=DELETE;")
+            guard modes == ["delete"] else {
+                throw verificationFailure("The database is still in use. Close other Retrace instances and retry; the source has not been replaced.")
+            }
+            try executeSQL(db: handle, sql: "BEGIN EXCLUSIVE;")
+            return handle
+        } catch {
+            sqlite3_close_v2(handle)
+            throw error
+        }
+    }
+
+    private func tableContentDigest(db: OpaquePointer, table: String) throws -> Data {
+        let quoted = "\"" + table.sqlIdentifierEscaped() + "\""
+        var info: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT * FROM \(quoted) LIMIT 0", -1, &info, nil) == SQLITE_OK,
+              let info else { throw verificationFailure("Cannot inspect a table during content verification.") }
+        let count = sqlite3_column_count(info)
+        let columns = (0..<count).map { String(cString: sqlite3_column_name(info, $0)) }
+        sqlite3_finalize(info)
+        // BLOB ordering avoids locale/collation ties, and typeof distinguishes
+        // NULL, empty strings, blobs and numbers. Primary-key prefixes avoid large
+        // sorts for ordinary indexed tables; each result row is hashed immediately.
+        var primaryColumns: [(Int, String)] = []
+        var metadata: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(quoted))", -1, &metadata, nil) == SQLITE_OK else {
+            throw verificationFailure("Cannot inspect primary keys during content verification.")
+        }
+        while sqlite3_step(metadata) == SQLITE_ROW {
+            let position = Int(sqlite3_column_int(metadata, 5))
+            if position > 0, let name = sqlite3_column_text(metadata, 1) {
+                primaryColumns.append((position, String(cString: name)))
+            }
+        }
+        sqlite3_finalize(metadata)
+        let primaryOrder = primaryColumns.sorted { $0.0 < $1.0 }.map { "\"" + $0.1.sqlIdentifierEscaped() + "\"" }
+        let stableOrder = columns.map {
+            let name = "\"" + $0.sqlIdentifierEscaped() + "\""
+            return "typeof(\(name)), CAST(\(name) AS BLOB)"
+        }
+        let order = (primaryOrder + stableOrder).joined(separator: ",")
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT * FROM \(quoted) ORDER BY \(order)", -1, &statement, nil) == SQLITE_OK,
+              let statement else { throw verificationFailure("Cannot read a table during content verification.") }
+        defer { sqlite3_finalize(statement) }
+        var hash = SHA256()
+        for column in columns { hash.update(data: Data((column + "\0").utf8)) }
+        while true {
+            try Task.checkCancellation()
+            let rc = sqlite3_step(statement)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else { throw verificationFailure("Reading database content failed during verification.") }
+            hash.update(data: Data([0xfe]))
+            for column in 0..<count {
+                let type = sqlite3_column_type(statement, column)
+                hash.update(data: Data([UInt8(type)]))
+                switch type {
+                case SQLITE_INTEGER:
+                    var value = sqlite3_column_int64(statement, column).littleEndian
+                    withUnsafeBytes(of: &value) { hash.update(data: Data($0)) }
+                case SQLITE_FLOAT:
+                    var value = sqlite3_column_double(statement, column).bitPattern.littleEndian
+                    withUnsafeBytes(of: &value) { hash.update(data: Data($0)) }
+                case SQLITE_TEXT, SQLITE_BLOB:
+                    let size = sqlite3_column_bytes(statement, column)
+                    var length = UInt64(size).littleEndian
+                    withUnsafeBytes(of: &length) { hash.update(data: Data($0)) }
+                    if size > 0, let bytes = sqlite3_column_blob(statement, column) {
+                        hash.update(data: Data(bytes: bytes, count: Int(size)))
+                    }
+                default: break
+                }
+            }
+        }
+        return Data(hash.finalize())
     }
 
     private func shadowAURL(for job: DatabaseMigrationJob) -> URL {
@@ -945,7 +1117,7 @@ public actor DatabaseMigrationEngine {
         let url = Self.jobFileURL(storageRootPath: job.storageRootPath)
         let parent = url.deletingLastPathComponent()
         if !fileManager.fileExists(atPath: parent.path) {
-            try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+            try fileManager.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
 
         let encoder = JSONEncoder()
@@ -953,6 +1125,18 @@ public actor DatabaseMigrationEngine {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(job)
         try data.write(to: url, options: .atomic)
+        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try synchronizeFile(at: url.path)
+        try synchronizeFile(at: parent.path)
+    }
+
+    private func synchronizeFile(at path: String) throws {
+        let descriptor = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else { throw verificationFailure("Cannot open a migration artifact for durable storage. The migration must be retried.") }
+        defer { Darwin.close(descriptor) }
+        guard Darwin.fsync(descriptor) == 0 else {
+            throw verificationFailure("Cannot safely flush migration data to this disk. Check the storage device before retrying; recovery copies are preserved.")
+        }
     }
 
     private func executeSQL(db: OpaquePointer, sql: String) throws {
@@ -984,7 +1168,7 @@ public actor DatabaseMigrationEngine {
             throw DatabaseError.queryFailed(query: sql, underlying: "No rows")
         }
 
-        return Int(sqlite3_column_int(statement, 0))
+        return Int(sqlite3_column_int64(statement, 0))
     }
 
     private func queryStrings(db: OpaquePointer, sql: String) throws -> [String] {
@@ -1055,7 +1239,11 @@ public actor DatabaseMigrationEngine {
         if fileManager.fileExists(atPath: destination.path) {
             try fileManager.removeItem(at: destination)
         }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            try removeIfPresent(URL(fileURLWithPath: destination.path + suffix))
+        }
         try fileManager.copyItem(at: source, to: destination)
+        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
     }
 
     private func removeIfPresent(_ url: URL) throws {
@@ -1094,10 +1282,10 @@ public actor DatabaseMigrationEngine {
         ])
 
         if let totalAllocated = values.totalFileAllocatedSize {
-            return Int64(totalAllocated)
+            return Int64(max(totalAllocated, values.fileSize ?? 0))
         }
         if let allocated = values.fileAllocatedSize {
-            return Int64(allocated)
+            return Int64(max(allocated, values.fileSize ?? 0))
         }
         if let size = values.fileSize {
             return Int64(size)

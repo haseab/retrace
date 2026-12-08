@@ -41,6 +41,8 @@ public struct DatabaseMigrationJob: Codable, Sendable {
     public var interruptionReason: String?
     public var lastError: String?
     public var scheduledSchemaVersion: Int?
+    /// The only database generation that this job may recognize as already swapped.
+    public var targetGenerationID: String?
 
     /// For encrypt/decrypt jobs this stores where the target key should be read from.
     /// For schema jobs this can be nil.
@@ -85,6 +87,7 @@ public struct DatabaseMigrationJob: Codable, Sendable {
         self.interruptionReason = interruptionReason
         self.lastError = lastError
         self.scheduledSchemaVersion = scheduledSchemaVersion
+        self.targetGenerationID = nil
         self.keychainAccount = keychainAccount
         self.keyMaterialSource = keyMaterialSource
     }
@@ -171,6 +174,7 @@ public struct DatabaseMigrationStatus: Sendable {
 }
 
 public enum DatabaseRecoveryPhraseError: LocalizedError, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    case documentTooLarge
     case invalidWordCount
     case unknownWord(String)
     case checksumMismatch
@@ -180,6 +184,8 @@ public enum DatabaseRecoveryPhraseError: LocalizedError, Sendable, CustomStringC
 
     public var errorDescription: String? {
         switch self {
+        case .documentTooLarge:
+            return "Select the small recovery TXT export or paste only the recovery phrase."
         case .invalidWordCount:
             return "Recovery phrases must contain exactly 24 words."
         case .unknownWord:
@@ -233,6 +239,7 @@ public struct DatabaseRecoveryPhrase: Sendable, Equatable {
     }
 
     public static func parse(_ text: String) throws -> DatabaseRecoveryPhrase {
+        guard text.utf8.count <= 65_536 else { throw DatabaseRecoveryPhraseError.documentTooLarge }
         let words = text
             .lowercased()
             .split(whereSeparator: \.isWhitespace)

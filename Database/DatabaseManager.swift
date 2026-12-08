@@ -4130,6 +4130,55 @@ public actor DatabaseManager: DatabaseProtocol {
         )
     }
 
+    /// Recovery must never overwrite a key that might unlock another library.
+    public static func restoreLegacyDatabaseKey(_ key: Data, account: String = AppPaths.keychainAccount) throws {
+        try restoreLegacyKeyWithoutReplacing(key, account: account, copyMatching: SecItemCopyMatching, addItem: SecItemAdd)
+    }
+
+    static func restoreLegacyKeyWithoutReplacing(
+        _ key: Data, account: String,
+        copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus,
+        addItem: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+    ) throws {
+        guard key.count == 32 else { throw DatabaseError.connectionFailed(underlying: "A 32-byte recovery key is required") }
+        var lookup: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: AppPaths.keychainService,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var existing: CFTypeRef?
+        let status = copyMatching(lookup as CFDictionary, &existing)
+        if status == errSecSuccess {
+            guard (existing as? Data) == key else {
+                throw DatabaseError.connectionFailed(underlying: "A different legacy database key already exists. It was not replaced. Keep the recovery phrase and both libraries intact.")
+            }
+            return
+        }
+        guard status == errSecItemNotFound else {
+            throw DatabaseError.connectionFailed(underlying: "The existing Keychain key is unavailable (status: \(status)); no replacement was made")
+        }
+        let item: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: AppPaths.keychainService,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: true,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            kSecValueData as String: key
+        ]
+        let added = addItem(item as CFDictionary, nil)
+        guard added == errSecSuccess || added == errSecDuplicateItem else {
+            throw DatabaseError.connectionFailed(underlying: "Could not restore the legacy key (status: \(added)); existing keys were preserved")
+        }
+        lookup[kSecAttrSynchronizable as String] = true
+        var stored: CFTypeRef?
+        guard copyMatching(lookup as CFDictionary, &stored) == errSecSuccess, (stored as? Data) == key else {
+            throw DatabaseError.connectionFailed(underlying: "Could not verify the restored legacy key. No existing key was replaced; keep the recovery phrase and try again.")
+        }
+    }
+
     public static func deleteDatabaseKeyFromKeychain(account: String = AppPaths.keychainAccount) {
         deleteKeyFromKeychainStatic(service: AppPaths.keychainService, account: account)
     }
@@ -4161,7 +4210,7 @@ public actor DatabaseManager: DatabaseProtocol {
             return false
         }
 
-        try saveDatabaseKeyToKeychain(candidate.keyData, account: destinationAccount)
+        try restoreLegacyDatabaseKey(candidate.keyData, account: destinationAccount)
         return true
     }
 
@@ -4200,10 +4249,23 @@ public actor DatabaseManager: DatabaseProtocol {
         return headerData == sqliteHeader ? .plaintext : .encrypted
     }
 
+    /// Return the master-key account actually used by this persistent library.
+    /// In-memory and legacy-key databases do not acquire a new master-key dependency.
+    public func masterKeyAccountForRecovery() throws -> String? {
+        guard !Self.isInMemoryDatabasePath(databasePath),
+              Self.databaseFileEncryptionState(at: databasePath).isEncrypted else { return nil }
+        let resolution = try Self.resolveDatabaseConnection(at: databasePath, preferredEncrypted: true)
+        guard resolution.keyMaterialSource == .masterKeyDerived else { return nil }
+        return Self.masterKeyAccount(for: resolution.keychainAccount ?? AppPaths.keychainAccount)
+    }
+
     public nonisolated static func applyRetraceSQLCipherSettings(
         _ keyData: Data,
         to db: OpaquePointer
     ) throws {
+        guard keyData.count == 32 else {
+            throw DatabaseError.connectionFailed(underlying: "A 32-byte database key is required; no database changes were made")
+        }
         // This SQLCipher package does not expose sqlite3_key in its Swift
         // module. Do not send the sensitive PRAGMA through query-error helpers.
         let rawKey = "x'" + keyData.map { String(format: "%02hhx", $0) }.joined() + "'"
@@ -4216,6 +4278,9 @@ public actor DatabaseManager: DatabaseProtocol {
     }
 
     static func attachMigrationDatabase(at path: String, keyData: Data?, to db: OpaquePointer) throws {
+        if let keyData, keyData.count != 32 {
+            throw DatabaseError.connectionFailed(underlying: "A 32-byte database key is required for an encrypted migration target")
+        }
         let sql = "ATTACH DATABASE ? AS migrated KEY ?;"
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }

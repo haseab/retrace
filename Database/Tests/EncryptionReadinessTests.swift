@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 import Security
+import Darwin
 import SQLCipher
 import Shared
 @testable import Database
@@ -311,6 +312,376 @@ final class EncryptionReadinessTests: XCTestCase {
         )
         XCTAssertFalse(masterWasQueried)
         try verifyEncryptedRoundTrip(key: key)
+    }
+
+    func testConcurrentWriterCannotModifySourceDuringReplacement() async throws {
+        let root = try migrationFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        try seedMigrationFixture(path, value: "original")
+        let key = Data(repeating: 81, count: 32)
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, beforeReplacingDatabase: {
+            var writer: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(path, &writer), SQLITE_OK)
+            defer { sqlite3_close_v2(writer) }
+            let rc = sqlite3_exec(writer, "UPDATE sample SET value='concurrent-write'", nil, nil, nil)
+            XCTAssertTrue(rc == SQLITE_BUSY || rc == SQLITE_LOCKED, "A writer must be blocked before the pathname is replaced")
+        }, keyLoader: { _,_ in key })
+        let job = try await engine.scheduleJob(kind: .encrypt, keychainAccount: AppPaths.keychainAccount, keyMaterialSource: .masterKeyDerived)
+        _ = try await engine.run(job: job)
+        XCTAssertEqual(try fixtureValue(path, key: key), "original")
+    }
+
+    func testResumingPreSwapJobPreservesNewLiveWritesAndDiscardsStaleTarget() async throws {
+        let root = try migrationFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        let key = Data(repeating: 82, count: 32)
+        try seedMigrationFixture(path, value: "new-live-write")
+        try seedMigrationFixture(path + ".migration.shadow_a", value: "stale")
+        try seedMigrationFixture(path + ".migration.shadow_b", value: "corrupted-same-row-count", key: key)
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, keyLoader: { _,_ in key })
+        let job = DatabaseMigrationJob(kind: .encrypt, phase: .verify, databasePath: path, storageRootPath: root.path, scheduledSchemaVersion: MigrationRunner.latestVersion, keychainAccount: AppPaths.keychainAccount, keyMaterialSource: .masterKeyDerived)
+        try await engine.persist(job: job)
+        _ = try await engine.resumeIfNeeded()
+        XCTAssertEqual(try fixtureValue(path, key: key), "new-live-write")
+    }
+
+    func testSchedulingAnotherMigrationCannotOverwritePendingRecoveryJob() async throws {
+        let root = try migrationFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        try seedMigrationFixture(path, value: "original")
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, keyLoader: { _,_ in Data(repeating: 83, count: 32) })
+        let first = try await engine.scheduleJob(kind: .encrypt)
+        do { _ = try await engine.scheduleJob(kind: .decrypt); XCTFail("A pending job must not be replaced") } catch {}
+        let saved = try await engine.loadPendingJob()
+        XCTAssertEqual(saved?.id, first.id)
+    }
+
+    func testSameRowCountContentCorruptionIsRejectedBeforeSwap() async throws {
+        let root = try migrationFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        let key = Data(repeating: 84, count: 32)
+        try seedMigrationFixture(path, value: "original")
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, beforeVerifyingDatabase: {
+            var target: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(path + ".migration.shadow_b", &target), SQLITE_OK)
+            defer { sqlite3_close_v2(target) }
+            try DatabaseManager.applyRetraceSQLCipherSettings(key, to: XCTUnwrap(target))
+            XCTAssertEqual(sqlite3_exec(target, "UPDATE sample SET value='changed-but-same-count'", nil, nil, nil), SQLITE_OK)
+        }, keyLoader: { _,_ in key })
+        let job = try await engine.scheduleJob(kind: .encrypt, keychainAccount: AppPaths.keychainAccount, keyMaterialSource: .masterKeyDerived)
+        do { _ = try await engine.run(job: job); XCTFail("Content corruption must prevent replacement") } catch {}
+        XCTAssertEqual(try fixtureValue(path), "original")
+        XCTAssertEqual(DatabaseManager.databaseFileEncryptionState(at: path), .plaintext)
+    }
+
+    func testDatabaseMetadataAndPrivateArtifactPermissionsSurviveEncryption() async throws {
+        let root = try migrationFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        let key = Data(repeating: 85, count: 32)
+        try seedMigrationFixture(path, value: "original")
+        var source: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &source), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(source, "PRAGMA user_version=247; PRAGMA application_id=418;", nil, nil, nil), SQLITE_OK)
+        sqlite3_close_v2(source)
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, keyLoader: { _,_ in key })
+        let job = try await engine.scheduleJob(kind: .encrypt, keychainAccount: AppPaths.keychainAccount, keyMaterialSource: .masterKeyDerived)
+        _ = try await engine.run(job: job)
+        let attributes = try FileManager.default.attributesOfItem(atPath: path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual(try fixtureValue(path, key: key), "original")
+        var target: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &target), SQLITE_OK)
+        defer { sqlite3_close_v2(target) }
+        try DatabaseManager.applyRetraceSQLCipherSettings(key, to: XCTUnwrap(target))
+        for (pragma, expected) in [("user_version",247),("application_id",418)] {
+            var stmt: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(target, "PRAGMA " + pragma, -1, &stmt, nil), SQLITE_OK)
+            XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+            XCTAssertEqual(sqlite3_column_int(stmt, 0), Int32(expected))
+            sqlite3_finalize(stmt)
+        }
+    }
+
+    func testSpaceEstimateSaturatesInsteadOfCrashingOnExtremeFootprint() async {
+        let engine = DatabaseMigrationEngine()
+        let required = await engine.requiredFreeSpace(forFootprintBytes: Int64.max)
+        XCTAssertEqual(required, Int64.max)
+    }
+
+    func testProcessExitAtEveryTransformCheckpointPreservesDataAndResumes() async throws {
+        let key = Data(repeating: 86, count: 32)
+        for kind in [DatabaseMigrationKind.encrypt, .decrypt] {
+            for phase in [DatabaseMigrationPhase.shadowA, .shadowBTransform, .verify, .swap, .cleanup] {
+                let root = try migrationFixtureRoot()
+                defer { try? FileManager.default.removeItem(at: root) }
+                let path = root.appendingPathComponent("retrace.db").path
+                try seedMigrationFixture(path, value: "before-crash", key: kind == .decrypt ? key : nil)
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+                process.arguments = ["xctest", "-XCTest", "DatabaseTests.EncryptionReadinessTests/testMigrationCrashChild", Bundle(for: Self.self).bundleURL.path]
+                process.environment = ProcessInfo.processInfo.environment.merging([
+                    "RETRACE_TEST_MIGRATION_CRASH_ROOT": root.path,
+                    "RETRACE_TEST_MIGRATION_CRASH_PHASE": phase.rawValue,
+                    "RETRACE_TEST_MIGRATION_CRASH_KIND": kind.rawValue
+                ]) { _,new in new }
+                let log = root.appendingPathComponent("child.log")
+                FileManager.default.createFile(atPath: log.path, contents: nil)
+                let output = try FileHandle(forWritingTo: log)
+                process.standardOutput = output; process.standardError = output
+                try process.run()
+                let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30, execute: timeout)
+                process.waitUntilExit()
+                timeout.cancel()
+                try output.close()
+                XCTAssertEqual(process.terminationStatus, 99, "Child did not reach the crash checkpoint for \(kind)/\(phase)")
+                guard process.terminationStatus == 99 else { continue }
+                let state = DatabaseManager.databaseFileEncryptionState(at: path)
+                let liveKey: Data? = state.isEncrypted ? key : nil
+                XCTAssertEqual(try fixtureValue(path, key: liveKey), "before-crash")
+                // The app may reopen the live generation after a process loss.
+                var writer: OpaquePointer?
+                XCTAssertEqual(sqlite3_open(path, &writer), SQLITE_OK)
+                if let liveKey { try DatabaseManager.applyRetraceSQLCipherSettings(liveKey, to: XCTUnwrap(writer)) }
+                XCTAssertEqual(sqlite3_exec(writer, "UPDATE sample SET value='after-crash'", nil, nil, nil), SQLITE_OK)
+                sqlite3_close_v2(writer)
+                let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, keyLoader: { _,_ in key })
+                let resumed = try await engine.resumeIfNeeded()
+                XCTAssertEqual(resumed?.phase, .completed)
+                XCTAssertEqual(try fixtureValue(path, key: kind == .encrypt ? key : nil), "after-crash")
+                for suffix in [".migration.shadow_a", ".migration.shadow_b", ".migration.backup"] {
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: path + suffix))
+                }
+            }
+        }
+    }
+
+    func testMigrationCrashChild() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let root = env["RETRACE_TEST_MIGRATION_CRASH_ROOT"],
+              let phase = env["RETRACE_TEST_MIGRATION_CRASH_PHASE"],
+              let kindName = env["RETRACE_TEST_MIGRATION_CRASH_KIND"],
+              let kind = DatabaseMigrationKind(rawValue: kindName) else {
+            throw XCTSkip("Subprocess-only crash helper")
+        }
+        let path = (root as NSString).appendingPathComponent("retrace.db")
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root, keyLoader: { _,_ in Data(repeating: 86, count: 32) })
+        let job = try await engine.scheduleJob(kind: kind, keychainAccount: AppPaths.keychainAccount, keyMaterialSource: .masterKeyDerived)
+        _ = try await engine.run(job: job, progress: { status in
+            if status.phase?.rawValue == phase { Darwin._exit(99) }
+        })
+        XCTFail("Requested crash checkpoint was never reached")
+    }
+
+    func testWrongKeyCannotReplaceEncryptedSourceOrDeleteRecoveryCopies() async throws {
+        let root = try migrationFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        let correct = Data(repeating: 87, count: 32)
+        try seedMigrationFixture(path, value: "keep-me", key: correct)
+        let before = try Data(contentsOf: URL(fileURLWithPath: path))
+        let backup = URL(fileURLWithPath: path + ".migration.backup")
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, keyLoader: { _,_ in Data(repeating: 88, count: 32) })
+        let job = try await engine.scheduleJob(kind: .decrypt, keychainAccount: AppPaths.keychainAccount, keyMaterialSource: .masterKeyDerived)
+        try Data("recovery-copy".utf8).write(to: backup)
+        do { _ = try await engine.run(job: job); XCTFail("A wrong key must never migrate the database") } catch {}
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), before)
+        XCTAssertEqual(try Data(contentsOf: backup), Data("recovery-copy".utf8))
+        XCTAssertEqual(try fixtureValue(path, key: correct), "keep-me")
+    }
+
+    func testRecoveryJobForAnotherLibraryCannotTouchItsFiles() async throws {
+        let root = try migrationFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        let other = root.appendingPathComponent("other.db").path
+        try seedMigrationFixture(path, value: "first")
+        try seedMigrationFixture(other, value: "second")
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, keyLoader: { _,_ in Data(repeating: 89, count: 32) })
+        let job = DatabaseMigrationJob(kind: .encrypt, phase: .cleanup, databasePath: other, storageRootPath: root.path)
+        do { _ = try await engine.run(job: job); XCTFail("Recovery must be bound to the selected database") } catch {}
+        XCTAssertEqual(try fixtureValue(path), "first")
+        XCTAssertEqual(try fixtureValue(other), "second")
+    }
+
+    func testCleanupCannotDeleteCopiesWhenTargetGenerationDoesNotMatch() async throws {
+        let root = try migrationFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        try seedMigrationFixture(path, value: "unrelated-library")
+        let backup = URL(fileURLWithPath: path + ".migration.backup")
+        try Data("must-survive".utf8).write(to: backup)
+        var job = DatabaseMigrationJob(kind: .decrypt, phase: .cleanup, databasePath: path, storageRootPath: root.path)
+        job.targetGenerationID = "unrelated-generation"
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, keyLoader: { _,_ in Data(repeating: 90, count: 32) })
+        try await engine.persist(job: job)
+        do { _ = try await engine.resumeIfNeeded(); XCTFail("Unproven cleanup must preserve recovery data") } catch {}
+        XCTAssertEqual(try fixtureValue(path), "unrelated-library")
+        XCTAssertEqual(try Data(contentsOf: backup), Data("must-survive".utf8))
+    }
+
+    func testInvalidKeyLengthCannotConfigureOrCreateEncryptedTarget() throws {
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(":memory:", &handle), SQLITE_OK)
+        defer { sqlite3_close_v2(handle) }
+        let db = try XCTUnwrap(handle)
+        let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: target) }
+        for count in [0, 1, 16, 31, 33, 64] {
+            XCTAssertThrowsError(try DatabaseManager.applyRetraceSQLCipherSettings(Data(repeating: 1, count: count), to: db))
+            XCTAssertThrowsError(try DatabaseManager.attachMigrationDatabase(at: target.path, keyData: Data(repeating: 1, count: count), to: db))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    func testLegacyRecoveryCannotOverwriteAnotherLibraryKey() {
+        var writes = 0
+        XCTAssertThrowsError(try DatabaseManager.restoreLegacyKeyWithoutReplacing(Data(repeating: 91, count: 32), account: "test-only", copyMatching: { _,result in
+            result?.pointee = Data(repeating: 92, count: 32) as CFTypeRef
+            return errSecSuccess
+        }, addItem: { _,_ in writes += 1; return errSecSuccess }))
+        XCTAssertEqual(writes, 0)
+    }
+
+    func testLegacyRecoveryMustVerifyStoredBytesAndPreserveLockedKeys() {
+        for status in [errSecItemNotFound, errSecInteractionNotAllowed] {
+            var writes = 0
+            XCTAssertThrowsError(try DatabaseManager.restoreLegacyKeyWithoutReplacing(Data(repeating: 93, count: 32), account: "test-only", copyMatching: { _,_ in status }, addItem: { _,_ in writes += 1; return errSecSuccess }))
+            XCTAssertEqual(writes, status == errSecItemNotFound ? 1 : 0)
+        }
+    }
+
+    func testOrphanedRecoveryCopiesCannotBeOverwrittenByNewJob() async throws {
+        let root = try migrationFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        try seedMigrationFixture(path, value: "original")
+        let backup = URL(fileURLWithPath: path + ".migration.backup")
+        try Data("orphaned-recovery-data".utf8).write(to: backup)
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, keyLoader: { _,_ in Data(repeating: 94, count: 32) })
+        do { _ = try await engine.scheduleJob(kind: .encrypt); XCTFail("An orphaned recovery copy must be preserved") } catch {}
+        XCTAssertEqual(try Data(contentsOf: backup), Data("orphaned-recovery-data".utf8))
+        XCTAssertEqual(try fixtureValue(path), "original")
+    }
+
+    func testSchemaJobCannotDeleteTransformRecoveryCopies() async throws {
+        let root = try migrationFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        try seedMigrationFixture(path, value: "original")
+        let backup = URL(fileURLWithPath: path + ".migration.backup")
+        try Data("unowned-transform-copy".utf8).write(to: backup)
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, keyLoader: { _,_ in Data(repeating: 95, count: 32) })
+        let job = DatabaseMigrationJob(kind: .schema, phase: .cleanup, databasePath: path, storageRootPath: root.path)
+        try await engine.persist(job: job)
+        _ = try await engine.run(job: job)
+        XCTAssertEqual(try Data(contentsOf: backup), Data("unowned-transform-copy".utf8))
+        XCTAssertEqual(try fixtureValue(path), "original")
+    }
+
+    func testOperatingSystemLockBlocksAnotherMigrationOwner() async throws {
+        let root = try migrationFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        try seedMigrationFixture(path, value: "original")
+        let descriptor = Darwin.open(path + ".migration.lock", O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        XCTAssertGreaterThanOrEqual(descriptor, 0)
+        defer { flock(descriptor, LOCK_UN); Darwin.close(descriptor) }
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, keyLoader: { _,_ in Data(repeating: 96, count: 32) })
+        do { _ = try await engine.scheduleJob(kind: .encrypt); XCTFail("Another lock owner must block scheduling") } catch {}
+        let pending = try await engine.loadPendingJob()
+        XCTAssertNil(pending)
+        XCTAssertEqual(try fixtureValue(path), "original")
+    }
+
+    func testDatabaseFileSymlinkCannotRedirectMigration() async throws {
+        let root = try migrationFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        let actual = root.appendingPathComponent("actual.db").path
+        try seedMigrationFixture(actual, value: "original")
+        try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: actual)
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, keyLoader: { _,_ in Data(repeating: 97, count: 32) })
+        do { _ = try await engine.scheduleJob(kind: .encrypt); XCTFail("Database file links must not be migrated") } catch {}
+        XCTAssertEqual(try fixtureValue(actual), "original")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: path), actual)
+    }
+
+    func testNewerVersionJobCannotBeRunByAnOlderBuild() async throws {
+        let root = try migrationFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        try seedMigrationFixture(path, value: "original")
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, keyLoader: { _,_ in Data(repeating: 98, count: 32) })
+        let job = DatabaseMigrationJob(kind: .encrypt, databasePath: path, storageRootPath: root.path, scheduledSchemaVersion: MigrationRunner.latestVersion + 1)
+        try await engine.persist(job: job)
+        do { _ = try await engine.run(job: job); XCTFail("A newer job requires a compatible build") } catch {}
+        let pending = try await engine.loadPendingJob()
+        XCTAssertEqual(pending?.id, job.id)
+        XCTAssertEqual(try fixtureValue(path), "original")
+    }
+
+    func testPostSwapCorruptionPreservesOriginalRecoveryCopy() async throws {
+        let root = try migrationFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("retrace.db").path
+        try seedMigrationFixture(path, value: "original")
+        let engine = DatabaseMigrationEngine(databasePath: path, storageRootPath: root.path, keyLoader: { _,_ in Data(repeating: 99, count: 32) })
+        let job = try await engine.scheduleJob(kind: .encrypt, keychainAccount: AppPaths.keychainAccount, keyMaterialSource: .masterKeyDerived)
+        do {
+            _ = try await engine.run(job: job, progress: { status in
+                guard status.phase == .cleanup else { return }
+                do {
+                    let file = try FileHandle(forUpdating: URL(fileURLWithPath: path))
+                    defer { try? file.close() }
+                    try file.seek(toOffset: 4_224)
+                    try file.write(contentsOf: Data(repeating: 255, count: 64))
+                } catch { XCTFail("Could not inject the post-swap storage fault") }
+            })
+            XCTFail("Cleanup must not discard recovery copies of a damaged target")
+        } catch {}
+        XCTAssertEqual(try fixtureValue(path + ".migration.backup"), "original")
+        let pending = try await engine.loadPendingJob()
+        XCTAssertEqual(pending?.phase, .cleanup)
+    }
+
+    private func migrationFixtureRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("encryption-hardening-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    private func seedMigrationFixture(_ path: String, value: String, key: Data? = nil) throws {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+        let handle = try XCTUnwrap(db)
+        defer { sqlite3_close_v2(handle) }
+        if let key { try DatabaseManager.applyRetraceSQLCipherSettings(key, to: handle) }
+        XCTAssertEqual(sqlite3_exec(handle, "CREATE TABLE sample(value TEXT);", nil, nil, nil), SQLITE_OK)
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(handle, "INSERT INTO sample VALUES(?)", -1, &stmt, nil), SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+        value.withCString { _ = sqlite3_bind_text(stmt, 1, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_DONE)
+    }
+
+    private func fixtureValue(_ path: String, key: Data? = nil) throws -> String {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        let handle = try XCTUnwrap(db)
+        defer { sqlite3_close_v2(handle) }
+        if let key { try DatabaseManager.applyRetraceSQLCipherSettings(key, to: handle) }
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(handle, "SELECT value FROM sample", -1, &stmt, nil), SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+        return String(cString: try XCTUnwrap(sqlite3_column_text(stmt, 0)))
     }
 
     private func verifyEncryptedRoundTrip(key: Data) throws {
