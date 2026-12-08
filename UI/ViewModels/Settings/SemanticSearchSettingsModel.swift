@@ -62,13 +62,19 @@ final class SemanticSearchSettingsModel: ObservableObject {
     private static var instances: [ObjectIdentifier: SemanticSearchSettingsModel] = [:]
 
     /// The model every Semantic Search card of `coordinator` observes.
-    static func shared(for coordinator: AppCoordinator) -> SemanticSearchSettingsModel {
+    static func shared(
+        for coordinator: AppCoordinator,
+        defaults: UserDefaults? = nil
+    ) -> SemanticSearchSettingsModel {
         let key = ObjectIdentifier(coordinator)
         if let existing = instances[key] {
             return existing
         }
         // The model keeps its coordinator alive, so the identifier can't be reused for another one
-        let model = SemanticSearchSettingsModel(backend: coordinator)
+        let model = SemanticSearchSettingsModel(
+            backend: coordinator,
+            defaults: defaults ?? UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        )
         instances[key] = model
         return model
     }
