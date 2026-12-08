@@ -1,5 +1,6 @@
 import CryptoKit
 import XCTest
+import Shared
 @testable import App
 
 /// `ModelManager.downloadModel` against real files in a temporary folder: what ends up on disk, who gets an
@@ -39,6 +40,42 @@ final class ModelManagerDownloadTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), payload)
         let finallyVerified = await manager.isVerifiedModelDownloaded(model)
         XCTAssertTrue(finallyVerified)
+    }
+
+    func testCorruptedModelCannotStartReplacementWithoutDiskSpace() async throws {
+        let payload = Self.payload(seed: 2)
+        let model = Self.model(for: payload)
+        try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        let destination = modelsDirectory.appendingPathComponent(model.filename)
+        let corrupted = Data(repeating: 0, count: payload.count)
+        try corrupted.write(to: destination)
+        let network = StubNetwork(payload: payload, directory: downloadsDirectory)
+        let manager = ModelManager(modelsDirectory: modelsDirectory, fetch: network.fetch,
+                                   availableBytes: { _ in 0 })
+        do {
+            _ = try await manager.downloadModel(model)
+            XCTFail("Replacement must check free space after rejecting the checksum")
+        } catch StorageError.insufficientDiskSpace {
+            // The original file stays intact until a verified replacement is ready.
+        }
+        XCTAssertEqual(network.fetchCount, 0)
+        XCTAssertEqual(try Data(contentsOf: destination), corrupted)
+        XCTAssertEqual(try contents(of: downloadsDirectory), [])
+    }
+
+    func testVerifiedModelNeedsNoDownloadSpace() async throws {
+        let payload = Self.payload(seed: 2)
+        let model = Self.model(for: payload)
+        try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        let destination = modelsDirectory.appendingPathComponent(model.filename)
+        try payload.write(to: destination)
+        let network = StubNetwork(payload: payload, directory: downloadsDirectory)
+        let manager = ModelManager(modelsDirectory: modelsDirectory, fetch: network.fetch,
+                                   availableBytes: { _ in 0 })
+        let url = try await manager.downloadModel(model)
+        XCTAssertEqual(url, destination)
+        XCTAssertEqual(network.fetchCount, 0)
+        XCTAssertEqual(try Data(contentsOf: url), payload)
     }
 
     // MARK: - One download per model

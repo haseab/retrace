@@ -12,7 +12,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
 
     func testRerankerToggleRequiresSemanticSearchAndPreparedRuntime() async {
         let backend = StubBackend(enabled: true)
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
         model.setRerankEnabled(true)
         XCTAssertFalse(backend.isSemanticRerankEnabled)
         backend.hasReranker = true
@@ -47,6 +47,52 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         XCTAssertFalse(restored.shouldShowAnnouncement, "Only the banner’s own X dismisses the announcement")
         let dismissed = SemanticSearchSettingsModel(backend: backend, defaults: defaults)
         XCTAssertFalse(dismissed.shouldShowAnnouncement)
+    }
+
+    func testDetailedStorageIsLazyAndCannotReplaceActivationCapacity() async throws {
+        let backend = StubBackend()
+        let suite = "test.storage-details.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: defaults)
+        model.requestActivation()
+        try await waitUntil { model.estimate != nil }
+        XCTAssertEqual(backend.storageDetailReads, 0)
+        let activationEstimate = model.estimate
+        backend.freeBytes = 0
+        await model.loadStorageDetails()
+        XCTAssertEqual(backend.storageDetailReads, 1)
+        XCTAssertEqual(model.estimate, activationEstimate)
+        XCTAssertNotNil(model.storageDetails)
+        XCTAssertTrue(model.estimate?.hasCapacity == true)
+        XCTAssertFalse(model.storageDetails?.hasCapacity == true)
+        await model.loadStorageDetails()
+        XCTAssertEqual(backend.storageDetailReads, 1, "Reopening details reuses the result")
+        model.closeConfirmation()
+        model.requestActivation()
+        XCTAssertNil(model.storageDetails, "A new confirmation must not reuse old details")
+        model.closeConfirmation()
+    }
+
+    func testStorageDetailsFailureDoesNotDisableActivation() async throws {
+        let backend = StubBackend()
+        backend.failStorageDetails = true
+        let suite = "test.storage-details-failure.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: defaults)
+        model.requestActivation()
+        try await waitUntil { model.estimate != nil }
+        await model.loadStorageDetails()
+        XCTAssertNotNil(model.storageDetailsError)
+        XCTAssertNil(model.estimateError)
+        XCTAssertFalse(model.isEstimating)
+        XCTAssertTrue(model.estimate?.hasCapacity == true)
+        backend.failStorageDetails = false
+        await model.loadStorageDetails()
+        XCTAssertNil(model.storageDetailsError)
+        XCTAssertNotNil(model.storageDetails)
+        model.closeConfirmation()
     }
 
     func testSmarterSearchPauseDoesNotDisableSearch() {
@@ -106,7 +152,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
     func testAppliedPowerSettingsRefreshPausedMonitorImmediately() async throws {
         let backend = StubBackend(enabled: true, downloaded: [.text, .imageEncoder])
         backend.status = SemanticIndexStatus(state: .paused, embeddedFrames: 0, indexedFrames: 100)
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
         model.cardDidAppear()
         defer { model.cardDidDisappear() }
         try await waitUntil { model.status?.state == .paused }
@@ -135,7 +181,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
     func testDashboardHintTracksIndexingAndClearsWhenReady() async {
         let backend = StubBackend(enabled: true, downloaded: [.text, .imageEncoder])
         backend.status = SemanticIndexStatus(state: .indexing, embeddedFrames: 10, indexedFrames: 100)
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
         await model.refresh()
         XCTAssertEqual(model.dashboardPreparationHint, "Preparing history")
         backend.status = SemanticIndexStatus(state: .upToDate, embeddedFrames: 100, indexedFrames: 100)
@@ -222,7 +268,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
 
     func testADownloadStartedFromACardThatIsGoneStillTurnsTheSettingOn() async throws {
         let backend = StubBackend()
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
         model.cardDidAppear()
 
         model.setEnabled(true)
@@ -247,16 +293,16 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         let coordinator = AppCoordinator()
         let other = AppCoordinator()
 
-        let advancedTabCard = SemanticSearchSettingsModel.shared(for: coordinator)
+        let advancedTabCard = SemanticSearchSettingsModel.shared(for: coordinator, defaults: isolatedDefaults)
         let settingsSearchCard = SemanticSearchSettingsModel.shared(for: coordinator)
 
         XCTAssertTrue(advancedTabCard === settingsSearchCard)
-        XCTAssertFalse(advancedTabCard === SemanticSearchSettingsModel.shared(for: other))
+        XCTAssertFalse(advancedTabCard === SemanticSearchSettingsModel.shared(for: other, defaults: isolatedDefaults))
     }
 
     func testFlippingTheSwitchAgainWhileDownloadingDoesNotStartASecondDownload() async throws {
         let backend = StubBackend()
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
 
         model.setEnabled(true)
         try await waitUntil { model.downloading == .text }
@@ -271,7 +317,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
 
     func testAModelAlreadyOnDiskTurnsTheSettingOnWithoutADownload() async throws {
         let backend = StubBackend(downloaded: [.text])
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
 
         model.setEnabled(true)
         try await waitUntil { backend.isSemanticSearchEnabled }
@@ -282,7 +328,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
 
     func testScreenshotsSwitchedOnDuringTheTextDownloadWaitsItsTurn() async throws {
         let backend = StubBackend()
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
 
         model.setEnabled(true)
         try await waitUntil { model.downloading == .text }
@@ -306,7 +352,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
 
     func testSwitchingOffWhileDownloadingStopsTheDownloadAndIsNotAnError() async throws {
         let backend = StubBackend()
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
 
         model.setEnabled(true)
         try await waitUntil { model.downloading == .text }
@@ -325,7 +371,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
 
     func testSwitchingBackOnRightAfterStoppingDownloadsAgain() async throws {
         let backend = StubBackend()
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
 
         model.setEnabled(true)
         try await waitUntil { model.downloading == .text }
@@ -343,7 +389,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
     func testResetWhileDownloadingTurnsNothingOnEvenIfTheDownloadFinishes() async throws {
         // A download that can't be stopped any more and completes after the reset
         let backend = StubBackend(downloadsStopWhenCancelled: false)
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
 
         model.setEnabled(true)
         try await waitUntil { model.downloading == .text }
@@ -365,17 +411,17 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
 
     func testResetTurnsOffOnlyWhatWasOn() {
         let neverOn = StubBackend()
-        SemanticSearchSettingsModel(backend: neverOn).resetToDefaults()
+        SemanticSearchSettingsModel(backend: neverOn, defaults: isolatedDefaults).resetToDefaults()
         XCTAssertEqual(neverOn.recordedToggles, [])
 
         let textOnly = StubBackend(enabled: true)
-        let textOnlyModel = SemanticSearchSettingsModel(backend: textOnly)
+        let textOnlyModel = SemanticSearchSettingsModel(backend: textOnly, defaults: isolatedDefaults)
         textOnlyModel.resetToDefaults()
         XCTAssertEqual(textOnly.recordedToggles, ["off"])
         XCTAssertFalse(textOnlyModel.isEnabled)
 
         let both = StubBackend(enabled: true, imagesEnabled: true)
-        let bothModel = SemanticSearchSettingsModel(backend: both)
+        let bothModel = SemanticSearchSettingsModel(backend: both, defaults: isolatedDefaults)
         bothModel.resetToDefaults()
         XCTAssertEqual(both.recordedToggles, ["images_off", "off"])
         XCTAssertFalse(bothModel.isImagesEnabled)
@@ -383,7 +429,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
 
     func testAFailedDownloadPutsTheSwitchBackAndSaysWhy() async throws {
         let backend = StubBackend()
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
 
         model.setEnabled(true)
         try await waitUntil { model.downloading == .text }
@@ -400,7 +446,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
 
     func testWithoutTheHelperNothingCanBeTurnedOnAndTheCardSaysSoPlainly() async throws {
         let backend = StubBackend(hasHelper: false)
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
         XCTAssertFalse(model.canChangeSwitches, "the switches wait until the build has been checked")
 
         await model.refresh()
@@ -417,7 +463,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
     func testConcurrentRefreshesShareOneBackendRead() async {
         let backend = StubBackend(enabled: true, downloaded: [.text])
         backend.statusReadDelay = .milliseconds(50)
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
         async let first: Void = model.refresh()
         async let second: Void = model.refresh()
         _ = await (first, second)
@@ -428,7 +474,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         let backend = StubBackend(enabled: true, downloaded: [.text])
         backend.statusReadDelay = .milliseconds(50)
         backend.status = SemanticIndexStatus(state: .paused, embeddedFrames: 0, indexedFrames: 100)
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
         let read = Task { await model.refresh() }
         try await waitUntil { backend.statusReads == 1 }
         backend.status = SemanticIndexStatus(state: .indexing, embeddedFrames: 64, indexedFrames: 100)
@@ -441,7 +487,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
     func testMonitorDrivesPollingAndSamplesOnlyItsOwnTicks() async throws {
         let backend = StubBackend(enabled: true, downloaded: [.text])
         backend.previewCoverage = SemanticCoverage(total: 100)
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
         model.systemMonitorDidAppear()
         model.cardDidAppear()
         defer {
@@ -464,7 +510,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
     func testMonitorAccumulatesMinuteBucketsAndRollsHistory() async {
         let backend = StubBackend(enabled: true, downloaded: [.text])
         backend.previewCoverage = SemanticCoverage(total: 1000)
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
         model.systemMonitorDidAppear()
         defer { model.systemMonitorDidDisappear() }
         let clock = ContinuousClock.now
@@ -492,7 +538,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
 
     func testFramesAreNotCountedAgainWhileOffWithNothingIndexed() async {
         let backend = StubBackend()
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
 
         await model.refresh()
         XCTAssertEqual(backend.statusReads, 1, "the first look has to count")
@@ -506,7 +552,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
     func testAnIndexKeptWhileOffIsStillCountedButSeldom() async {
         let backend = StubBackend()
         backend.status = SemanticIndexStatus(state: .off, embeddedFrames: 1_200, indexedFrames: 5_000)
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
 
         await model.refresh()
         await model.refresh()
@@ -519,7 +565,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
     func testStatusIsReadOftenOnlyWhileIndexingOrDownloading() async throws {
         let backend = StubBackend(enabled: true, downloaded: [.text])
         backend.status = SemanticIndexStatus(state: .indexing, embeddedFrames: 10, indexedFrames: 5_000)
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
 
         await model.refresh()
         XCTAssertEqual(model.pollInterval, .seconds(2))
@@ -545,7 +591,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
             indexedFrames: 12_340,
             imagesEnabled: true
         )
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
         await model.refresh()
 
         let whileOn = model.removeIndexConfirmation
@@ -562,7 +608,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
     func testRemovingTheIndexReadsTheCountsAgain() async throws {
         let backend = StubBackend()
         backend.status = SemanticIndexStatus(state: .off, embeddedFrames: 800, indexedFrames: 5_000)
-        let model = SemanticSearchSettingsModel(backend: backend)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
         model.cardDidAppear()
         try await waitUntil { model.hasIndex }
 
@@ -577,6 +623,13 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    private var isolatedDefaults: UserDefaults {
+        let suite = "test.semantic-settings.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        return defaults
+    }
 
     private func waitUntil(
         timeout: Duration = .seconds(10),
@@ -613,6 +666,13 @@ private final class StubBackend: SemanticSearchSettingsBackend, @unchecked Senda
     }
     var freeBytes: Int64 = 10_000_000_000
     var previewCoverage: SemanticCoverage?
+    var storageDetailReads = 0
+    var failStorageDetails = false
+    func smarterSearchStorageDetails() async throws -> SmarterSearchStorageEstimate {
+        storageDetailReads += 1
+        if failStorageDetails { throw CocoaError(.fileReadUnknown) }
+        return try await smarterSearchStorageEstimate()
+    }
     func smarterSearchCoverage() async throws -> SemanticCoverage { previewCoverage ?? SemanticCoverage(total: 0) }
     func smarterSearchStorageEstimate() async throws -> SmarterSearchStorageEstimate {
         SmarterSearchStorageEstimate(coverage: previewCoverage ?? SemanticCoverage(total: 0),

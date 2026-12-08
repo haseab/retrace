@@ -245,7 +245,7 @@ final class DBStorageSnapshotEstimateTests: XCTestCase {
         )!
     }
 
-    private func growDatabase(_ database: DatabaseManager, timestamp: Date, seed: Int) async throws {
+    private func growDatabase(_ database: DatabaseManager, timestamp: Date, seed: Int, indexText: Bool = true) async throws {
         let videoID = try await database.insertVideoSegment(
             VideoSegment(
                 id: VideoSegmentID(value: 0),
@@ -278,6 +278,7 @@ final class DBStorageSnapshotEstimateTests: XCTestCase {
                 source: .native
             )
         )
+        guard indexText else { return }
         _ = try await database.indexFrameText(
             mainText: String(repeating: "x", count: 250_000),
             chromeText: nil,
@@ -285,6 +286,36 @@ final class DBStorageSnapshotEstimateTests: XCTestCase {
             segmentId: segmentID,
             frameId: frameID
         )
+    }
+
+    func testActivationStorageEstimateDoesNotRequireEmbeddingCoverageTables() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ActivationStorage_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let services = makeServices(storageRoot: root)
+        try await services.database.initialize()
+        do {
+            try await growDatabase(services.database, timestamp: Date(), seed: 1)
+            try await growDatabase(services.database, timestamp: Date(), seed: 2, indexText: false)
+            // Only the disposable fixture is changed. The activation budget must not
+            // need embedding joins, even when the index is absent or being rebuilt.
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(root.appendingPathComponent("retrace.db").path, &db), SQLITE_OK)
+            defer { sqlite3_close(db) }
+            XCTAssertEqual(sqlite3_exec(db, "DROP TABLE frame_embedding", nil, nil, nil), SQLITE_OK)
+
+            let estimate = try await AppCoordinator(services: services).smarterSearchStorageEstimate()
+            XCTAssertEqual(estimate.coverage.total, 2)
+            XCTAssertEqual(estimate.coverage.remainingVectors, 4)
+            XCTAssertEqual(estimate.vectorBytes, Int64(4 * SemanticSearchSettings.dimension * 2))
+            XCTAssertNil(estimate.monthlyRecordingBytes, "The optional monthly comparison must not gate activation")
+            XCTAssertGreaterThan(estimate.freeBytes, 0)
+            try await services.database.close()
+        } catch {
+            try? await services.database.close()
+            throw error
+        }
     }
 
     func testDailyDBStorageEstimatedBytesUsesAdjacentLocalDayRows() async throws {

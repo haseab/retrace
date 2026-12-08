@@ -25,6 +25,7 @@ protocol SemanticSearchSettingsBackend: AnyObject, Sendable {
     func semanticSearchStatus() async -> SemanticIndexStatus
     func prepareSmarterSearchReranker(progress: @escaping @Sendable (Double) -> Void) async throws
     func smarterSearchStorageEstimate() async throws -> SmarterSearchStorageEstimate
+    func smarterSearchStorageDetails() async throws -> SmarterSearchStorageEstimate
     func smarterSearchCoverage() async throws -> SemanticCoverage
     func recordSmarterSearchAction(_ action: String)
     func removeSmarterSearchData() async throws
@@ -38,6 +39,9 @@ extension SemanticSearchSettingsBackend {
     func prepareSmarterSearchReranker(progress: @escaping @Sendable (Double) -> Void) async throws { throw CocoaError(.executableNotLoadable) }
     func smarterSearchStorageEstimate() async throws -> SmarterSearchStorageEstimate {
         SmarterSearchStorageEstimate(coverage: SemanticCoverage(total: 0), missingModelBytes: 0, freeBytes: 0, rerankerReady: false)
+    }
+    func smarterSearchStorageDetails() async throws -> SmarterSearchStorageEstimate {
+        try await smarterSearchStorageEstimate()
     }
     func smarterSearchCoverage() async throws -> SemanticCoverage { SemanticCoverage(total: 0) }
     func recordSmarterSearchAction(_ action: String) {}
@@ -58,13 +62,19 @@ final class SemanticSearchSettingsModel: ObservableObject {
     private static var instances: [ObjectIdentifier: SemanticSearchSettingsModel] = [:]
 
     /// The model every Semantic Search card of `coordinator` observes.
-    static func shared(for coordinator: AppCoordinator) -> SemanticSearchSettingsModel {
+    static func shared(
+        for coordinator: AppCoordinator,
+        defaults: UserDefaults? = nil
+    ) -> SemanticSearchSettingsModel {
         let key = ObjectIdentifier(coordinator)
         if let existing = instances[key] {
             return existing
         }
         // The model keeps its coordinator alive, so the identifier can't be reused for another one
-        let model = SemanticSearchSettingsModel(backend: coordinator)
+        let model = SemanticSearchSettingsModel(
+            backend: coordinator,
+            defaults: defaults ?? UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        )
         instances[key] = model
         return model
     }
@@ -97,6 +107,8 @@ final class SemanticSearchSettingsModel: ObservableObject {
     @Published private(set) var preparingReranker = false
     @Published private(set) var rerankerProgress: Double = 0
     @Published private(set) var estimate: SmarterSearchStorageEstimate?
+    @Published private(set) var storageDetails: SmarterSearchStorageEstimate?
+    @Published private(set) var storageDetailsError: String?
     @Published private(set) var estimateError: String?
     @Published private(set) var isEstimating = false
     @Published private(set) var coverage: SemanticCoverage?
@@ -120,6 +132,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
     private var systemMonitorConsumers = 0
     private var refreshTask: Task<Void, Never>?
     private var refreshRequestedAgain = false
+    private var storageDetailsTask: Task<Void, Never>?
     private var estimateTask: Task<Void, Never>?
     private var estimateGeneration = 0
     var shouldShowAnnouncement: Bool { !announcementDismissed && !isEnabled }
@@ -174,6 +187,8 @@ final class SemanticSearchSettingsModel: ObservableObject {
     func requestActivation() {
         guard !isRemovingIndex else { return }
         isConfirmingActivation = true
+        storageDetailsTask?.cancel(); storageDetailsTask = nil
+        storageDetails = nil; storageDetailsError = nil
         estimate = nil; estimateError = nil; isEstimating = true
         estimateGeneration += 1
         let generation = estimateGeneration
@@ -193,7 +208,32 @@ final class SemanticSearchSettingsModel: ObservableObject {
         }
     }
 
+    /// Expanded storage is optional and cannot change the consent capacity gate.
+    /// Concurrent views join the same read, and a reopened confirmation rejects old results.
+    func loadStorageDetails() async {
+        guard isConfirmingActivation, storageDetails == nil else { return }
+        if let storageDetailsTask { await storageDetailsTask.value; return }
+        let generation = estimateGeneration
+        storageDetailsError = nil
+        backend.recordSmarterSearchAction("storage_details_opened")
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer { if generation == estimateGeneration { storageDetailsTask = nil } }
+            do {
+                let value = try await backend.smarterSearchStorageDetails()
+                guard !Task.isCancelled, generation == estimateGeneration else { return }
+                storageDetails = value
+            } catch {
+                guard !Task.isCancelled, generation == estimateGeneration else { return }
+                storageDetailsError = "Detailed storage could not be checked. Reopen Storage & memory to retry."
+            }
+        }
+        storageDetailsTask = task
+        await task.value
+    }
+
     func closeConfirmation() {
+        storageDetailsTask?.cancel(); storageDetailsTask = nil
         estimateTask?.cancel(); estimateGeneration += 1
         isConfirmingActivation = false; isEstimating = false
         backend.recordSmarterSearchAction("confirmation_closed")
@@ -218,6 +258,8 @@ final class SemanticSearchSettingsModel: ObservableObject {
         }
         defaults.set(true, forKey: SmarterSearchSettings.preparingKey)
         defaults.set(true, forKey: SmarterSearchSettings.acceptedKey)
+        storageDetailsTask?.cancel(); storageDetailsTask = nil
+        estimateGeneration += 1
         dismissAnnouncement(); isConfirmingActivation = false
         setPreparationPaused(false)
         backend.recordSmarterSearchAction("accepted")
