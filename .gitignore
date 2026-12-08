@@ -68,6 +68,7 @@ UI/BuildMetadata.generated.swift
 # Markdown files (except key docs)
 *.md
 !README.md
+!ENCRYPTION.md
 !AGENTS.md
 !CONTRIBUTING.md
 !AI_ISSUE_TEMPLATE.md

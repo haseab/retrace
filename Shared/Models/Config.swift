@@ -284,7 +284,7 @@ public struct StorageConfig: Codable, Sendable {
     public let segmentDurationSeconds: Int
 
     public init(
-        storageRootPath: String = AppPaths.defaultStorageRoot,
+        storageRootPath: String = AppPaths.storageRoot,
         retentionDays: Int? = 90,
         maxStorageGB: Double? = 50.0,
         segmentDurationSeconds: Int = 300  // 5 minutes
@@ -472,6 +472,9 @@ public enum PhraseRedactionMode: String, CaseIterable, Codable, Sendable {
 
     public static func configuredPhrases(in defaults: UserDefaults) -> [String] {
         guard let raw = defaults.string(forKey: "phraseLevelRedactionPhrases") else { return [] }
+        if MasterKeyManager.isProtectedPhraseLevelRedactionPayload(raw) {
+            return (try? MasterKeyManager.unprotectPhraseLevelRedactionPhrases(raw)) ?? []
+        }
         let phrases: [String]
         if let data = raw.data(using: .utf8), let decoded = try? JSONDecoder().decode([String].self, from: data) {
             phrases = decoded

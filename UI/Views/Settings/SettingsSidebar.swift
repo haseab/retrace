@@ -254,6 +254,8 @@ extension SettingsView {
 
     func requestNavigation(to targetID: String) {
         switch targetID {
+        case Self.databaseEncryptionTargetID:
+            shellViewModel.selectedTab = .privacy
         case Self.pauseReminderIntervalTargetID:
             shellViewModel.selectedTab = .capture
         case Self.timelineScrollOrientationTargetID:

@@ -405,16 +405,15 @@ extension SettingsView {
         return .valid(hasChunks: hasChunks)
     }
 
-    /// Verifies that a file is a valid Retrace database (unencrypted SQLite with expected tables)
+    /// Verifies plaintext or encrypted Retrace databases using the same key resolution as readers.
     nonisolated private static func verifyRetraceDatabase(at path: String) -> (isValid: Bool, error: String?) {
-        var db: OpaquePointer?
-
-        // Try to open the database
-        guard sqlite3_open(path, &db) == SQLITE_OK else {
-            let errorMsg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "Unknown error"
-            sqlite3_close(db)
-            return (false, "Failed to open database: \(errorMsg)")
+        let connection: DatabaseConnection
+        do {
+            connection = try SQLiteReadOnlyConnectionFactory.makeRetraceConnection(databasePath: path)
+        } catch {
+            return (false, "The database could not be opened. An encrypted library requires its original master key or recovery phrase.")
         }
+        let db = connection.getConnection()
 
         // Verify we can read from sqlite_master (confirms it's a valid SQLite database)
         var testStmt: OpaquePointer?

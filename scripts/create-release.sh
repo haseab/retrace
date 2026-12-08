@@ -78,6 +78,13 @@ echo ""
 echo -e "${GREEN}Building version: ${VERSION}${NC}"
 echo ""
 
+# Synchronizable Keychain uses restricted identity entitlements. Validate the
+# private profile/certificate before changing version metadata or starting a build.
+: "${RETRACE_RELEASE_PROVISIONING_PROFILE:?Set a matching Developer ID macOS provisioning profile}"
+: "${RETRACE_RELEASE_SIGNING_IDENTITY:?Set the existing Developer ID signing certificate fingerprint}"
+python3 scripts/keychain_signing.py check --profile "$RETRACE_RELEASE_PROVISIONING_PROFILE" --bundle-id "$BUNDLE_ID" --identity "$RETRACE_RELEASE_SIGNING_IDENTITY"
+RETRACE_PROFILE_UUID="$(python3 scripts/keychain_signing.py install --profile "$RETRACE_RELEASE_PROVISIONING_PROFILE" --bundle-id "$BUNDLE_ID")"
+
 echo -e "${YELLOW}Preflight: Running sleep API guard...${NC}"
 ./scripts/check_no_nanoseconds_sleep.sh
 echo -e "${GREEN}  Sleep API guard passed${NC}"
@@ -161,7 +168,8 @@ run_xcodebuild -project "$XCODE_PROJECT_PATH" \
     -onlyUsePackageVersionsFromResolvedFile \
     clean archive \
     "${XCODE_BUILDINFO_ARGS[@]}" \
-    CODE_SIGN_IDENTITY="Developer ID Application"
+    PROVISIONING_PROFILE_SPECIFIER="$RETRACE_PROFILE_UUID" \
+    CODE_SIGN_IDENTITY="$RETRACE_RELEASE_SIGNING_IDENTITY"
 
 if [ ! -d "$ARCHIVE_PATH" ]; then
     echo -e "${RED}ERROR: Archive failed${NC}"
@@ -176,19 +184,14 @@ echo -e "${YELLOW}Step 4: Exporting...${NC}"
 
 # Create export options plist
 EXPORT_OPTIONS_PATH="build/ExportOptions.plist"
-cat > "$EXPORT_OPTIONS_PATH" << 'EXPORTPLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>method</key>
-    <string>developer-id</string>
-    <key>signingStyle</key>
-    <string>automatic</string>
-    <key>teamID</key>
-    <string>5X5W7C3L9D</string>
-</dict>
-</plist>
+python3 - "$RETRACE_RELEASE_PROVISIONING_PROFILE" "$EXPORT_OPTIONS_PATH" <<'EXPORTPLIST'
+import pathlib, plistlib, sys
+sys.path.insert(0, "scripts")
+from keychain_signing import read_profile
+profile = read_profile(pathlib.Path(sys.argv[1]))
+options = dict(method="developer-id", signingStyle="manual", teamID=profile["TeamIdentifier"][0],
+               provisioningProfiles={"io.retrace.app": profile["UUID"]})
+pathlib.Path(sys.argv[2]).write_bytes(plistlib.dumps(options))
 EXPORTPLIST
 
 EXPORT_PATH="build/Build/Products/Release"
@@ -199,6 +202,9 @@ run_xcodebuild -exportArchive \
     -archivePath "$ARCHIVE_PATH" \
     -exportPath "$EXPORT_PATH" \
     -exportOptionsPlist "$EXPORT_OPTIONS_PATH"
+
+python3 scripts/keychain_signing.py sign --app "$EXPORT_PATH/$APP_NAME.app" --profile "$RETRACE_RELEASE_PROVISIONING_PROFILE" --bundle-id "$BUNDLE_ID" --identity "$RETRACE_RELEASE_SIGNING_IDENTITY"
+
 
 APP_PATH="$EXPORT_PATH/${APP_NAME}.app"
 

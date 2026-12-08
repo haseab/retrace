@@ -49,17 +49,27 @@ Storage/
 
 ## Directory Structure on Disk
 
-Location: `AppPaths.storageRoot` (default: `~/Library/Application Support/Retrace/`, configurable in Settings)
+Location:
+- App home: `~/Library/Application Support/Retrace/` for logs, caches, manifests, and temp files
+- Active vault: explicit `vault-xxxxxx/` folder for `retrace.db`, SQLite sidecars, `chunks/`, and vault-local `wal/`
 
 ```
-{storageRoot}/
+{appSupportRoot}/
+├── .retrace-library.json          # Public library/origin metadata
+├── logs/
+├── models/
+└── temp/                          # Temporary files during encoding
+
+{vaultRoot}/
+├── .retrace-vault.json            # Public vault metadata
 ├── retrace.db                     # SQLite database (owned by DATABASE)
-├── chunks/YYYYMM/DD/{videoID}      # HEVC MP4 video files
+├── retrace.db-wal                 # SQLite WAL sidecar
+├── retrace.db-shm                 # SQLite shared-memory sidecar
+├── chunks/YYYYMM/DD/{videoID}      # HEVC MP4 video files (not encrypted by this change)
 ├── wal/active_segment_{videoID}/
 │   ├── frames.bin                 # Independently compressed image records
 │   ├── frame_id_map.bin           # Database frame ID -> record offset
 │   └── metadata.json              # Periodic screenshot metadata checkpoints and immediate durable video frontier
-└── temp/                          # Temporary files
 ```
 
 ### WAL format and memory rules

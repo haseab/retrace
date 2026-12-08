@@ -37,12 +37,14 @@ public struct SettingsView: View {
     // MARK: - Properties
 
     /// Optional initial tab to open (passed from parent when navigating to specific section)
+    let initialDatabaseEncryptionRequestID: UUID?
     let onboardingManager = OnboardingManager()
     @StateObject var shellViewModel: SettingsShellViewModel
 
     // MARK: - Initialization
 
-    public init(initialTab: SettingsTab? = nil, initialScrollTargetID: String? = nil) {
+    public init(initialTab: SettingsTab? = nil, initialScrollTargetID: String? = nil, initialDatabaseEncryptionRequestID: UUID? = nil) {
+        self.initialDatabaseEncryptionRequestID = initialDatabaseEncryptionRequestID
         _shellViewModel = StateObject(
             wrappedValue: SettingsShellViewModel(
                 initialTab: initialTab,
@@ -152,10 +154,16 @@ public struct SettingsView: View {
     @AppStorage("redactBrowserURLPatterns", store: settingsStore) var redactBrowserURLPatternsRaw = SettingsDefaults.redactBrowserURLPatterns
     @AppStorage("phraseLevelRedactionPhrases", store: settingsStore) var phraseLevelRedactionPhrasesRaw = SettingsDefaults.phraseLevelRedactionPhrases
     @AppStorage(PhraseRedactionMode.defaultsKey, store: settingsStore) var phraseLevelRedactionModeRaw = PhraseRedactionMode.scramble.rawValue
+    @State var revealedPhraseLevelRedactionPhrases: [String]?
+    @State var isUnlockingPhraseLevelRedactionPhrases = false
+    @State var phraseSettingsSaveRevision = UUID()
     @State var phraseLevelRedactionInput = ""
     @State var phraseLevelRedactionEnabled = SettingsDefaults.phraseLevelRedactionEnabled
     @State var phraseLevelRedactionToggleInitialized = false
     @State var hasMasterKeyInKeychain = false
+    @State var isPreparingEncryptionRecovery = false
+    @State var pendingDatabaseMigrationJob: DatabaseMigrationJob?
+    @State var databaseMigrationRecoveryReadError: String?
     @State var pendingMasterKeyFeature: MasterKeyProtectedFeature?
     @State var masterKeySetupSession: MasterKeySetupSession?
     @State var isCreatingMasterKey = false
@@ -314,6 +322,21 @@ public struct SettingsView: View {
     @State var showingRecordAllDisplaysPowerWarning = false
 
     // Database schema display
+    @State var hasDatabaseKeyInKeychain = false
+    @State var showDatabaseMigrationWizard = false
+    @State var showRecoveryKeyRestoreSheet = false
+    @State var databaseMigrationKind: DatabaseMigrationKind = .encrypt
+    @State var databaseMigrationStep: DatabaseMigrationWizardStep = .warning
+    @State var migrationEstimateMinutes = 0
+    @State var migrationRequiredSpaceBytes: Int64?
+    @State var migrationAvailableSpaceBytes: Int64?
+    @State var migrationShortfallBytes: Int64?
+    @State var isPreparingDatabaseMigrationEstimate = false
+    @State var isRunningDatabaseMigration = false
+    @State var detectedDatabaseEncryptionState: DatabaseFileEncryptionState = .missing
+    @State var recoveryPhraseImportText = ""
+    @State var recoveryPhraseImportError: String?
+    @State var recoveryPhraseRestorePolicy: MasterKeyStoragePolicy = .iCloudKeychain
     @State var showingDatabaseSchema = false
     @State var databaseSchemaText: String = ""
 
@@ -329,6 +352,7 @@ public struct SettingsView: View {
     let settingsMaxWidth: CGFloat = 1200
     /// Minimum width to keep settings usable while allowing split-screen layouts.
     let settingsMinWidth: CGFloat = 760
+    static let databaseEncryptionTargetID = "settings.databaseEncryption"
     static let pauseReminderIntervalTargetID = "settings.pauseReminderInterval"
     static let pauseReminderCardAnchorID = "settings.pauseReminderCard"
     static let timelineScrollOrientationTargetID = "settings.timelineScrollOrientation"
@@ -464,6 +488,17 @@ public struct SettingsView: View {
         .overlay {
             settingsSearchOverlay
                 .animation(.easeOut(duration: 0.15), value: shellViewModel.showSettingsSearch)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openSettingsDatabaseEncryption)) { _ in
+            requestNavigation(to: Self.databaseEncryptionTargetID)
+        }
+        .task(id: initialDatabaseEncryptionRequestID) {
+            guard initialDatabaseEncryptionRequestID != nil else { return }
+            // This request can arrive before the encryption card's own task.
+            // Resolve the on-disk state before checking migration readiness.
+            await refreshDetectedDatabaseEncryptionState()
+            guard !Task.isCancelled else { return }
+            openDatabaseMigrationWizard(kind: .encrypt)
         }
         .alert(item: $pendingMasterKeyFeature) { feature in
             Alert(

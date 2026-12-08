@@ -101,7 +101,7 @@ public actor ModelManager {
 
     private static func resolvedModelsDirectory(_ modelsDirectory: URL?) -> URL {
         // AppPaths respects a custom storage location
-        modelsDirectory ?? URL(fileURLWithPath: AppPaths.expandedStorageRoot).appendingPathComponent("models")
+        modelsDirectory ?? URL(fileURLWithPath: AppPaths.expandedAppSupportRoot).appendingPathComponent("models")
     }
 
     // MARK: - Model Status

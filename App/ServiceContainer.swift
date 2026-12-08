@@ -99,12 +99,15 @@ public actor ServiceContainer {
         // Initialize all managers
         self.database = DatabaseManager(
             databasePath: databasePath,
-            storageRootPath: storageConfig.expandedStorageRootPath
+            storageRootPath: storageConfig.expandedStorageRootPath,
+            appSupportRootPath: AppPaths.expandedAppSupportRoot
         )
         self.ftsEngine = FTSManager(databasePath: databasePath)
         let storageRootURL = URL(fileURLWithPath: storageConfig.expandedStorageRootPath, isDirectory: true)
+        let appSupportRootURL = URL(fileURLWithPath: AppPaths.expandedAppSupportRoot, isDirectory: true)
         self.storage = StorageManager(
             storageRoot: storageRootURL,
+            appSupportRoot: appSupportRootURL,
             crashReportDirectory: storageCrashReportDirectory
         )
         self.capture = CaptureManager(config: captureConfig)
@@ -170,11 +173,11 @@ public actor ServiceContainer {
     }
 
     /// Convenience initializer for in-memory/testing
-    public init(inMemory: Bool) {
+    public init(inMemory: Bool, storageConfig: StorageConfig = .default) {
         // Use shared in-memory database so DatabaseManager and FTSManager use the same DB
         let sharedMemoryPath = "file:memdb_test_\(UUID().uuidString)?mode=memory&cache=shared"
         self.databasePath = sharedMemoryPath
-        self.storageConfig = .default
+        self.storageConfig = storageConfig
         self.captureConfig = .default
         // ⚠️ RELEASE 2 ONLY
         // self.audioCaptureConfig = .default
@@ -185,14 +188,16 @@ public actor ServiceContainer {
 
         self.database = DatabaseManager(
             databasePath: sharedMemoryPath,
-            storageRootPath: StorageConfig.default.expandedStorageRootPath
+            storageRootPath: storageConfig.expandedStorageRootPath,
+            appSupportRootPath: storageConfig.expandedStorageRootPath
         )
         self.ftsEngine = FTSManager(databasePath: sharedMemoryPath)
         let storageRootURL = URL(
-            fileURLWithPath: StorageConfig.default.expandedStorageRootPath,
+            fileURLWithPath: storageConfig.expandedStorageRootPath,
             isDirectory: true
         )
-        self.storage = StorageManager(storageRoot: storageRootURL)
+        let appSupportRootURL = storageRootURL
+        self.storage = StorageManager(storageRoot: storageRootURL, appSupportRoot: appSupportRootURL)
         self.capture = CaptureManager()
         // ⚠️ RELEASE 2 ONLY
         // self.audioCapture = AudioCaptureManager()
@@ -363,7 +368,7 @@ public actor ServiceContainer {
 
         // Register Rewind source if user opted in
         let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
-        let useRewindData = defaults.bool(forKey: "useRewindData")
+        let useRewindData = !databasePath.contains("mode=memory") && defaults.bool(forKey: "useRewindData")
         Log.info("Checking Rewind source during initialization: useRewindData=\(useRewindData)", category: .app)
 
         if useRewindData {
@@ -377,7 +382,9 @@ public actor ServiceContainer {
         self.dataAdapter = adapter
         Log.info("✓ DataAdapter initialized", category: .app)
 
-        await configureSemanticSearch(adapter: adapter, startIndexer: true)
+        if !databasePath.contains("mode=memory") {
+            await configureSemanticSearch(adapter: adapter, startIndexer: true)
+        }
 
         // 10. Start retention manager (runs periodic cleanup based on user settings)
         await retentionManager.start()

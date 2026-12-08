@@ -13177,18 +13177,43 @@ public class SimpleTimelineViewModel: ObservableObject {
         currentNodesVersion += 1
     }
 
-    private func decryptedOCRText(for node: OCRNodeWithText, secret: String) -> String? {
+    private func decryptedOCRText(
+        for node: OCRNodeWithText,
+        currentSecret: String,
+        legacySecret: String?
+    ) -> String? {
         guard let encryptedText = node.encryptedText else { return nil }
         return ReversibleOCRScrambler.decryptOCRText(
             encryptedText,
             frameID: node.frameId,
             nodeOrder: node.nodeOrder,
-            secret: secret
+            secret: currentSecret,
+            legacySecret: legacySecret
         )
     }
 
     private func maskedOCRText(for node: OCRNodeWithText) -> String {
         String(repeating: " ", count: node.text.count)
+    }
+
+    func copyablePhraseLevelRedactionText(for node: OCRNodeWithText) -> String? {
+        let currentNode = ocrNodes.first(where: { $0.id == node.id }) ?? node
+        let visibleText = currentNode.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !visibleText.isEmpty, visibleText != currentNode.encryptedText {
+            return visibleText
+        }
+
+        guard let currentSecret = ReversibleOCRScrambler.currentAppWideSecret() else {
+            return nil
+        }
+        let legacySecret = ReversibleOCRScrambler.legacyAppWideSecret()
+
+        return decryptedOCRText(
+            for: currentNode,
+            currentSecret: currentSecret,
+            legacySecret: legacySecret
+        )?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func cancelPendingRedactedNodeHideRemoval(for nodeID: Int) {
@@ -13216,8 +13241,21 @@ public class SimpleTimelineViewModel: ObservableObject {
     public func togglePhraseLevelRedactionReveal(for node: OCRNodeWithText) {
         guard node.isRedacted, !node.isPermanentlyRedacted else { return }
         guard let frame = currentTimelineFrame?.frame else { return }
-        guard Self.isSuccessfulProcessingStatus(currentTimelineFrame?.processingStatus ?? -1) else { return }
-        guard let secret = ReversibleOCRScrambler.currentAppWideSecret() else { return }
+        guard Self.isSuccessfulProcessingStatus(currentTimelineFrame?.processingStatus ?? -1) else {
+            Log.debug(
+                "[PhraseRedaction][UI] Skip reveal node=\(node.id) frame=\(node.frameId) processingStatus=\(currentTimelineFrame?.processingStatus ?? -1)",
+                category: .ui
+            )
+            return
+        }
+        guard let currentSecret = ReversibleOCRScrambler.currentAppWideSecret() else {
+            Log.warning(
+                "[PhraseRedaction][UI] Skip reveal node=\(node.id) frame=\(node.frameId) because no master key exists",
+                category: .ui
+            )
+            return
+        }
+        let legacySecret = ReversibleOCRScrambler.legacyAppWideSecret()
 
         if let revealedPatch = revealedRedactedNodePatches.removeValue(forKey: node.id) {
             hidingRedactedNodePatches[node.id] = revealedPatch
@@ -13236,14 +13274,23 @@ public class SimpleTimelineViewModel: ObservableObject {
             guard let self else { return }
             do {
                 let sourceImage = try await self.sourceCGImageForCurrentFrame(frame: frame)
+                let patchSecret = self.patchRevealSecret(
+                    for: node,
+                    currentSecret: currentSecret,
+                    legacySecret: legacySecret
+                )
                 guard let patch = self.buildDescrambledPatchImage(
                     node: node,
                     sourceImage: sourceImage,
-                    secret: secret
+                    secret: patchSecret
                 ) else {
                     return
                 }
-                let revealedText = self.decryptedOCRText(for: node, secret: secret)
+                let revealedText = self.decryptedOCRText(
+                    for: node,
+                    currentSecret: currentSecret,
+                    legacySecret: legacySecret
+                )
 
                 await MainActor.run {
                     guard self.currentTimelineFrame?.frame.id == frame.id else { return }
@@ -13352,6 +13399,18 @@ public class SimpleTimelineViewModel: ObservableObject {
         ) else { return nil }
 
         return patchImage
+    }
+
+    private func patchRevealSecret(
+        for node: OCRNodeWithText,
+        currentSecret: String,
+        legacySecret: String?
+    ) -> String {
+        if ReversibleOCRScrambler.shouldUseLegacySecret(for: node.encryptedText),
+           let legacySecret {
+            return legacySecret
+        }
+        return currentSecret
     }
 
     private func nsImageFromBGRA(data: Data, width: Int, height: Int, bytesPerRow: Int) -> NSImage? {

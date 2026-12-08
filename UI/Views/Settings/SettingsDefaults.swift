@@ -9,6 +9,7 @@ let phraseLevelRedactionEnabledDefaultsKey = "phraseLevelRedactionEnabled"
 let menuBarCaptureFeedbackDefaultsKey = "showMenuBarCaptureFeedback"
 
 enum MasterKeyProtectedFeature: String, Identifiable {
+    case databaseEncryption
     case phraseLevelRedaction
 
     var id: String { rawValue }
@@ -22,7 +23,7 @@ enum MasterKeyProtectedFeature: String, Identifiable {
     }
 
     var setupPromptMessage: String {
-        "Turning on keyword redaction requires a master key stored in your Keychain. Retrace will create it locally on this Mac before enabling the feature."
+        "This feature uses your Retrace master key, stored with iCloud Keychain synchronization enabled. Keep an offline recovery phrase backup."
     }
 
     var successTitle: String {
@@ -39,6 +40,8 @@ struct MasterKeySetupSession: Identifiable {
     let id = UUID()
     let feature: MasterKeyProtectedFeature
     let recoveryPhrase: String
+    var storagePolicy: MasterKeyStoragePolicy = .iCloudKeychain
+    var continuesWithDatabaseEncryption = false
     var step: Step = .created
 }
 

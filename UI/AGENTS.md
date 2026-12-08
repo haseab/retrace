@@ -855,3 +855,9 @@ The search filter bar exposes Hybrid, Keywords (FTS), and Semantic candidate sel
 CLI timeline links preserve an optional FrameSource through frame lookup and navigation filters; legacy links without a source retain their existing behavior. App-hosted CLI image exports carry the resolved source as well as the frame ID.
 
 CLI installation displays Command Conflict for unrelated command entries and disables Install, Repair, and Remove. The existing command location remains visible; users can move or rename that file themselves.
+
+### Encryption integration
+
+Database identity is migration V23, after production V21 multi-display and V22 embeddings. Encryption Settings live in `UI/Views/Settings/Sections/DatabaseEncryptionSettingsView.swift`; Dev uses its separate settings, storage and Keychain namespaces. Migration replacement is atomic, and cleanup failures remain resumable until plaintext artifacts are removed.
+
+Signing support: `scripts/keychain_signing.py` validates private macOS provisioning profiles and binds the app and bundled CLI to the authorized Keychain group; `scripts/test_keychain_signing.py` covers identity, certificate, platform, expiry and group failures. `UI/Retrace.entitlements` uses Xcode placeholders, resolved from the profile for Dev packaging. Unsigned/unit harnesses do not establish iCloud Keychain readiness.

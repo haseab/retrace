@@ -1,30 +1,77 @@
 import CryptoKit
 import Foundation
+import LocalAuthentication
 import Security
+import Darwin
+
+public enum MasterKeyStoragePolicy: String, Codable, CaseIterable, Sendable {
+    // Retained only to decode legacy preferences; new writes always synchronize.
+    case localOnly = "local_only"
+    case iCloudKeychain = "icloud_keychain"
+
+    public var isSynchronizable: Bool {
+        self == .iCloudKeychain
+    }
+
+    public var accessibleAttribute: CFString {
+        switch self {
+        case .localOnly:
+            return kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        case .iCloudKeychain:
+            return kSecAttrAccessibleAfterFirstUnlock
+        }
+    }
+
+    public var recoveryDocumentStorageLabel: String {
+        switch self {
+        case .localOnly:
+            return "Keychain (this device only)"
+        case .iCloudKeychain:
+            return "iCloud Keychain sync enabled"
+        }
+    }
+}
+
+public enum MasterKeyDerivedKeyPurpose: String, Sendable {
+    case databaseEncryption = "database_encryption"
+    case phraseRedaction = "phrase_redaction"
+}
 
 public struct MasterKeyCreationResult: Sendable {
     public let created: Bool
     public let recoveryPhrase: String?
+    public let storagePolicy: MasterKeyStoragePolicy?
 
     public init(
         created: Bool,
-        recoveryPhrase: String?
+        recoveryPhrase: String?,
+        storagePolicy: MasterKeyStoragePolicy?
     ) {
         self.created = created
         self.recoveryPhrase = recoveryPhrase
+        self.storagePolicy = storagePolicy
     }
 }
 
-public enum MasterKeyManagerError: LocalizedError, Sendable {
+public enum MasterKeyManagerError: LocalizedError, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     case invalidKeyLength(Int)
     case invalidRecoveryPhraseWordCount(Int)
     case invalidRecoveryPhraseWord(String)
     case invalidRecoveryPhraseChecksum
+    case invalidProtectedSettingsPayload
+    case settingsEncryptionFailed(underlying: String)
+    case settingsDecryptionFailed(underlying: String)
     case keychainStoreFailed(OSStatus)
     case keychainLoadFailed(OSStatus)
     case keychainDeleteFailed(OSStatus)
     case trustedApplicationCreateFailed(OSStatus)
     case accessCreateFailed(OSStatus)
+    case conflictingICloudKey
+    case recoveryDocumentTooLarge
+    case conflictingRecoveryKey
+
+    public var description: String { errorDescription ?? "Master key operation failed" }
+    public var debugDescription: String { description }
 
     public var errorDescription: String? {
         switch self {
@@ -32,18 +79,30 @@ public enum MasterKeyManagerError: LocalizedError, Sendable {
             return "Expected a 32-byte master key, got \(length) bytes."
         case .invalidRecoveryPhraseWordCount(let count):
             return "Expected a 22-word recovery phrase, got \(count) words."
-        case .invalidRecoveryPhraseWord(let word):
-            return "The recovery phrase contains an unknown word: \(word)."
+        case .invalidRecoveryPhraseWord:
+            return "The recovery phrase contains an unrecognized word."
         case .invalidRecoveryPhraseChecksum:
             return "The recovery phrase checksum does not match."
+        case .invalidProtectedSettingsPayload:
+            return "The protected settings payload is invalid."
+        case .settingsEncryptionFailed(let underlying):
+            return "Failed to encrypt the protected settings payload: \(underlying)"
+        case .settingsDecryptionFailed(let underlying):
+            return "Failed to decrypt the protected settings payload: \(underlying)"
         case .keychainStoreFailed(let status):
-            return "Failed to save the master key to Keychain (status: \(status))."
+            return "Could not save the master key for iCloud Keychain synchronization (status: \(status)). No local-only replacement was created."
         case .keychainLoadFailed(let status):
             return "Failed to load the master key from Keychain (status: \(status))."
         case .keychainDeleteFailed(let status):
             return "Failed to delete the master key from Keychain (status: \(status))."
         case .trustedApplicationCreateFailed(let status):
             return "Failed to create a trusted application entry for the master key (status: \(status))."
+        case .recoveryDocumentTooLarge:
+            return "The recovery document is too large. Select the small TXT recovery export or paste only the recovery phrase."
+        case .conflictingRecoveryKey:
+            return "This recovery phrase belongs to a different master key. Your existing key was not replaced. Open the matching library or recover its original key."
+        case .conflictingICloudKey:
+            return "The iCloud and local Retrace master keys differ. Neither key was replaced. Recover the key for this library before continuing."
         case .accessCreateFailed(let status):
             return "Failed to create access rules for the master key (status: \(status))."
         }
@@ -52,18 +111,26 @@ public enum MasterKeyManagerError: LocalizedError, Sendable {
 
 public enum MasterKeyManager {
     public static let settingsSuiteName = AppPaths.settingsSuiteName
-    public static let keychainService = "\(AppPaths.settingsSuiteName).masterkey"
+    public static let keychainService = "\(AppPaths.settingsSuiteName).masterkey.v2"
+    public static let legacyKeychainService = "\(AppPaths.settingsSuiteName).masterkey"
     public static let keychainAccount = "master-key"
     public static let createdAtDefaultsKey = "masterKeyCreatedAtMs"
     public static let lastShownRecoveryDefaultsKey = "masterKeyRecoveryShownAtMs"
+    public static let recoveryBackupFingerprintDefaultsKey = "masterKeyRecoveryBackupFingerprint"
+    public static let storagePolicyDefaultsKey = "masterKeyStoragePolicy"
 
     private static let keyByteCount = 32
     private static let checksumByteCount = 1
     private static let recoveryPhraseWordCount = 22
+    private static let derivationSalt = Data("io.retrace.app.masterkey.hkdf.v1".utf8)
+    private static let keychainServices = [keychainService, legacyKeychainService]
     private static let cacheLock = NSLock()
     private static var cachedMasterKeyData: Data?
     private static var cachedScrambleSecret: String?
+    private static var cachedLegacyScrambleSecret: String?
     private static var cachedHasMasterKey: Bool?
+    private static let protectedSettingsPayloadPrefix = "rtcfg1."
+    private static let phraseLevelRedactionSettingsPurpose = "phrase-level-redaction-phrases"
 
     private static let onsetSyllables = [
         "b", "c", "d", "f",
@@ -97,85 +164,199 @@ public enum MasterKeyManager {
         return mapping
     }()
 
-    public static func hasMasterKey() -> Bool {
-        if let cachedValue = cachedHasMasterKeyValue() {
+    public static func hasMasterKey(account: String = keychainAccount) -> Bool {
+        hasMasterKey(account: account, copyMatching: SecItemCopyMatching)
+    }
+
+    public static func hasMasterKeyAsync(account: String = keychainAccount) async -> Bool {
+        await Task.detached(priority: .utility) {
+            hasMasterKey(account: account)
+        }.value
+    }
+
+    static func hasMasterKey(
+        account: String = keychainAccount,
+        copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+    ) -> Bool {
+        if account == keychainAccount, let cachedValue = cachedHasMasterKeyValue() {
             return cachedValue
         }
 
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-            kSecReturnAttributes as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
+        for service in keychainServices {
+            let status = copyMatching(
+                makeLookupQuery(
+                    service: service,
+                    account: account,
+                    returnAttributes: true,
+                    authenticationContext: noInteractionAuthenticationContext()
+                ) as CFDictionary,
+                nil
+            )
 
-        let status = SecItemCopyMatching(query as CFDictionary, nil)
-        if status == errSecSuccess {
-            cacheHasMasterKeyValue(true)
-            return true
+            switch status {
+            case errSecSuccess, errSecInteractionNotAllowed:
+                if account == keychainAccount {
+                    cacheHasMasterKeyValue(true)
+                }
+                return true
+            case errSecItemNotFound:
+                continue
+            default:
+                continue
+            }
         }
-        if status == errSecItemNotFound {
+
+        if account == keychainAccount {
             cacheHasMasterKeyValue(false)
         }
         return false
     }
 
-    public static func createMasterKeyIfNeeded(defaults: UserDefaults? = nil) throws -> MasterKeyCreationResult {
-        if hasMasterKey() {
-            return MasterKeyCreationResult(
-                created: false,
-                recoveryPhrase: nil
-            )
+    public static func createMasterKeyIfNeeded(
+        defaults: UserDefaults? = nil,
+        storagePolicy: MasterKeyStoragePolicy? = nil,
+        keychainAccount: String = keychainAccount
+    ) throws -> MasterKeyCreationResult {
+        do {
+            _ = try loadMasterKey(account: keychainAccount)
+            return MasterKeyCreationResult(created: false, recoveryPhrase: nil, storagePolicy: .iCloudKeychain)
+        } catch MasterKeyManagerError.keychainLoadFailed(let status) where status == errSecItemNotFound {
+            // Only a confirmed missing item allows generation. Locked/unavailable
+            // Keychain errors propagate without minting replacement key material.
         }
 
-        let defaults = defaults ?? (UserDefaults(suiteName: settingsSuiteName) ?? .standard)
+        let defaults = resolvedDefaults(defaults)
+        let resolvedStoragePolicy = MasterKeyStoragePolicy.iCloudKeychain
         let masterKeyData = randomMasterKeyData()
-        let created = try saveMasterKeyIfAbsent(masterKeyData)
+        let created = try saveMasterKeyIfAbsent(
+            masterKeyData,
+            service: keychainService,
+            account: keychainAccount,
+            storagePolicy: resolvedStoragePolicy
+        )
         guard created else {
             return MasterKeyCreationResult(
                 created: false,
-                recoveryPhrase: nil
+                recoveryPhrase: nil,
+                storagePolicy: nil
             )
         }
 
-        let createdAtMs = Int64(Date().timeIntervalSince1970 * 1_000)
-        defaults.set(createdAtMs, forKey: createdAtDefaultsKey)
-        cacheMasterKey(masterKeyData)
+        try verifyStoredMasterKey(expected: masterKeyData, account: keychainAccount)
+
+        if keychainAccount == self.keychainAccount {
+            let createdAtMs = Int64(Date().timeIntervalSince1970 * 1_000)
+            defaults.set(createdAtMs, forKey: createdAtDefaultsKey)
+            defaults.set(resolvedStoragePolicy.rawValue, forKey: storagePolicyDefaultsKey)
+            cacheMasterKey(masterKeyData)
+        }
 
         return MasterKeyCreationResult(
             created: true,
-            recoveryPhrase: recoveryPhrase(for: masterKeyData)
+            recoveryPhrase: recoveryPhrase(for: masterKeyData),
+            storagePolicy: resolvedStoragePolicy
         )
     }
 
-    public static func loadMasterKey() throws -> Data {
-        if let cachedKey = cachedMasterKeyDataValue() {
+    static func verifyStoredMasterKey(
+        expected: Data,
+        account: String,
+        copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemCopyMatching
+    ) throws {
+        guard let saved = try loadMasterKey(service: keychainService, account: account, synchronizable: true, copyMatching: copyMatching) else {
+            throw MasterKeyManagerError.keychainStoreFailed(errSecItemNotFound)
+        }
+        guard saved == expected else { throw MasterKeyManagerError.conflictingICloudKey }
+    }
+
+    public static func createMasterKeyIfNeededAsync(
+        defaults: UserDefaults? = nil,
+        storagePolicy: MasterKeyStoragePolicy? = nil,
+        keychainAccount: String = keychainAccount
+    ) async throws -> MasterKeyCreationResult {
+        let defaultsReference = UserDefaultsReference(defaults: resolvedDefaults(defaults))
+        return try await Task.detached(priority: .userInitiated) {
+            try createMasterKeyIfNeeded(
+                defaults: defaultsReference.defaults,
+                storagePolicy: storagePolicy,
+                keychainAccount: keychainAccount
+            )
+        }.value
+    }
+
+    public static func loadMasterKey(account: String = keychainAccount) throws -> Data {
+        try loadMasterKey(
+            account: account,
+            copyMatching: SecItemCopyMatching,
+            addItem: SecItemAdd
+        )
+    }
+
+    public static func loadMasterKeyAsync(account: String = keychainAccount) async throws -> Data {
+        try await Task.detached(priority: .userInitiated) {
+            try loadMasterKey(account: account)
+        }.value
+    }
+
+    static func loadMasterKey(
+        account: String = keychainAccount,
+        copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus,
+        addItem: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+    ) throws -> Data {
+        if account == keychainAccount, let cachedKey = cachedMasterKeyDataValue() {
             return cachedKey
         }
 
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
+        let synchronizedKey = try loadMasterKey(
+            service: keychainService, account: account,
+            synchronizable: true, copyMatching: copyMatching
+        )
+        let localCanonicalKey = try loadMasterKey(
+            service: keychainService, account: account,
+            synchronizable: false, copyMatching: copyMatching
+        )
+        let localKey: Data?
+        if let localCanonicalKey {
+            localKey = localCanonicalKey
+        } else {
+            localKey = try loadMasterKey(
+                service: legacyKeychainService, account: account,
+                copyMatching: copyMatching
+            )
+        }
 
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let keyData = result as? Data else {
-            if status == errSecItemNotFound {
-                cacheHasMasterKeyValue(false)
+        if let synchronizedKey {
+            guard localKey == nil || localKey == synchronizedKey else {
+                throw MasterKeyManagerError.conflictingICloudKey
             }
-            throw MasterKeyManagerError.keychainLoadFailed(status)
+            if account == keychainAccount { cacheMasterKey(synchronizedKey) }
+            return synchronizedKey
         }
-        guard keyData.count == keyByteCount else {
-            throw MasterKeyManagerError.invalidKeyLength(keyData.count)
+
+        guard let localKey else {
+            throw MasterKeyManagerError.keychainLoadFailed(errSecItemNotFound)
         }
-        cacheMasterKey(keyData)
-        return keyData
+        // Copy the exact existing bytes. Keep the old item for rollback; never
+        // delete a usable key before the synchronizable copy can be read back.
+        _ = try saveMasterKeyIfAbsent(
+            localKey, service: keychainService, account: account,
+            storagePolicy: .iCloudKeychain, addItem: addItem
+        )
+        guard let verifiedKey = try loadMasterKey(
+            service: keychainService, account: account,
+            synchronizable: true, copyMatching: copyMatching
+        ) else {
+            if account == keychainAccount { clearCache() }
+            throw MasterKeyManagerError.keychainStoreFailed(errSecItemNotFound)
+        }
+        guard verifiedKey == localKey else {
+            if account == keychainAccount { clearCache() }
+            throw MasterKeyManagerError.conflictingICloudKey
+        }
+        if account == keychainAccount { cacheMasterKey(verifiedKey) }
+        return verifiedKey
     }
+
 
     public static func currentScrambleSecret() -> String? {
         if let cachedSecret = cachedScrambleSecretValue() {
@@ -184,9 +365,86 @@ public enum MasterKeyManager {
         guard let masterKey = try? loadMasterKey() else {
             return nil
         }
+        return derivedKeyData(from: masterKey, purpose: .phraseRedaction).hexEncodedString()
+    }
+
+    public static func legacyScrambleSecret() -> String? {
+        if let cachedSecret = cachedLegacyScrambleSecretValue() {
+            return cachedSecret
+        }
+        guard let masterKey = try? loadMasterKey() else {
+            return nil
+        }
         return masterKey.hexEncodedString()
     }
 
+    public static func derivedKeyData(
+        for purpose: MasterKeyDerivedKeyPurpose,
+        account: String = keychainAccount
+    ) throws -> Data {
+        let masterKey = try loadMasterKey(account: account)
+        return derivedKeyData(from: masterKey, purpose: purpose)
+    }
+
+    public static func storagePolicy(defaults: UserDefaults? = nil) -> MasterKeyStoragePolicy {
+        // A stored legacy preference must not create another device-only key.
+        .iCloudKeychain
+    }
+
+    public static func protectPhraseLevelRedactionPhrases(_ phrases: [String]) throws -> String {
+        let masterKeyData = try loadMasterKey()
+        return try protectedPhraseLevelRedactionPayload(
+            for: phrases,
+            masterKeyData: masterKeyData
+        )
+    }
+
+    public static func unprotectPhraseLevelRedactionPhrases(_ payload: String) throws -> [String] {
+        let masterKeyData = try loadMasterKey()
+        return try phraseLevelRedactionPhrases(
+            fromProtectedPayload: payload,
+            masterKeyData: masterKeyData
+        )
+    }
+
+    package static func isProtectedPhraseLevelRedactionPayload(_ payload: String) -> Bool {
+        payload.hasPrefix(protectedSettingsPayloadPrefix)
+    }
+
+    package static func protectedPhraseLevelRedactionPayload(
+        for phrases: [String],
+        masterKeyData: Data
+    ) throws -> String {
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(phrases)
+        } catch {
+            throw MasterKeyManagerError.settingsEncryptionFailed(underlying: error.localizedDescription)
+        }
+
+        return try protectedSettingsPayload(
+            data,
+            purpose: phraseLevelRedactionSettingsPurpose,
+            masterKeyData: masterKeyData
+        )
+    }
+
+    package static func phraseLevelRedactionPhrases(
+        fromProtectedPayload payload: String,
+        masterKeyData: Data
+    ) throws -> [String] {
+        let data = try unprotectedSettingsPayload(
+            payload,
+            purpose: phraseLevelRedactionSettingsPurpose,
+            masterKeyData: masterKeyData
+        )
+
+        do {
+            return try JSONDecoder().decode([String].self, from: data)
+        } catch {
+            throw MasterKeyManagerError.settingsDecryptionFailed(underlying: error.localizedDescription)
+        }
+    }
     public static func recoveryPhrase(for keyData: Data) -> String {
         precondition(keyData.count == keyByteCount)
 
@@ -223,6 +481,7 @@ public enum MasterKeyManager {
     }
 
     public static func recoveryPhrase(fromRecoveryText text: String) throws -> String {
+        guard text.utf8.count <= 65_536 else { throw MasterKeyManagerError.recoveryDocumentTooLarge }
         let directWords = text
             .lowercased()
             .split(whereSeparator: \.isWhitespace)
@@ -257,36 +516,82 @@ public enum MasterKeyManager {
     @discardableResult
     public static func restoreMasterKey(
         fromRecoveryPhrase phrase: String,
-        defaults: UserDefaults? = nil
+        defaults: UserDefaults? = nil,
+        storagePolicy: MasterKeyStoragePolicy? = nil,
+        keychainAccount: String = keychainAccount
     ) throws -> Bool {
-        guard !hasMasterKey() else {
-            return false
-        }
+        try restoreMasterKey(fromRecoveryPhrase: phrase, defaults: defaults, keychainAccount: keychainAccount,
+                             copyMatching: SecItemCopyMatching, addItem: SecItemAdd)
+    }
 
+    @discardableResult
+    static func restoreMasterKey(
+        fromRecoveryPhrase phrase: String,
+        defaults: UserDefaults? = nil,
+        keychainAccount: String,
+        copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus,
+        addItem: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+    ) throws -> Bool {
         let keyData = try keyData(fromRecoveryPhrase: phrase)
-        let defaults = defaults ?? (UserDefaults(suiteName: settingsSuiteName) ?? .standard)
-        let created = try saveMasterKeyIfAbsent(keyData)
-        guard created else {
+        do {
+            let existing = try loadMasterKey(account: keychainAccount, copyMatching: copyMatching, addItem: addItem)
+            guard existing == keyData else { throw MasterKeyManagerError.conflictingRecoveryKey }
             return false
+        } catch MasterKeyManagerError.keychainLoadFailed(let status) where status == errSecItemNotFound {
+            // Only confirmed absence permits recovery; an inaccessible key stays intact.
         }
-
-        defaults.set(Int64(Date().timeIntervalSince1970 * 1_000), forKey: createdAtDefaultsKey)
-        cacheMasterKey(keyData)
-        return true
+        let created = try saveMasterKeyIfAbsent(keyData, service: keychainService, account: keychainAccount,
+                                               storagePolicy: .iCloudKeychain, addItem: addItem)
+        // An iCloud arrival may win the race with insertion. Read back even after
+        // duplicate-item responses, and never cache unverified recovery material.
+        try verifyStoredMasterKey(expected: keyData, account: keychainAccount, copyMatching: copyMatching)
+        if keychainAccount == self.keychainAccount {
+            let defaults = resolvedDefaults(defaults)
+            if created { defaults.set(Int64(Date().timeIntervalSince1970 * 1_000), forKey: createdAtDefaultsKey) }
+            defaults.set(MasterKeyStoragePolicy.iCloudKeychain.rawValue, forKey: storagePolicyDefaultsKey)
+            cacheMasterKey(keyData)
+        }
+        return created
     }
 
     @discardableResult
     public static func restoreMasterKey(
         fromRecoveryText text: String,
-        defaults: UserDefaults? = nil
+        defaults: UserDefaults? = nil,
+        storagePolicy: MasterKeyStoragePolicy? = nil,
+        keychainAccount: String = keychainAccount
     ) throws -> Bool {
         let phrase = try recoveryPhrase(fromRecoveryText: text)
-        return try restoreMasterKey(fromRecoveryPhrase: phrase, defaults: defaults)
+        return try restoreMasterKey(
+            fromRecoveryPhrase: phrase,
+            defaults: defaults,
+            storagePolicy: storagePolicy,
+            keychainAccount: keychainAccount
+        )
+    }
+
+    @discardableResult
+    public static func restoreMasterKeyAsync(
+        fromRecoveryText text: String,
+        defaults: UserDefaults? = nil,
+        storagePolicy: MasterKeyStoragePolicy? = nil,
+        keychainAccount: String = keychainAccount
+    ) async throws -> Bool {
+        let defaultsReference = UserDefaultsReference(defaults: resolvedDefaults(defaults))
+        return try await Task.detached(priority: .userInitiated) {
+            try restoreMasterKey(
+                fromRecoveryText: text,
+                defaults: defaultsReference.defaults,
+                storagePolicy: storagePolicy,
+                keychainAccount: keychainAccount
+            )
+        }.value
     }
 
     public static func recoveryDocumentText(
         recoveryPhrase: String,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        storagePolicy: MasterKeyStoragePolicy = .iCloudKeychain
     ) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -296,7 +601,7 @@ public enum MasterKeyManager {
         Retrace Recovery Phrase
 
         Created At: \(timestamp)
-        Storage: Keychain (this device only)
+        Storage: \(storagePolicy.recoveryDocumentStorageLabel)
 
         Keep this phrase offline and private.
         If this Mac loses its Keychain copy and you also lose this phrase, protected data cannot be recovered.
@@ -306,43 +611,110 @@ public enum MasterKeyManager {
         """
     }
 
+    public static func hasAcknowledgedRecoveryBackup(for keyData: Data, defaults: UserDefaults? = nil) -> Bool {
+        guard keyData.count == keyByteCount else { return false }
+        return resolvedDefaults(defaults).string(forKey: recoveryBackupFingerprintDefaultsKey) == recoveryBackupFingerprint(keyData)
+    }
+
+    public static func acknowledgeRecoveryBackup(fromRecoveryPhrase phrase: String, defaults: UserDefaults? = nil) throws {
+        let keyData = try keyData(fromRecoveryPhrase: phrase)
+        resolvedDefaults(defaults).set(recoveryBackupFingerprint(keyData), forKey: recoveryBackupFingerprintDefaultsKey)
+        noteRecoveryPhraseShown(defaults: defaults)
+    }
+
+    private static func recoveryBackupFingerprint(_ keyData: Data) -> String {
+        Data(SHA256.hash(data: Data("retrace-recovery-ack-v1".utf8) + keyData)).hexEncodedString()
+    }
+
+    public static func readRecoveryDocument(at url: URL) throws -> String {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let data = try file.read(upToCount: 65_537) ?? Data()
+        guard data.count <= 65_536 else { throw MasterKeyManagerError.recoveryDocumentTooLarge }
+        guard let text = String(data: data, encoding: .utf8) else { throw CocoaError(.fileReadInapplicableStringEncoding) }
+        return text
+    }
+
+    /// Write the secret into an owner-only file before atomically publishing it.
+    /// Call from a background task; no intermediate world-readable phrase exists.
+    public static func writeRecoveryDocument(recoveryPhrase: String, to url: URL) throws {
+        _ = try keyData(fromRecoveryPhrase: recoveryPhrase)
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".retrace-recovery-" + UUID().uuidString + ".tmp")
+        let descriptor = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        defer { Darwin.close(descriptor); Darwin.unlink(temporary.path) }
+        let data = Data(recoveryDocumentText(recoveryPhrase: recoveryPhrase).utf8)
+        try data.withUnsafeBytes { bytes in
+            var written = 0
+            while written < bytes.count {
+                let count = Darwin.write(descriptor, bytes.baseAddress!.advanced(by: written), bytes.count - written)
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { throw CocoaError(.fileWriteUnknown) }
+                written += count
+            }
+        }
+        guard Darwin.fsync(descriptor) == 0,
+              Darwin.rename(temporary.path, url.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        let directory = Darwin.open(url.deletingLastPathComponent().path, O_RDONLY | O_CLOEXEC)
+        guard directory >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        defer { Darwin.close(directory) }
+        guard Darwin.fsync(directory) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    }
+
     public static func noteRecoveryPhraseShown(defaults: UserDefaults? = nil) {
-        let defaults = defaults ?? (UserDefaults(suiteName: settingsSuiteName) ?? .standard)
+        let defaults = resolvedDefaults(defaults)
         defaults.set(Int64(Date().timeIntervalSince1970 * 1_000), forKey: lastShownRecoveryDefaultsKey)
     }
 
     @discardableResult
-    public static func resetMasterKey(defaults: UserDefaults? = nil) throws -> Bool {
-        try resetMasterKey(defaults: defaults) { deleteQuery in
+    public static func resetMasterKey(
+        defaults: UserDefaults? = nil,
+        keychainAccount: String = keychainAccount
+    ) throws -> Bool {
+        try resetMasterKey(defaults: defaults, keychainAccount: keychainAccount) { deleteQuery in
             SecItemDelete(deleteQuery)
         }
     }
 
     @discardableResult
+    public static func resetMasterKeyAsync(
+        defaults: UserDefaults? = nil,
+        keychainAccount: String = keychainAccount
+    ) async throws -> Bool {
+        let defaultsReference = UserDefaultsReference(defaults: resolvedDefaults(defaults))
+        return try await Task.detached(priority: .utility) {
+            try resetMasterKey(defaults: defaultsReference.defaults, keychainAccount: keychainAccount)
+        }.value
+    }
+
+    @discardableResult
     static func resetMasterKey(
         defaults: UserDefaults? = nil,
+        keychainAccount: String = keychainAccount,
         deleteMasterKey: (CFDictionary) -> OSStatus
     ) throws -> Bool {
-        let deleteQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
-        ]
+        let defaults = resolvedDefaults(defaults)
+        var removedAnyItem = false
 
-        let defaults = defaults ?? (UserDefaults(suiteName: settingsSuiteName) ?? .standard)
-        let status = deleteMasterKey(deleteQuery as CFDictionary)
+        for service in keychainServices {
+            let status = deleteMasterKey(
+                makeDeleteQuery(service: service, account: keychainAccount) as CFDictionary
+            )
+            switch status {
+            case errSecSuccess:
+                removedAnyItem = true
+            case errSecItemNotFound:
+                continue
+            default:
+                throw MasterKeyManagerError.keychainDeleteFailed(status)
+            }
+        }
 
-        if status == errSecItemNotFound {
+        if keychainAccount == self.keychainAccount {
             clearCache()
             clearMasterKeyDefaults(in: defaults)
-            return false
         }
-        guard status == errSecSuccess else {
-            throw MasterKeyManagerError.keychainDeleteFailed(status)
-        }
-        clearCache()
-        clearMasterKeyDefaults(in: defaults)
-        return true
+        return removedAnyItem
     }
 
     private static func randomMasterKeyData() -> Data {
@@ -353,51 +725,246 @@ public enum MasterKeyManager {
     private static func clearMasterKeyDefaults(in defaults: UserDefaults) {
         defaults.removeObject(forKey: createdAtDefaultsKey)
         defaults.removeObject(forKey: lastShownRecoveryDefaultsKey)
+        defaults.removeObject(forKey: storagePolicyDefaultsKey)
+        defaults.removeObject(forKey: recoveryBackupFingerprintDefaultsKey)
+    }
+
+    private static func protectedSettingsPayload(
+        _ payload: Data,
+        purpose: String,
+        masterKeyData: Data
+    ) throws -> String {
+        do {
+            let sealedBox = try AES.GCM.seal(
+                payload,
+                using: settingsProtectionKey(
+                    purpose: purpose,
+                    masterKeyData: masterKeyData
+                ),
+                authenticating: Data(purpose.utf8)
+            )
+            guard let combined = sealedBox.combined else {
+                throw MasterKeyManagerError.invalidProtectedSettingsPayload
+            }
+            return protectedSettingsPayloadPrefix + base64URLEncode(combined)
+        } catch let error as MasterKeyManagerError {
+            throw error
+        } catch {
+            throw MasterKeyManagerError.settingsEncryptionFailed(underlying: error.localizedDescription)
+        }
+    }
+
+    private static func unprotectedSettingsPayload(
+        _ payload: String,
+        purpose: String,
+        masterKeyData: Data
+    ) throws -> Data {
+        guard isProtectedPhraseLevelRedactionPayload(payload) else {
+            throw MasterKeyManagerError.invalidProtectedSettingsPayload
+        }
+
+        let encodedPayload = String(payload.dropFirst(protectedSettingsPayloadPrefix.count))
+        guard let combined = base64URLDecode(encodedPayload) else {
+            throw MasterKeyManagerError.invalidProtectedSettingsPayload
+        }
+
+        do {
+            let sealedBox = try AES.GCM.SealedBox(combined: combined)
+            return try AES.GCM.open(
+                sealedBox,
+                using: settingsProtectionKey(
+                    purpose: purpose,
+                    masterKeyData: masterKeyData
+                ),
+                authenticating: Data(purpose.utf8)
+            )
+        } catch let error as MasterKeyManagerError {
+            throw error
+        } catch {
+            throw MasterKeyManagerError.settingsDecryptionFailed(underlying: error.localizedDescription)
+        }
     }
 
     private static func saveMasterKeyIfAbsent(_ keyData: Data) throws -> Bool {
+        try saveMasterKeyIfAbsent(
+            keyData,
+            service: keychainService,
+            account: keychainAccount,
+            storagePolicy: .iCloudKeychain,
+            addItem: SecItemAdd
+        )
+    }
+
+    private static func saveMasterKeyIfAbsent(
+        _ keyData: Data,
+        service: String,
+        account: String,
+        storagePolicy: MasterKeyStoragePolicy
+    ) throws -> Bool {
+        try saveMasterKeyIfAbsent(
+            keyData,
+            service: service,
+            account: account,
+            storagePolicy: storagePolicy,
+            addItem: SecItemAdd
+        )
+    }
+
+    private static func saveMasterKeyIfAbsent(
+        _ keyData: Data,
+        service: String,
+        account: String,
+        storagePolicy: MasterKeyStoragePolicy,
+        addItem: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+    ) throws -> Bool {
         guard keyData.count == keyByteCount else {
             throw MasterKeyManagerError.invalidKeyLength(keyData.count)
         }
 
-        var addQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-            kSecValueData as String: keyData
-        ]
-
-        if let trustedPath = trustedApplicationPathForCurrentExecution() {
-            addQuery[kSecAttrAccess as String] = try makeTrustedAccess(for: trustedPath)
-        } else {
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            addQuery[kSecAttrSynchronizable as String] = false
-        }
-
-        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        // The canonical v2 item intentionally uses the modern accessible-item
+        // format instead of the legacy trusted-application ACL.
+        let status = addItem(
+            makeAddQuery(
+                service: service,
+                account: account,
+                keyData: keyData,
+                storagePolicy: storagePolicy
+            ) as CFDictionary,
+            nil
+        )
         if status == errSecDuplicateItem {
-            cacheHasMasterKeyValue(true)
+            if account == keychainAccount {
+                cacheHasMasterKeyValue(true)
+            }
             return false
         }
         guard status == errSecSuccess else {
             throw MasterKeyManagerError.keychainStoreFailed(status)
         }
-        cacheMasterKey(keyData)
         return true
+    }
+
+    private static func resolvedDefaults(_ defaults: UserDefaults?) -> UserDefaults {
+        defaults ?? (UserDefaults(suiteName: settingsSuiteName) ?? .standard)
+    }
+
+    private static func makeLookupQuery(
+        service: String,
+        account: String,
+        synchronizable: Bool? = nil,
+        returnAttributes: Bool = false,
+        authenticationContext: LAContext? = nil
+    ) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+
+        if let synchronizable { query[kSecAttrSynchronizable as String] = synchronizable }
+        if returnAttributes {
+            query[kSecReturnAttributes as String] = true
+        } else {
+            query[kSecReturnData as String] = true
+        }
+
+        if let authenticationContext {
+            query[kSecUseAuthenticationContext as String] = authenticationContext
+        }
+
+        return query
+    }
+
+    private static func noInteractionAuthenticationContext() -> LAContext {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        return context
+    }
+
+    private static func makeAddQuery(
+        service: String,
+        account: String,
+        keyData: Data,
+        storagePolicy: MasterKeyStoragePolicy
+    ) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: keyData,
+            kSecAttrAccessible as String: MasterKeyStoragePolicy.iCloudKeychain.accessibleAttribute,
+            kSecAttrSynchronizable as String: true
+        ]
+    }
+
+    private static func makeDeleteQuery(service: String, account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny
+        ]
+    }
+
+    private static func loadMasterKey(
+        service: String,
+        account: String,
+        synchronizable: Bool? = nil,
+        copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+    ) throws -> Data? {
+        var result: CFTypeRef?
+        let status = copyMatching(
+            makeLookupQuery(service: service, account: account, synchronizable: synchronizable) as CFDictionary,
+            &result
+        )
+
+        if status == errSecItemNotFound {
+            return nil
+        }
+
+        guard status == errSecSuccess, let keyData = result as? Data else {
+            throw MasterKeyManagerError.keychainLoadFailed(status)
+        }
+
+        guard keyData.count == keyByteCount else {
+            throw MasterKeyManagerError.invalidKeyLength(keyData.count)
+        }
+
+        return keyData
     }
 
     private static func cacheMasterKey(_ keyData: Data) {
         cacheLock.lock()
         cachedMasterKeyData = keyData
-        cachedScrambleSecret = keyData.hexEncodedString()
+        cachedScrambleSecret = derivedKeyData(
+            from: keyData,
+            purpose: .phraseRedaction
+        ).hexEncodedString()
+        cachedLegacyScrambleSecret = keyData.hexEncodedString()
         cachedHasMasterKey = true
         cacheLock.unlock()
+    }
+
+    public static func derivedKeyData(
+        from masterKeyData: Data,
+        purpose: MasterKeyDerivedKeyPurpose
+    ) -> Data {
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: masterKeyData),
+            salt: derivationSalt,
+            info: Data(purpose.rawValue.utf8),
+            outputByteCount: keyByteCount
+        )
+        return derived.withUnsafeBytes { Data($0) }
     }
 
     private static func clearCache() {
         cacheLock.lock()
         cachedMasterKeyData = nil
         cachedScrambleSecret = nil
+        cachedLegacyScrambleSecret = nil
         cachedHasMasterKey = false
         cacheLock.unlock()
     }
@@ -406,6 +973,7 @@ public enum MasterKeyManager {
         cacheLock.lock()
         cachedMasterKeyData = nil
         cachedScrambleSecret = nil
+        cachedLegacyScrambleSecret = nil
         cachedHasMasterKey = nil
         cacheLock.unlock()
     }
@@ -424,6 +992,13 @@ public enum MasterKeyManager {
         return value
     }
 
+    private static func cachedLegacyScrambleSecretValue() -> String? {
+        cacheLock.lock()
+        let value = cachedLegacyScrambleSecret
+        cacheLock.unlock()
+        return value
+    }
+
     private static func cachedHasMasterKeyValue() -> Bool? {
         cacheLock.lock()
         let value = cachedHasMasterKey
@@ -437,8 +1012,21 @@ public enum MasterKeyManager {
         if value == false {
             cachedMasterKeyData = nil
             cachedScrambleSecret = nil
+            cachedLegacyScrambleSecret = nil
         }
         cacheLock.unlock()
+    }
+
+    private static func settingsProtectionKey(
+        purpose: String,
+        masterKeyData: Data
+    ) -> SymmetricKey {
+        var material = Data("retrace.settings.".utf8)
+        material.append(Data(purpose.utf8))
+        material.append(0)
+        material.append(masterKeyData)
+        let digest = SHA256.hash(data: material)
+        return SymmetricKey(data: Data(digest))
     }
 
     static func trustedApplicationPath(bundlePath: String, executablePath: String?) -> String? {
@@ -493,6 +1081,10 @@ public enum MasterKeyManager {
     }
 }
 
+private struct UserDefaultsReference: @unchecked Sendable {
+    let defaults: UserDefaults
+}
+
 private extension Data {
     init(recoveryWords: [String]) throws {
         self.init(capacity: recoveryWords.count / 2 * 3)
@@ -535,5 +1127,34 @@ private extension Data {
 
     func hexEncodedString() -> String {
         map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+private extension MasterKeyManager {
+    static func base64URLEncode(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    static func base64URLDecode(_ encoded: String) -> Data? {
+        let remainder = encoded.count % 4
+        let padding: String
+        switch remainder {
+        case 0:
+            padding = ""
+        case 2:
+            padding = "=="
+        case 3:
+            padding = "="
+        default:
+            return nil
+        }
+
+        let padded = encoded
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/") + padding
+        return Data(base64Encoded: padded)
     }
 }

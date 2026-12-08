@@ -68,6 +68,7 @@ retrace/
 ├── AI_ISSUE_TEMPLATE.md         # Canonical markdown template for AI-authored bug reports
 ├── SECURITY.md                  # Private vulnerability reporting policy
 ├── README.md                    # Human-readable project overview
+├── ENCRYPTION.md                # Encryption scope, recovery runbook, safety invariants and release gates
 ├── CONTRIBUTING.md              # Contribution guidelines
 ├── THIRD_PARTY_NOTICES.md       # Licence notices: llama.cpp, code ported from DigUp, the EmbeddingGemma 2 model
 ├── Package.swift                # Swift Package Manager configuration
@@ -92,7 +93,7 @@ retrace/
 │   ├── AppPaths.swift           # Application path configuration
 │   ├── DisplayIdentity.swift    # Shared UUID identity registry with collision-safe persistence
 │   ├── BGRAImageUtilities.swift # Shared BGRA conversion + patch extraction helpers
-│   ├── MasterKeyManager.swift   # Keychain-backed master key creation + recovery phrase export
+│   ├── MasterKeyManager.swift   # iCloud-synchronizable master keys, legacy local-key migration, and recovery phrases
 │   ├── ReversibleOCRScrambler.swift # Deterministic reversible OCR patch scrambling + text protection
 │   ├── Models/                  # Data types used across modules
 │   │   ├── Frame.swift          # FrameID, CapturedFrame, VideoSegment, optional normalized OCR geometry
@@ -124,12 +125,19 @@ retrace/
 │   ├── DatabaseManager.swift    # Main database coordinator
 │   ├── DatabaseConnection.swift # SQLite connection management
 │   ├── DatabaseConfig.swift     # Database configuration
+│   ├── DatabaseIdentity.swift   # DB lineage metadata + app-home/vault metadata sync
 │   ├── FTSManager.swift         # Full-text search management
 │   ├── IDMappingService.swift   # ID mapping between sources
 │   ├── Schema.swift             # Current schema definition
-│   ├── Migrations/              # Through V22_FrameEmbeddings.swift, following production V20/V21
-│   ├── Queries/                 # Includes EmbeddingQueries.swift, DisplayQueries.swift and FrameOCRRegionQueries.swift
-│   └── Tests/                   # Real SQLite migrations, embedding lifecycle and retention guards
+│   ├── Migrations/              # Production V21 displays, V22 embeddings, V23 database identity
+│   │   ├── DatabaseMigrationEngine.swift # Resumable encrypt/decrypt/schema migration engine
+│   │   ├── DatabaseMigrationJob.swift    # Persisted migration state and recovery phrases
+│   │   └── V23_DatabaseIdentity.swift    # Identity and divergent encryption-history repair
+│   ├── Queries/                 # Includes embeddings, display and OCR-region queries
+│   └── Tests/                   # SQLite migrations, encrypted readers and migration recovery
+│       ├── EncryptionReadinessTests.swift
+│       ├── EncryptionMigrationLineageTests.swift
+│       └── EncryptionSnapshotTests.swift # Opt-in private snapshot experiments
 │
 ├── Storage/                     # File I/O, HEVC encoding
 │   ├── AGENTS.md
@@ -353,7 +361,7 @@ CAPTURE Module:
 
 STORAGE Module (Video Path):
   Input:  CGImage stream
-  Output: .mp4 file (HEVC encoded) → {AppPaths.storageRoot}/videos/
+  Output: .mp4 file (HEVC encoded) → {activeVault}/chunks/
 
 PROCESSING Module (OCR Path):
   Input:  CGImage
@@ -430,7 +438,7 @@ frame (1) ──< (1) doc_segment >── (1) searchRanking_content
 | Video Encoding      | VideoToolbox (HEVC)     | Hardware encoding on Apple Silicon     |
 | OCR                 | Vision framework        | macOS native OCR                       |
 | Database            | SQLite + FTS5           | Full-text search built-in              |
-| Encryption          | CryptoKit (AES-256-GCM) | Optional on-device encryption          |
+| Encryption          | SQLCipher + CryptoKit | Database encryption and master-key-derived protections |
 | Audio Transcription | whisper.cpp             | Planned (bundled but disabled)         |
 | Semantic Search     | EmbeddingGemma 2 on llama.cpp | Optional; llama.cpp built by scripts/build_llama_embedding.sh; helper built by SwiftPM when that library exists (always by the Xcode project) |
 
@@ -670,3 +678,11 @@ CLI review fixes coordinate App and UI: result selection carries FrameSource thr
 CLI launcher operations recognize complete current/legacy wrapper contents before replacing or removing a command. Unknown files, symlinks, and unreadable entries are conflicts; administrator commands repeat the ownership check after authorization. Existing launcher-operation metrics cover conflicts.
 
 CLI config writes reject non-finite numeric values and validate excluded-app JSON against the capture/Settings schema before changing defaults. Invalid input preserves existing settings; [] explicitly clears exclusions. The Xcode App framework declares SwiftyChrono directly, and the bundled CLI Release target enables hardened runtime.
+
+### Encryption integration
+
+Database identity is migration V23, after production V21 multi-display and V22 embeddings. Encryption Settings live in `UI/Views/Settings/Sections/DatabaseEncryptionSettingsView.swift`; Dev uses its separate settings, storage and Keychain namespaces. Migration replacement is atomic, and cleanup failures remain resumable until plaintext artifacts are removed.
+
+`Database/Tests/EncryptionSnapshotTests.swift` provides an opt-in, full-content SQLCipher round-trip experiment using a private SQLite backup selected by `RETRACE_ENCRYPTION_EXPERIMENT_SNAPSHOT`. It uses ephemeral keys and isolated metadata; no real records or keys are committed.
+
+Signing support: `scripts/keychain_signing.py` validates private macOS provisioning profiles and binds the app and bundled CLI to the authorized Keychain group; `scripts/test_keychain_signing.py` covers identity, certificate, platform, expiry and group failures. `UI/Retrace.entitlements` uses Xcode placeholders, resolved from the profile for Dev packaging. Unsigned/unit harnesses do not establish iCloud Keychain readiness.

@@ -2,9 +2,12 @@ import SwiftUI
 import Shared
 import App
 import Processing
+import Database
 
 /// System monitor view showing background task status
 public struct SystemMonitorView: View {
+    @State private var migrationStatus = DatabaseMigrationStatus.inactive
+
     @StateObject private var viewModel: SystemMonitorViewModel
     @StateObject private var smarterSearchModel: SemanticSearchSettingsModel
     private let coordinator: AppCoordinator
@@ -54,7 +57,15 @@ public struct SystemMonitorView: View {
                     ScrollViewReader { proxy in
                         ScrollView(showsIndicators: false) {
                             VStack(alignment: .leading, spacing: 20) {
-                                processingPipelinesSection(isCompactLayout: isCompactLayout)
+                                if migrationStatus.isActive {
+                                    VStack(alignment: .leading, spacing: 12) {
+                                        Text("Database Migration").font(.retraceTitle2)
+                                        Text(migrationStatus.message ?? "Preparing migration")
+                                        ProgressView(value: migrationStatus.progress)
+                                    }.padding()
+                                } else {
+                                    processingPipelinesSection(isCompactLayout: isCompactLayout)
+                                }
 
                                 processResourceSummarySection(isCompactLayout: isCompactLayout)
 
@@ -81,6 +92,12 @@ public struct SystemMonitorView: View {
         }
         .task {
             viewModel.startMonitoring()
+        }
+        .task {
+            while !Task.isCancelled {
+                migrationStatus = coordinator.migrationStatusHolder.status
+                try? await Task.sleep(for: .milliseconds(250))
+            }
         }
         .onAppear {
             installScrollMonitorIfNeeded()

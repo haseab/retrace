@@ -196,6 +196,7 @@ final class SettingsShellViewModel: ObservableObject {
             searchableText: ["database locations", "retrace database folder", "rewind database", "choose folder", "storage location", "db path"]),
         SettingsSearchEntry(id: "storage.retentionPolicy", tab: .storage, cardTitle: "Retention Policy", cardIcon: "calendar.badge.clock",
             searchableText: ["retention policy", "keep recordings", "auto delete", "retention days", "data retention", "forever", "export", "import", "data export"]),
+        SettingsSearchEntry(id: "privacy.databaseEncryption", tab: .privacy, cardTitle: "Database Encryption", cardIcon: "lock.doc", searchableText: ["encrypt", "decrypt", "master key", "recovery", "database"]),
         SettingsSearchEntry(id: "privacy.excludedApps", tab: .privacy, cardTitle: "App Level Redaction", cardIcon: "app.badge.checkmark",
             searchableText: ["excluded apps", "block app", "privacy", "apps not recorded", "app exclusion"]),
         SettingsSearchEntry(id: "privacy.frameRedaction", tab: .privacy, cardTitle: "Window Level Redaction", cardIcon: "eye.slash",

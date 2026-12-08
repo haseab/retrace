@@ -2,18 +2,21 @@
 
 You are responsible for the **Database** module of Retrace. Your job is to implement SQLite database operations including schema, migrations, CRUD operations, and full-text search indexing.
 
-**Status**: ✅ Core tables fully implemented (segments, frames, searchRanking FTS5). Uses SQLCipher for optional encryption and Rewind database import compatibility. **Advanced tables not yet implemented** (app_sessions, encoding_queue, junction tables - planned for future release). Audio tables exist in schema but are not yet used.
+**Status**: ✅ Core tables fully implemented (segments, frames, searchRanking FTS5). Uses SQLCipher for default encryption of new libraries, verified explicit migration of existing libraries, and Rewind database import compatibility. **Advanced tables not yet implemented** (app_sessions, encoding_queue, junction tables - planned for future release). Audio tables exist in schema but are not yet used.
 
 ## Your Directory
 
 ```
 Database/
 ├── DatabaseManager.swift      # Main DatabaseProtocol implementation
+├── DatabaseIdentity.swift     # DB lineage metadata + app-home/vault metadata sync
 ├── DatabaseConnection.swift   # SQLite/SQLCipher connection wrappers + shared errors
 ├── ReadConnectionSupport.swift # Read-only connection factory, pool, and in-memory shared-connection bridge
 ├── FTSManager.swift           # FTSProtocol implementation
 ├── Schema.swift               # Table definitions
 ├── Migrations/
+│   ├── DatabaseMigrationEngine.swift # Unified encrypt/decrypt/schema migration engine
+│   ├── DatabaseMigrationJob.swift    # Persisted migration job + recovery phrase support
 │   ├── MigrationRunner.swift  # Run migrations in order
 │   ├── V1_InitialSchema.swift # Initial schema migration
 │   ├── V2_UnfinalisedVideoTracking.swift
@@ -34,18 +37,18 @@ Database/
 │   ├── V17_FrameCaptureTrigger.swift
 │   ├── V18_DailyMetricsRecencyIndex.swift
 │   ├── V19_FrameEncodedAt.swift
-│   ├── V20_PartialProcessingStatusIndex.swift # Exclude OCR-completed frames from status index
-│   ├── V21_MultiDisplaySupport.swift # Display metadata and frame focus
-│   └── V22_FrameEmbeddings.swift # Semantic vectors, cleanup triggers and legacy Dev index repair
-├── Queries/                  # Includes DisplayQueries.swift and FrameOCRRegionQueries.swift
-│   ├── FrameQueries.swift     # Frame CRUD operations
-│   ├── SegmentQueries.swift   # Segment CRUD operations
-│   ├── DailyMetricsQueries.swift # Metric events and local-day counts, with optional exact timestamp bounds
-│   ├── DocumentQueries.swift  # Document/FTS operations
-│   └── EmbeddingQueries.swift # Indexer cursors, guarded vector writes, reads and deletes
-└── Tests/                    # Real SQLite production V21 and legacy embedding V20 upgrade coverage
+│   ├── V20_PartialProcessingStatusIndex.swift
+│   ├── V21_MultiDisplaySupport.swift
+│   ├── V22_FrameEmbeddings.swift
+│   └── V23_DatabaseIdentity.swift
+├── Queries/                    # CRUD, FTS, embeddings, displays, metrics and OCR regions
+└── Tests/
+    ├── EncryptionReadinessTests.swift # Locking, content fidelity, key failures and subprocess crash recovery
+    ├── EncryptionMigrationLineageTests.swift
+    ├── DatabaseMigrationEngineTests.swift
+    ├── EncryptionSnapshotTests.swift
     ├── AsyncQueuePipelineTests.swift
-    ├── RetentionVideoDeletionTests.swift # Real migrated SQLite retention guards and injected failure
+    ├── RetentionVideoDeletionTests.swift
     ├── DatabaseManagerTests.swift
     ├── SQLiteReadSafetyTests.swift # Text-buffer lifetime, missing/error distinction and bounded lock retries
     ├── EdgeCaseTests.swift
@@ -663,6 +666,7 @@ With junction tables and proper indexes:
 
 Trade-off: Slightly more complex writes (populate junction tables + text regions), but **massive** read speedups and professional UI.
 
+Encryption readiness: migrations 16–20 retain main's meanings; V23 adds identity and backfills the old encryption-branch V16 index gap. Tests: `EncryptionReadinessTests.swift` and `EncryptionMigrationLineageTests.swift`. Key-bearing SQL uses a non-logging key PRAGMA or bound ATTACH parameters; legacy key replacement uses atomic update.
 Local text reranking records `semantic_search_rerank` daily metrics with model,
 candidate count, outcome and elapsed milliseconds, and `semantic_search_rerank_toggled`
 with on/off only. Query text, OCR, frame identifiers and paths are not recorded.
@@ -698,10 +702,12 @@ V20 replaces `idx_frame_processing_status` with `ON frame(processingStatus) WHER
 - Core frame/video/app and DatabaseManager SELECTs use `SQLiteReadStep.next`. Only `SQLITE_DONE` means no more rows; other errors must propagate rather than returning missing/empty/partial data.
 - Retry a busy/locked read once, only before its first row, using the existing connection timeout. Never retry interruption, I/O/corruption errors, writes, or restart a result set after rows have been returned.
 
-Capture-time AX: `Queries/AccessibilitySnapshotQueries.swift` owns the idempotent auxiliary table/cleanup triggers (independent of numbered migrations to coexist with encryption V21). Atomic native-frame insertion stores bounded JSON snapshots under the enclosing database encryption policy, with no separate encryption or Keychain access. Missing/encoding-failure states contain no text; legacy encrypted or malformed payloads fall back to ordinary OCR. Completion/failure/redaction staging clears payload in the same status update; delete triggers clean references with foreign keys on or off. `Tests/AccessibilitySnapshotTests.swift` covers bounded JSON round trips, legacy unreadable payloads, and real database lifecycle/failure cases.
+Capture-time AX: `Queries/AccessibilitySnapshotQueries.swift` owns the idempotent auxiliary table/cleanup triggers (independent of numbered migrations to coexist with encryption identity migration). Atomic native-frame insertion stores bounded JSON snapshots under the enclosing database encryption policy, with no separate encryption or Keychain access. Missing/encoding-failure states contain no text; legacy encrypted or malformed payloads fall back to ordinary OCR. Completion/failure/redaction staging clears payload in the same status update; delete triggers clean references with foreign keys on or off. `Tests/AccessibilitySnapshotTests.swift` covers bounded JSON round trips, legacy unreadable payloads, and real database lifecycle/failure cases.
 
 ### OCR window geometry
 
 `Queries/FrameOCRRegionQueries.swift` owns the idempotent `frame_ocr_regions` auxiliary table (16 KiB/16-window bound, version 2 envelope) and explicit delete trigger. Native frame, AX reference, and OCR geometry inserts commit atomically. Geometry survives OCR completion for deterministic replay, but is deleted with its frame even when foreign keys are disabled. Absent/malformed geometry and the old fragment-array format use legacy OCR; an empty versioned window list means no eligible application windows. Ordered overlapping bounds round-trip without losing ownership order. `Tests/FrameOCRRegionTests.swift` exercises real SQLite round trips and deletion. `window_ocr` daily metrics contain aggregate counts/timing only.
 
 V22 creates embeddings after production V20/V21. Its idempotent DDL retains existing Dev vectors, and repairs the recognizable full processing-status index left by unreleased embedding-V20 databases. Upgrade tests cover production V21, legacy embedding V20, preserved history/vectors and repeat application.
+
+`Database/Tests/EncryptionSnapshotTests.swift` provides an opt-in, full-content SQLCipher round-trip experiment using a private SQLite backup selected by `RETRACE_ENCRYPTION_EXPERIMENT_SNAPSHOT`. It uses ephemeral keys and isolated metadata; no real records or keys are committed.

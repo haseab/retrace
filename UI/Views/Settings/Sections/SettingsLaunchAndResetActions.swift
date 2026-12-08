@@ -503,35 +503,6 @@ extension SettingsView {
         }
     }
 
-    func resetMasterKeyForDebug() {
-        do {
-            let removed = try MasterKeyManager.resetMasterKey(defaults: settingsStore)
-            hasMasterKeyInKeychain = MasterKeyManager.hasMasterKey()
-            pendingMasterKeyFeature = nil
-            masterKeySetupSession = nil
-            isCreatingMasterKey = false
-            animateMasterKeyCreatedState = false
-            phraseLevelRedactionEnabled = false
-            settingsStore.set(false, forKey: phraseLevelRedactionEnabledDefaultsKey)
-
-            showSettingsToast(
-                removed ? "Master key reset for this Mac" : "No master key was stored on this Mac"
-            )
-            recordMasterKeyMetric(
-                action: removed ? "debug_reset" : "debug_reset_noop",
-                source: "developer"
-            )
-        } catch {
-            showSettingsToast("Couldn't reset the master key", isError: true)
-            Log.error("[SettingsView] Failed to reset master key: \(error)", category: .ui)
-            recordMasterKeyMetric(
-                action: "debug_reset_failed",
-                source: "developer",
-                metadata: ["error": error.localizedDescription]
-            )
-        }
-    }
-
     /// Reset all Advanced settings to defaults
     func resetAdvancedSettings() {
         recordAllDisplays = false

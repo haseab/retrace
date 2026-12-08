@@ -113,11 +113,18 @@ public enum SQLiteReadOnlyConnectionFactory {
     }
 
     public static func makeRetraceConnection(databasePath: String) throws -> DatabaseConnection {
+        try makeRetraceConnection(databasePath: databasePath, configureEncryption: { db in
+            let resolution = try DatabaseManager.resolveDatabaseConnection(at: databasePath, preferredEncrypted: true)
+            try DatabaseManager.applyDatabaseConnectionResolution(resolution, to: db)
+        })
+    }
+
+    static func makeRetraceConnection(
+        databasePath: String,
+        configureEncryption: (OpaquePointer) throws -> Void
+    ) throws -> DatabaseConnection {
         try makeConnection(databasePath: databasePath) { db, isInMemory in
-            if !isInMemory, let keyData = try loadRetraceDatabaseKeyIfEnabled() {
-                let keyHex = keyData.map { String(format: "%02hhx", $0) }.joined()
-                try execSQL("PRAGMA key = \"x'\(keyHex)'\";", db: db)
-            }
+            if !isInMemory { try configureEncryption(db) }
             try configureReadOnlyConnection(db)
         }
     }
@@ -150,31 +157,6 @@ public enum SQLiteReadOnlyConnectionFactory {
         sqlite3_busy_timeout(db, 5_000)
         try execSQL("PRAGMA query_only = ON;", db: db)
         try verifyReadableConnection(db)
-    }
-
-    private static func loadRetraceDatabaseKeyIfEnabled() throws -> Data? {
-        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
-        let encryptionEnabled = defaults.object(forKey: "encryptionEnabled") as? Bool ?? false
-        guard encryptionEnabled else {
-            return nil
-        }
-
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: AppPaths.keychainService,
-            kSecAttrAccount as String: AppPaths.keychainAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
-            throw DatabaseConnectionError.connectionConfigurationFailed(
-                error: "Failed to load Retrace database encryption key from Keychain (status: \(status))"
-            )
-        }
-        return data
     }
 
     private static func verifyReadableConnection(_ db: OpaquePointer) throws {
@@ -227,6 +209,7 @@ public actor SQLiteReadConnectionPool {
     private var activeLeaseCount = 0
     private var totalConnections = 0
     private var nextLeaseID = 0
+    private let sharedConnection: DatabaseConnection?
     private var isClosed = false
 
     public init(
@@ -234,6 +217,7 @@ public actor SQLiteReadConnectionPool {
         maxConnections: Int = SQLiteReadConnectionPool.defaultMaxConnections,
         connectionFactory: @escaping @Sendable () throws -> DatabaseConnection
     ) {
+        self.sharedConnection = nil
         self.label = label
         self.maxConnections = max(1, maxConnections)
         self.connectionFactory = connectionFactory
@@ -241,6 +225,7 @@ public actor SQLiteReadConnectionPool {
     }
 
     public init(label: String, sharedConnection: DatabaseConnection) {
+        self.sharedConnection = sharedConnection
         self.label = label
         self.maxConnections = 1
         self.connectionFactory = nil
@@ -280,6 +265,21 @@ public actor SQLiteReadConnectionPool {
         await withCheckedContinuation { continuation in
             closeWaiters.append(continuation)
         }
+    }
+
+    /// Reopen only after shutdown drained every lease. Factories open the current
+    /// on-disk generation, so no handle from before a migration can be reused.
+    public func reopen() throws {
+        guard isClosed else { return }
+        guard activeLeaseCount == 0 else { throw DatabaseConnectionError.readPoolClosed }
+        idleConnections.removeAll()
+        totalConnections = 0
+        if let sharedConnection {
+            idleConnections = [Lease(id: nextLeaseID, connection: sharedConnection, ownsConnection: false)]
+            nextLeaseID += 1
+            totalConnections = 1
+        }
+        isClosed = false
     }
 
     private func checkout(operation: String, traceID: String?) async throws -> Lease {

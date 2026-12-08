@@ -106,6 +106,19 @@ public enum DailyMetricsQueries {
         case recordingTurnedOff = "recording_turned_off"
         case recordingAutoResumed = "recording_auto_resumed"
         case systemMonitorOpened = "system_monitor_opened"
+        case migrationScheduled = "migration_scheduled"
+        case migrationStarted = "migration_started"
+        case migrationCompleted = "migration_completed"
+        case migrationFailed = "migration_failed"
+        case migrationPostflightFailed = "migration_postflight_failed"
+        case migrationInterrupted = "migration_interrupted"
+        case migrationResumed = "migration_resumed"
+        case migrationBlockedInsufficientDisk = "migration_blocked_insufficient_disk"
+        case recoveryKeyGenerated = "recovery_key_generated"
+        case recoveryKeyRestored = "recovery_key_restored"
+        case encryptionPromptShown = "encryption_prompt_shown"
+        case encryptionPromptCTA = "encryption_prompt_cta"
+        case encryptionPromptSnoozed = "encryption_prompt_snoozed"
         case helpOpened = "help_opened"  // metadata: JSON {source}
         case timelinePositionRecoveryHintAction = "timeline_position_recovery_hint_action"  // metadata: JSON {action, source, seconds?}
         case settingsSearchOpened = "settings_search_opened"
@@ -115,6 +128,7 @@ public enum DailyMetricsQueries {
         case phraseLevelRedactionModeUpdated = "phrase_level_redaction_mode_updated" // metadata: JSON {mode: scramble|permanent, source}
         case phraseLevelRedactionRulesUpdated = "phrase_level_redaction_rules_updated"
         case phraseLevelRedactionReveal = "phrase_level_redaction_reveal"
+        case phraseLevelRedactionSettingsReveal = "phrase_level_redaction_settings_reveal"  // metadata: JSON {outcome, phraseCount?, error?, surface}
         case phraseLevelRedactionQueuedHover = "phrase_level_redaction_queued_hover"  // metadata: JSON {nodeID, frameID, processingStatus}
         case privateWindowRedactionToggle = "private_window_redaction_toggle"
         case systemMonitorSettingsOpened = "system_monitor_settings_opened"

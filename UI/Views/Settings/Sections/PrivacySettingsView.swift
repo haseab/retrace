@@ -53,6 +53,7 @@ extension SettingsView {
         VStack(alignment: .leading, spacing: 20) {
             appLevelRedactionCard
                 .zIndex(excludedAppsPopoverShown ? 50 : 0)
+            databaseEncryptionCard
             windowLevelRedactionCard
             phraseLevelRedactionCard
             quickDeleteCard

@@ -1657,6 +1657,7 @@ public struct PingDotView: View {
 // MARK: - Notifications
 
 extension Notification.Name {
+    public static let openSettingsDatabaseEncryption = Notification.Name("openSettingsDatabaseEncryption")
     /// Posted when the font style preference changes
     public static let fontStyleDidChange = Notification.Name("fontStyleDidChange")
     /// Posted when user-defined tag colors are updated

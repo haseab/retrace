@@ -70,7 +70,7 @@ extension SettingsView {
                     .font(.retraceMediumNumber)
                     .foregroundColor(.retracePrimary)
 
-                Text("Stored in Keychain on this Mac")
+                Text("Stored with iCloud Keychain synchronization enabled")
                     .font(.retraceCaption)
                     .foregroundColor(.retraceSecondary)
                     .multilineTextAlignment(.center)
@@ -107,7 +107,7 @@ extension SettingsView {
                     .font(.retraceMediumNumber)
                     .foregroundColor(.retracePrimary)
 
-                Text("This is the only recovery path if the Keychain copy on this Mac is lost.")
+                Text("Keep this backup separate from your library. iCloud Keychain being enabled does not confirm that your key has reached another device.")
                     .font(.retraceCaption)
                     .foregroundColor(.retraceSecondary)
             }
@@ -115,7 +115,7 @@ extension SettingsView {
             alertBanner(
                 icon: "exclamationmark.triangle.fill",
                 title: "Store this offline and keep it private",
-                message: "Anyone with this phrase can recover your protected data. If you lose both this phrase and the Keychain entry on this Mac, that data is gone."
+                message: "Anyone with this phrase can recover your encrypted database. Retrace cannot recover a lost key or reset a forgotten phrase. If every usable Keychain copy and this backup are lost, the encrypted data cannot be recovered."
             )
 
             VStack(alignment: .leading, spacing: 10) {
@@ -311,8 +311,8 @@ extension SettingsView {
                         ? "Master key recovered; pending redaction rewrites will resume"
                         : "Master key recovered; keyword redaction enabled"
                 )
-            case .createdFreshKey(let recoveryPhrase, let abandonedRewriteCount):
-                applyProtectedFeatureActivation(feature, showToast: false)
+            case .createdFreshKey(let recoveryPhrase, _, let abandonedRewriteCount):
+                if feature != .databaseEncryption { applyProtectedFeatureActivation(feature, showToast: false) }
                 showSettingsToast(
                     abandonedRewriteCount > 0
                         ? "Master key created; old pending rewrites were marked failed"
@@ -320,7 +320,8 @@ extension SettingsView {
                 )
                 masterKeySetupSession = MasterKeySetupSession(
                     feature: feature,
-                    recoveryPhrase: recoveryPhrase
+                    recoveryPhrase: recoveryPhrase,
+                    continuesWithDatabaseEncryption: feature == .databaseEncryption
                 )
             }
         }
@@ -330,13 +331,16 @@ extension SettingsView {
         guard !isCreatingMasterKey else { return }
         isCreatingMasterKey = true
 
+        Task { @MainActor in
         do {
-            let result = try MasterKeyManager.createMasterKeyIfNeeded(defaults: settingsStore)
-            hasMasterKeyInKeychain = MasterKeyManager.hasMasterKey()
+            let result = try await MasterKeyManager.createMasterKeyIfNeededAsync(defaults: settingsStore)
+            hasMasterKeyInKeychain = await MasterKeyManager.hasMasterKeyAsync()
             pendingMasterKeyFeature = nil
             isCreatingMasterKey = false
 
-            applyProtectedFeatureActivation(feature)
+            if feature != .databaseEncryption || !result.created {
+                applyProtectedFeatureActivation(feature)
+            }
             if feature == .phraseLevelRedaction, hasMasterKeyInKeychain {
                 Task {
                     if !result.created {
@@ -348,7 +352,8 @@ extension SettingsView {
             if result.created, let recoveryPhrase = result.recoveryPhrase {
                 masterKeySetupSession = MasterKeySetupSession(
                     feature: feature,
-                    recoveryPhrase: recoveryPhrase
+                    recoveryPhrase: recoveryPhrase,
+                    continuesWithDatabaseEncryption: feature == .databaseEncryption
                 )
                 recordMasterKeyMetric(action: "created", source: feature.metricSource)
             } else {
@@ -368,12 +373,17 @@ extension SettingsView {
                 metadata: ["error": error.localizedDescription]
             )
         }
+        }
     }
 
     func applyProtectedFeatureActivation(
         _ feature: MasterKeyProtectedFeature,
         showToast: Bool = true
     ) {
+        if feature == .databaseEncryption {
+            openDatabaseMigrationWizard(kind: .encrypt)
+            return
+        }
         phraseLevelRedactionEnabled = true
         settingsStore.set(true, forKey: phraseLevelRedactionEnabledDefaultsKey)
         if showToast {
@@ -393,12 +403,20 @@ extension SettingsView {
 
     func dismissMasterKeySetup() {
         guard let session = masterKeySetupSession else { return }
-        MasterKeyManager.noteRecoveryPhraseShown(defaults: settingsStore)
+        do {
+            try MasterKeyManager.acknowledgeRecoveryBackup(fromRecoveryPhrase: session.recoveryPhrase, defaults: settingsStore)
+        } catch {
+            showSettingsToast("Couldn't verify this recovery phrase. Keep the original key and try again.", isError: true)
+            return
+        }
         recordMasterKeyMetric(
             action: "recovery_acknowledged",
             source: session.feature.metricSource
         )
         masterKeySetupSession = nil
+        if session.continuesWithDatabaseEncryption {
+            openDatabaseMigrationWizard(kind: .encrypt, skipMasterKeyCheck: true)
+        }
     }
 
     func copyMasterKeyRecoveryPhrase(_ recoveryPhrase: String) {
@@ -413,29 +431,32 @@ extension SettingsView {
     }
 
     func saveMasterKeyRecoveryPhrase(_ recoveryPhrase: String) {
-        switch MasterKeyPromptUI.saveRecoveryPhraseDocument(recoveryPhrase) {
-        case .saved:
-            Task { @MainActor in
-                showSettingsToast("Recovery phrase saved")
+        Task { @MainActor in
+            switch await MasterKeyPromptUI.saveRecoveryPhraseDocument(recoveryPhrase) {
+            case .saved:
+                Task { @MainActor in
+                    showSettingsToast("Recovery phrase saved")
+                }
+                if let session = masterKeySetupSession {
+                    recordMasterKeyMetric(action: "recovery_downloaded", source: session.feature.metricSource)
+                }
+            case .failed:
+                Task { @MainActor in
+                    showSettingsToast("Couldn't save the recovery phrase", isError: true)
+                }
+                if let session = masterKeySetupSession {
+                    recordMasterKeyMetric(
+                        action: "recovery_download_failed",
+                        source: session.feature.metricSource,
+                        metadata: ["error": "save_failed"]
+                    )
+                }
+            case .cancelled:
+                break
             }
-            if let session = masterKeySetupSession {
-                recordMasterKeyMetric(action: "recovery_downloaded", source: session.feature.metricSource)
-            }
-        case .failed:
-            Task { @MainActor in
-                showSettingsToast("Couldn't save the recovery phrase", isError: true)
-            }
-            if let session = masterKeySetupSession {
-                recordMasterKeyMetric(
-                    action: "recovery_download_failed",
-                    source: session.feature.metricSource,
-                    metadata: ["error": "save_failed"]
-                )
-            }
-        case .cancelled:
-            break
         }
     }
+
 
     func recordMasterKeyMetric(
         action: String,

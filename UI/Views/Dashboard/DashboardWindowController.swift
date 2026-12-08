@@ -358,6 +358,7 @@ struct DashboardContentView: View {
     @State private var currentSettingsTabTitle = SettingsTab.general.rawValue
     @State private var showFeedbackSheet = false
     @State private var showOnboarding: Bool? = nil
+    @State private var initialDatabaseEncryptionRequestID: UUID?
     @State private var initialSettingsTab: SettingsTab? = nil
     @State private var initialSettingsScrollTargetID: String? = nil
     @State private var hasLoadedDashboard = false
@@ -464,6 +465,13 @@ struct DashboardContentView: View {
             // General tab contains Appearance settings - it's the default tab
             updateDashboardWindowTitle()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .openSettingsDatabaseEncryption)) { _ in
+            initialSettingsTab = .privacy
+            initialSettingsScrollTargetID = SettingsView.databaseEncryptionTargetID
+            initialDatabaseEncryptionRequestID = UUID()
+            selectedView = .settings
+            DashboardWindowController.shared.show()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .openSettingsPower)) { _ in
             initialSettingsTab = .power
             initialSettingsScrollTargetID = nil
@@ -563,6 +571,9 @@ struct DashboardContentView: View {
 
     @ViewBuilder
     private var selectedContent: some View {
+        if coordinator.migrationStatusHolder.status.isActive {
+            SystemMonitorView(coordinator: coordinator)
+        } else {
         switch selectedView {
         case .dashboard:
             DashboardView(
@@ -577,7 +588,8 @@ struct DashboardContentView: View {
         case .settings:
             SettingsView(
                 initialTab: initialSettingsTab,
-                initialScrollTargetID: initialSettingsScrollTargetID
+                initialScrollTargetID: initialSettingsScrollTargetID,
+                initialDatabaseEncryptionRequestID: initialDatabaseEncryptionRequestID
             )
             .environmentObject(coordinatorWrapper)
             .onDisappear {
@@ -593,6 +605,7 @@ struct DashboardContentView: View {
         case .monitor:
             SystemMonitorView(coordinator: coordinator, smarterSearchFocusRequest: smarterSearchFocusRequest)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
         }
     }
 

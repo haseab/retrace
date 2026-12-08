@@ -413,6 +413,7 @@ public actor StorageManager: StorageProtocol {
     private static let discardableQuarantinedWALRetentionInterval: TimeInterval = 7 * 24 * 60 * 60
     private var config: StorageConfig?
     private var storageRootURL: URL
+    private var appSupportRootURL: URL
     private let directoryManager: DirectoryManager
     private var encoderConfig: VideoEncoderConfig
     private let walRootURL: URL
@@ -444,9 +445,16 @@ public actor StorageManager: StorageProtocol {
     private struct GeneratorCacheEntry {
         let generator: AVAssetImageGenerator
         let symlinkURL: URL?  // Keep symlink alive while generator is cached
+        let retainedResourceLoaderDelegate: AnyObject?
         var lastAccessTime: Date
         var estimatedGeneratorBytes: Int64
         var estimatedDecoderHeapBytes: Int64
+    }
+
+    private struct FrameExtractionAssetContext {
+        let asset: AVAsset
+        let symlinkURL: URL?
+        let retainedResourceLoaderDelegate: AnyObject?
     }
 
     /// Cache for segment file paths, keyed by segment ID
@@ -455,11 +463,16 @@ public actor StorageManager: StorageProtocol {
 
     public init(
         storageRoot: URL = URL(fileURLWithPath: StorageConfig.default.expandedStorageRootPath, isDirectory: true),
+        appSupportRoot: URL? = nil,
         encoderConfig: VideoEncoderConfig = .default,
         crashReportDirectory: String = EmergencyDiagnostics.crashReportDirectory
     ) {
         self.storageRootURL = storageRoot
-        self.directoryManager = DirectoryManager(storageRoot: storageRoot)
+        self.appSupportRootURL = appSupportRoot ?? storageRoot
+        self.directoryManager = DirectoryManager(
+            storageRoot: storageRoot,
+            appSupportRoot: appSupportRoot ?? storageRoot
+        )
         self.encoderConfig = encoderConfig
         self.crashReportDirectory = crashReportDirectory
 
@@ -501,7 +514,7 @@ public actor StorageManager: StorageProtocol {
         self.config = config
         let rootPath = config.expandedStorageRootPath
         storageRootURL = URL(fileURLWithPath: rootPath, isDirectory: true)
-        await directoryManager.updateRoot(storageRootURL)
+        await directoryManager.updateRoots(storageRoot: storageRootURL, appSupportRoot: appSupportRootURL)
         try await directoryManager.ensureBaseDirectories()
 
         // Initialize WAL
@@ -617,10 +630,14 @@ public actor StorageManager: StorageProtocol {
             throw StorageError.fileNotFound(path: videoURL.path)
         }
 
+        let isEncryptedBundle = isEncryptedFragmentBundleDirectory(at: videoURL)
+
         // Check if file is empty
-        let fileSize = (try? FileManager.default.attributesOfItem(atPath: videoURL.path)[.size] as? Int64) ?? 0
-        if fileSize == 0 {
-            throw StorageError.fileReadFailed(path: videoURL.path, underlying: "Video file is empty (still being written)")
+        if !isEncryptedBundle {
+            let fileSize = (try? FileManager.default.attributesOfItem(atPath: videoURL.path)[.size] as? Int64) ?? 0
+            if fileSize == 0 {
+                throw StorageError.fileReadFailed(path: videoURL.path, underlying: "Video file is empty (still being written)")
+            }
         }
 
         // Calculate CMTime from frame index
@@ -665,33 +682,20 @@ public actor StorageManager: StorageProtocol {
                     publishVideoDecodingMemory(reason: "storage.video_decoding.cache")
                 }
 
-                // Handle extensionless files by creating symlink
-                let assetURL: URL
-                if videoURL.pathExtension.lowercased() == "mp4" {
-                    assetURL = videoURL
-                } else {
-                    let tempPath = FileManager.default.temporaryDirectory
-                        .appendingPathComponent(UUID().uuidString + ".mp4")
-                    symlinkURL = tempPath
-
-                    try FileManager.default.createSymbolicLink(
-                        at: tempPath,
-                        withDestinationURL: videoURL
-                    )
-                    assetURL = tempPath
-                }
+                let assetContext = try makeFrameExtractionAssetContext(for: videoURL)
+                symlinkURL = assetContext.symlinkURL
 
                 // Create and configure the generator
-                let asset = AVAsset(url: assetURL)
-                let generator = AVAssetImageGenerator(asset: asset)
+                let generator = AVAssetImageGenerator(asset: assetContext.asset)
                 generator.appliesPreferredTrackTransform = true
-                generator.requestedTimeToleranceAfter = .zero
-                generator.requestedTimeToleranceBefore = .zero
+                generator.requestedTimeToleranceAfter = CMTime.zero
+                generator.requestedTimeToleranceBefore = CMTime.zero
 
                 // Cache the generator
                 generatorCache[cacheKey] = GeneratorCacheEntry(
                     generator: generator,
                     symlinkURL: symlinkURL,
+                    retainedResourceLoaderDelegate: assetContext.retainedResourceLoaderDelegate,
                     lastAccessTime: Date(),
                     estimatedGeneratorBytes: 0,
                     estimatedDecoderHeapBytes: 0
@@ -778,6 +782,58 @@ public actor StorageManager: StorageProtocol {
 
         // Should never reach here, but just in case
         throw StorageError.fileReadFailed(path: videoURL.path, underlying: "Frame extraction failed after retries")
+    }
+
+    private func isEncryptedFragmentBundleDirectory(at videoURL: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: videoURL.path, isDirectory: &isDirectory) else {
+            return false
+        }
+        return isDirectory.boolValue
+    }
+
+    private func makeFrameExtractionAssetContext(for videoURL: URL) throws -> FrameExtractionAssetContext {
+        if isEncryptedFragmentBundleDirectory(at: videoURL) {
+            throw StorageError.fileReadFailed(
+                path: videoURL.path,
+                underlying: "Encrypted fragment bundle frame extraction is not implemented"
+            )
+        }
+
+        let assetOptions: [String: Any] = [
+            AVURLAssetPreferPreciseDurationAndTimingKey: true
+        ]
+
+        if videoURL.pathExtension.lowercased() == "mp4" {
+            return FrameExtractionAssetContext(
+                asset: AVURLAsset(url: videoURL, options: assetOptions),
+                symlinkURL: nil,
+                retainedResourceLoaderDelegate: nil
+            )
+        }
+
+        let tempDirectory = appSupportRootURL.appendingPathComponent("temp", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+        } catch {
+            throw StorageError.directoryCreationFailed(path: tempDirectory.path)
+        }
+
+        let symlinkURL = tempDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
+        do {
+            try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: videoURL)
+        } catch {
+            throw StorageError.fileWriteFailed(
+                path: symlinkURL.path,
+                underlying: "Failed to create frame extraction symlink: \(error.localizedDescription)"
+            )
+        }
+
+        return FrameExtractionAssetContext(
+            asset: AVURLAsset(url: symlinkURL, options: assetOptions),
+            symlinkURL: symlinkURL,
+            retainedResourceLoaderDelegate: nil
+        )
     }
 
     /// Evict oldest generators when cache is full

@@ -1340,6 +1340,16 @@ public class TimelineWindowController: NSObject {
         moveWindowToMouseScreen()
     }
 
+    private func routeToSystemMonitorIfDatabaseMigrationActive() -> Bool {
+        guard coordinator?.migrationStatusHolder.status.isActive == true else {
+            return false
+        }
+
+        DashboardWindowController.shared.show()
+        NotificationCenter.default.post(name: .openSystemMonitor, object: nil)
+        return true
+    }
+
     @objc private func handleApplicationDidHide(_ notification: Notification) {
         guard isVisible else { return }
         synchronizeHiddenStateAfterExternalDismissal(reason: "applicationDidHide")
@@ -1369,6 +1379,9 @@ public class TimelineWindowController: NSObject {
 
 	    /// Show the timeline overlay on the current screen
     public func show() {
+        if routeToSystemMonitorIfDatabaseMigrationActive() {
+            return
+        }
         // A newer explicit timeline command supersedes a pending Dock reveal.
         let revealScheduler = DashboardRevealScheduler.shared
         revealScheduler.cancelPendingReveal()
@@ -2082,6 +2095,9 @@ public class TimelineWindowController: NSObject {
             presentationState: presentationState,
             isActuallyVisible: actualVisible
         )
+        if routeToSystemMonitorIfDatabaseMigrationActive() {
+            return
+        }
         if action == .hide {
             hide()
         } else {
@@ -2098,6 +2114,9 @@ public class TimelineWindowController: NSObject {
 
     /// Show the timeline and navigate to a specific date
     public func showAndNavigate(to date: Date) {
+        if routeToSystemMonitorIfDatabaseMigrationActive() {
+            return
+        }
         show()
 
         // Navigate after a brief delay to allow the view to initialize
@@ -2123,6 +2142,7 @@ public class TimelineWindowController: NSObject {
 
     /// Show timeline and apply deeplink search state.
     public func showSearch(state: CLIDeeplinkSearchState, source: String = "unknown") {
+        if routeToSystemMonitorIfDatabaseMigrationActive() { return }
         deeplinkSearchInvocationCounter += 1
         let invocationID = deeplinkSearchInvocationCounter
         Log.info(
@@ -2404,6 +2424,9 @@ public class TimelineWindowController: NSObject {
     ///   - endDate: Optional end date for filtering (e.g., now)
     ///   - clickStartTime: Optional start time from when the tab was clicked (for end-to-end timing)
     public func showWithFilter(bundleID: String, windowName: String?, browserUrl: String? = nil, startDate: Date? = nil, endDate: Date? = nil, clickStartTime: CFAbsoluteTime? = nil) {
+        if routeToSystemMonitorIfDatabaseMigrationActive() {
+            return
+        }
         let startTime = clickStartTime ?? CFAbsoluteTimeGetCurrent()
 
         // Build the filter criteria upfront

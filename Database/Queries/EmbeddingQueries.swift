@@ -681,7 +681,7 @@ extension DatabaseManager: EmbeddingStoreProtocol {
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         sqlite3_bind_text(statement, 1, SemanticSearchSettings.modelIdentifier(for: .text), -1, transient)
         sqlite3_bind_text(statement, 2, SemanticSearchSettings.modelIdentifier(for: .image), -1, transient)
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let cutoff = (defaults.object(forKey: SmarterSearchSettings.historyCutoffKey) as? Date) ?? Date.distantFuture
         sqlite3_bind_double(statement, 3, cutoff.timeIntervalSince1970 * 1000)
         guard sqlite3_step(statement) == SQLITE_ROW else {

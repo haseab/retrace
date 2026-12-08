@@ -2,6 +2,8 @@
 """Sign or verify the stable Retrace Dev identity without changing permissions."""
 
 import argparse
+import os
+from keychain_signing import sign_bundle, verify_bundle_entitlements
 import plistlib
 import subprocess
 from pathlib import Path
@@ -27,6 +29,7 @@ def verify(app: Path) -> None:
         raise ValueError("Dev code-signing identifier must be " + DEV_IDENTIFIER)
     if fields.get("Signature") == "adhoc" or not fields.get("TeamIdentifier"):
         raise ValueError("Dev updates require an explicit certificate, not ad-hoc signing")
+    verify_bundle_entitlements(app, DEV_IDENTIFIER, fields["TeamIdentifier"])
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
 
 
@@ -39,6 +42,7 @@ def main() -> None:
     sign = commands.add_parser("sign", help="Sign with the pinned Dev identifier")
     sign.add_argument("app", type=Path)
     sign.add_argument("--identity", required=True, help="Existing verified signing certificate")
+    sign.add_argument("--profile", type=Path, default=os.environ.get("RETRACE_DEV_PROVISIONING_PROFILE"), help="Matching macOS development provisioning profile")
     args = parser.parse_args()
     if args.command == "identifier":
         print(DEV_IDENTIFIER)
@@ -47,12 +51,10 @@ def main() -> None:
         info = plistlib.loads((args.app / "Contents/Info.plist").read_bytes())
         if info.get("CFBundleIdentifier") != DEV_IDENTIFIER or args.identity == "-":
             parser.error("Expected the pinned Dev bundle and a certificate identity")
-        subprocess.run(
-            ["codesign", "--force", "--deep", "--sign", args.identity,
-             "--identifier", DEV_IDENTIFIER, "--entitlements",
-             str(Path(__file__).resolve().parents[1] / "UI/Retrace.entitlements"),
-             str(args.app)], check=True
-        )
+        if not args.profile:
+            parser.error("A macOS provisioning profile is required for iCloud Keychain. Set RETRACE_DEV_PROVISIONING_PROFILE or --profile.")
+        sign_bundle(args.app, args.profile, args.identity, DEV_IDENTIFIER,
+                    Path(__file__).resolve().parents[1] / "UI/Retrace.entitlements")
     verify(args.app)
     print("Verified Retrace Dev identity: " + DEV_IDENTIFIER)
 

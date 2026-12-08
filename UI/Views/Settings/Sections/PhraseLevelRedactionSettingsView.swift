@@ -1,4 +1,5 @@
 import SwiftUI
+import LocalAuthentication
 import Shared
 import AppKit
 import App
@@ -12,7 +13,12 @@ import Carbon
 import UniformTypeIdentifiers
 
 extension SettingsView {
+    var phraseListIsProtected: Bool {
+        MasterKeyManager.isProtectedPhraseLevelRedactionPayload(phraseLevelRedactionPhrasesRaw)
+    }
+
     var phraseLevelRedactionPhrases: [String] {
+        if phraseListIsProtected { return revealedPhraseLevelRedactionPhrases ?? [] }
         if let data = phraseLevelRedactionPhrasesRaw.data(using: .utf8),
            let decoded = try? JSONDecoder().decode([String].self, from: data) {
             return normalizePhraseLevelRedactionPhrases(decoded)
@@ -65,6 +71,11 @@ extension SettingsView {
                     )
 
                     if phraseLevelRedactionEnabled {
+                        if phraseListIsProtected && revealedPhraseLevelRedactionPhrases == nil {
+                            Button(isUnlockingPhraseLevelRedactionPhrases ? "Unlocking..." : "Unlock Keywords") {
+                                Task { await unlockProtectedKeywords() }
+                            }.disabled(isUnlockingPhraseLevelRedactionPhrases)
+                        } else {
                         Divider()
                             .background(Color.white.opacity(0.08))
 
@@ -142,10 +153,12 @@ extension SettingsView {
                                 }
                             }
                         }
+                        }
                     }
                 }
             }
         }
+        .onDisappear { revealedPhraseLevelRedactionPhrases = nil }
     }
 
     func setPhraseLevelRedactionMode(_ rawValue: String) {
@@ -180,17 +193,50 @@ extension SettingsView {
     }
 
     func persistPhraseLevelRedactionPhrases(_ phrases: [String], action: String) {
+        guard !phraseListIsProtected || revealedPhraseLevelRedactionPhrases != nil else { return }
         let normalized = normalizePhraseLevelRedactionPhrases(phrases)
-        if let data = try? JSONEncoder().encode(normalized),
-           let encoded = String(data: data, encoding: .utf8) {
-            phraseLevelRedactionPhrasesRaw = encoded
-            Task { @MainActor in
+        let previous = revealedPhraseLevelRedactionPhrases
+        let protect = hasMasterKeyInKeychain
+        let revision = UUID()
+        phraseSettingsSaveRevision = revision
+        revealedPhraseLevelRedactionPhrases = normalized
+        Task { @MainActor in
+            do {
+                let encoded = try await Task.detached(priority: .utility) {
+                    if protect { return try MasterKeyManager.protectPhraseLevelRedactionPhrases(normalized) }
+                    return String(decoding: try JSONEncoder().encode(normalized), as: UTF8.self)
+                }.value
+                guard phraseSettingsSaveRevision == revision else { return }
+                phraseLevelRedactionPhrasesRaw = encoded
                 showSettingsToast("Keyword redaction rules updated")
+                recordPhraseLevelRedactionRulesMetric(action: action, phraseCount: normalized.count)
+            } catch {
+                guard phraseSettingsSaveRevision == revision else { return }
+                revealedPhraseLevelRedactionPhrases = previous
+                showSettingsToast("Couldn't update protected keywords", isError: true)
             }
-            recordPhraseLevelRedactionRulesMetric(action: action, phraseCount: normalized.count)
-            return
         }
-        phraseLevelRedactionPhrasesRaw = "[]"
+    }
+
+    func unlockProtectedKeywords() async {
+        guard !isUnlockingPhraseLevelRedactionPhrases else { return }
+        isUnlockingPhraseLevelRedactionPhrases = true
+        defer { isUnlockingPhraseLevelRedactionPhrases = false }
+        let raw = phraseLevelRedactionPhrasesRaw
+        do {
+            let context = LAContext()
+            let allowed = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Reveal protected redaction keywords")
+            guard allowed else { return }
+            let phrases = try await Task.detached(priority: .utility) {
+                try MasterKeyManager.unprotectPhraseLevelRedactionPhrases(raw)
+            }.value
+            guard raw == phraseLevelRedactionPhrasesRaw else { return }
+            revealedPhraseLevelRedactionPhrases = phrases
+            try? await coordinatorWrapper.coordinator.recordMetricEvent(metricType: .masterKeyFlow, metadata: "action=keywords_revealed;source=settings")
+        } catch {
+            showSettingsToast("Couldn't reveal protected keywords", isError: true)
+            try? await coordinatorWrapper.coordinator.recordMetricEvent(metricType: .masterKeyFlow, metadata: "action=keywords_reveal_failed;source=settings")
+        }
     }
 
     func addPhraseLevelRedactionPhrase() {
