@@ -107,7 +107,7 @@ extension SettingsView {
                     .font(.retraceMediumNumber)
                     .foregroundColor(.retracePrimary)
 
-                Text("Keep this backup in case your Keychain copy is unavailable.")
+                Text("Keep this backup separate from your library. iCloud Keychain being enabled does not confirm that your key has reached another device.")
                     .font(.retraceCaption)
                     .foregroundColor(.retraceSecondary)
             }
@@ -115,7 +115,7 @@ extension SettingsView {
             alertBanner(
                 icon: "exclamationmark.triangle.fill",
                 title: "Store this offline and keep it private",
-                message: "Anyone with this phrase can recover your protected data. If you lose both this phrase and the Keychain entry on this Mac, that data is gone."
+                message: "Anyone with this phrase can recover your encrypted database. Retrace cannot recover a lost key or reset a forgotten phrase. If every usable Keychain copy and this backup are lost, the encrypted data cannot be recovered."
             )
 
             VStack(alignment: .leading, spacing: 10) {
@@ -381,7 +381,7 @@ extension SettingsView {
         showToast: Bool = true
     ) {
         if feature == .databaseEncryption {
-            openDatabaseMigrationWizard(kind: .encrypt, skipMasterKeyCheck: true)
+            openDatabaseMigrationWizard(kind: .encrypt)
             return
         }
         phraseLevelRedactionEnabled = true
@@ -403,7 +403,12 @@ extension SettingsView {
 
     func dismissMasterKeySetup() {
         guard let session = masterKeySetupSession else { return }
-        MasterKeyManager.noteRecoveryPhraseShown(defaults: settingsStore)
+        do {
+            try MasterKeyManager.acknowledgeRecoveryBackup(fromRecoveryPhrase: session.recoveryPhrase, defaults: settingsStore)
+        } catch {
+            showSettingsToast("Couldn't verify this recovery phrase. Keep the original key and try again.", isError: true)
+            return
+        }
         recordMasterKeyMetric(
             action: "recovery_acknowledged",
             source: session.feature.metricSource
@@ -426,29 +431,32 @@ extension SettingsView {
     }
 
     func saveMasterKeyRecoveryPhrase(_ recoveryPhrase: String) {
-        switch MasterKeyPromptUI.saveRecoveryPhraseDocument(recoveryPhrase) {
-        case .saved:
-            Task { @MainActor in
-                showSettingsToast("Recovery phrase saved")
+        Task { @MainActor in
+            switch await MasterKeyPromptUI.saveRecoveryPhraseDocument(recoveryPhrase) {
+            case .saved:
+                Task { @MainActor in
+                    showSettingsToast("Recovery phrase saved")
+                }
+                if let session = masterKeySetupSession {
+                    recordMasterKeyMetric(action: "recovery_downloaded", source: session.feature.metricSource)
+                }
+            case .failed:
+                Task { @MainActor in
+                    showSettingsToast("Couldn't save the recovery phrase", isError: true)
+                }
+                if let session = masterKeySetupSession {
+                    recordMasterKeyMetric(
+                        action: "recovery_download_failed",
+                        source: session.feature.metricSource,
+                        metadata: ["error": "save_failed"]
+                    )
+                }
+            case .cancelled:
+                break
             }
-            if let session = masterKeySetupSession {
-                recordMasterKeyMetric(action: "recovery_downloaded", source: session.feature.metricSource)
-            }
-        case .failed:
-            Task { @MainActor in
-                showSettingsToast("Couldn't save the recovery phrase", isError: true)
-            }
-            if let session = masterKeySetupSession {
-                recordMasterKeyMetric(
-                    action: "recovery_download_failed",
-                    source: session.feature.metricSource,
-                    metadata: ["error": "save_failed"]
-                )
-            }
-        case .cancelled:
-            break
         }
     }
+
 
     func recordMasterKeyMetric(
         action: String,

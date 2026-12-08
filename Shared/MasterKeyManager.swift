@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import LocalAuthentication
 import Security
+import Darwin
 
 public enum MasterKeyStoragePolicy: String, Codable, CaseIterable, Sendable {
     // Retained only to decode legacy preferences; new writes always synchronize.
@@ -66,6 +67,8 @@ public enum MasterKeyManagerError: LocalizedError, Sendable, CustomStringConvert
     case trustedApplicationCreateFailed(OSStatus)
     case accessCreateFailed(OSStatus)
     case conflictingICloudKey
+    case recoveryDocumentTooLarge
+    case conflictingRecoveryKey
 
     public var description: String { errorDescription ?? "Master key operation failed" }
     public var debugDescription: String { description }
@@ -94,6 +97,10 @@ public enum MasterKeyManagerError: LocalizedError, Sendable, CustomStringConvert
             return "Failed to delete the master key from Keychain (status: \(status))."
         case .trustedApplicationCreateFailed(let status):
             return "Failed to create a trusted application entry for the master key (status: \(status))."
+        case .recoveryDocumentTooLarge:
+            return "The recovery document is too large. Select the small TXT recovery export or paste only the recovery phrase."
+        case .conflictingRecoveryKey:
+            return "This recovery phrase belongs to a different master key. Your existing key was not replaced. Open the matching library or recover its original key."
         case .conflictingICloudKey:
             return "The iCloud and local Retrace master keys differ. Neither key was replaced. Recover the key for this library before continuing."
         case .accessCreateFailed(let status):
@@ -109,6 +116,7 @@ public enum MasterKeyManager {
     public static let keychainAccount = "master-key"
     public static let createdAtDefaultsKey = "masterKeyCreatedAtMs"
     public static let lastShownRecoveryDefaultsKey = "masterKeyRecoveryShownAtMs"
+    public static let recoveryBackupFingerprintDefaultsKey = "masterKeyRecoveryBackupFingerprint"
     public static let storagePolicyDefaultsKey = "masterKeyStoragePolicy"
 
     private static let keyByteCount = 32
@@ -473,6 +481,7 @@ public enum MasterKeyManager {
     }
 
     public static func recoveryPhrase(fromRecoveryText text: String) throws -> String {
+        guard text.utf8.count <= 65_536 else { throw MasterKeyManagerError.recoveryDocumentTooLarge }
         let directWords = text
             .lowercased()
             .split(whereSeparator: \.isWhitespace)
@@ -511,32 +520,38 @@ public enum MasterKeyManager {
         storagePolicy: MasterKeyStoragePolicy? = nil,
         keychainAccount: String = keychainAccount
     ) throws -> Bool {
+        try restoreMasterKey(fromRecoveryPhrase: phrase, defaults: defaults, keychainAccount: keychainAccount,
+                             copyMatching: SecItemCopyMatching, addItem: SecItemAdd)
+    }
+
+    @discardableResult
+    static func restoreMasterKey(
+        fromRecoveryPhrase phrase: String,
+        defaults: UserDefaults? = nil,
+        keychainAccount: String,
+        copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus,
+        addItem: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus
+    ) throws -> Bool {
+        let keyData = try keyData(fromRecoveryPhrase: phrase)
         do {
-            _ = try loadMasterKey(account: keychainAccount)
+            let existing = try loadMasterKey(account: keychainAccount, copyMatching: copyMatching, addItem: addItem)
+            guard existing == keyData else { throw MasterKeyManagerError.conflictingRecoveryKey }
             return false
         } catch MasterKeyManagerError.keychainLoadFailed(let status) where status == errSecItemNotFound {
-            // Keep an inaccessible existing key intact; restore only if missing.
+            // Only confirmed absence permits recovery; an inaccessible key stays intact.
         }
-
-        let keyData = try keyData(fromRecoveryPhrase: phrase)
-        let defaults = resolvedDefaults(defaults)
-        let resolvedStoragePolicy = MasterKeyStoragePolicy.iCloudKeychain
-        let created = try saveMasterKeyIfAbsent(
-            keyData,
-            service: keychainService,
-            account: keychainAccount,
-            storagePolicy: resolvedStoragePolicy
-        )
-        guard created else {
-            return false
-        }
-
+        let created = try saveMasterKeyIfAbsent(keyData, service: keychainService, account: keychainAccount,
+                                               storagePolicy: .iCloudKeychain, addItem: addItem)
+        // An iCloud arrival may win the race with insertion. Read back even after
+        // duplicate-item responses, and never cache unverified recovery material.
+        try verifyStoredMasterKey(expected: keyData, account: keychainAccount, copyMatching: copyMatching)
         if keychainAccount == self.keychainAccount {
-            defaults.set(Int64(Date().timeIntervalSince1970 * 1_000), forKey: createdAtDefaultsKey)
-            defaults.set(resolvedStoragePolicy.rawValue, forKey: storagePolicyDefaultsKey)
+            let defaults = resolvedDefaults(defaults)
+            if created { defaults.set(Int64(Date().timeIntervalSince1970 * 1_000), forKey: createdAtDefaultsKey) }
+            defaults.set(MasterKeyStoragePolicy.iCloudKeychain.rawValue, forKey: storagePolicyDefaultsKey)
             cacheMasterKey(keyData)
         }
-        return true
+        return created
     }
 
     @discardableResult
@@ -594,6 +609,56 @@ public enum MasterKeyManager {
         Recovery Phrase:
         \(recoveryPhrase)
         """
+    }
+
+    public static func hasAcknowledgedRecoveryBackup(for keyData: Data, defaults: UserDefaults? = nil) -> Bool {
+        guard keyData.count == keyByteCount else { return false }
+        return resolvedDefaults(defaults).string(forKey: recoveryBackupFingerprintDefaultsKey) == recoveryBackupFingerprint(keyData)
+    }
+
+    public static func acknowledgeRecoveryBackup(fromRecoveryPhrase phrase: String, defaults: UserDefaults? = nil) throws {
+        let keyData = try keyData(fromRecoveryPhrase: phrase)
+        resolvedDefaults(defaults).set(recoveryBackupFingerprint(keyData), forKey: recoveryBackupFingerprintDefaultsKey)
+        noteRecoveryPhraseShown(defaults: defaults)
+    }
+
+    private static func recoveryBackupFingerprint(_ keyData: Data) -> String {
+        Data(SHA256.hash(data: Data("retrace-recovery-ack-v1".utf8) + keyData)).hexEncodedString()
+    }
+
+    public static func readRecoveryDocument(at url: URL) throws -> String {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let data = try file.read(upToCount: 65_537) ?? Data()
+        guard data.count <= 65_536 else { throw MasterKeyManagerError.recoveryDocumentTooLarge }
+        guard let text = String(data: data, encoding: .utf8) else { throw CocoaError(.fileReadInapplicableStringEncoding) }
+        return text
+    }
+
+    /// Write the secret into an owner-only file before atomically publishing it.
+    /// Call from a background task; no intermediate world-readable phrase exists.
+    public static func writeRecoveryDocument(recoveryPhrase: String, to url: URL) throws {
+        _ = try keyData(fromRecoveryPhrase: recoveryPhrase)
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".retrace-recovery-" + UUID().uuidString + ".tmp")
+        let descriptor = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        defer { Darwin.close(descriptor); Darwin.unlink(temporary.path) }
+        let data = Data(recoveryDocumentText(recoveryPhrase: recoveryPhrase).utf8)
+        try data.withUnsafeBytes { bytes in
+            var written = 0
+            while written < bytes.count {
+                let count = Darwin.write(descriptor, bytes.baseAddress!.advanced(by: written), bytes.count - written)
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { throw CocoaError(.fileWriteUnknown) }
+                written += count
+            }
+        }
+        guard Darwin.fsync(descriptor) == 0,
+              Darwin.rename(temporary.path, url.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        let directory = Darwin.open(url.deletingLastPathComponent().path, O_RDONLY | O_CLOEXEC)
+        guard directory >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        defer { Darwin.close(directory) }
+        guard Darwin.fsync(directory) == 0 else { throw CocoaError(.fileWriteUnknown) }
     }
 
     public static func noteRecoveryPhraseShown(defaults: UserDefaults? = nil) {
@@ -661,6 +726,7 @@ public enum MasterKeyManager {
         defaults.removeObject(forKey: createdAtDefaultsKey)
         defaults.removeObject(forKey: lastShownRecoveryDefaultsKey)
         defaults.removeObject(forKey: storagePolicyDefaultsKey)
+        defaults.removeObject(forKey: recoveryBackupFingerprintDefaultsKey)
     }
 
     private static func protectedSettingsPayload(

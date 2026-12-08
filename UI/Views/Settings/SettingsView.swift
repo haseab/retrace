@@ -161,6 +161,9 @@ public struct SettingsView: View {
     @State var phraseLevelRedactionEnabled = SettingsDefaults.phraseLevelRedactionEnabled
     @State var phraseLevelRedactionToggleInitialized = false
     @State var hasMasterKeyInKeychain = false
+    @State var isPreparingEncryptionRecovery = false
+    @State var pendingDatabaseMigrationJob: DatabaseMigrationJob?
+    @State var databaseMigrationRecoveryReadError: String?
     @State var pendingMasterKeyFeature: MasterKeyProtectedFeature?
     @State var masterKeySetupSession: MasterKeySetupSession?
     @State var isCreatingMasterKey = false

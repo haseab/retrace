@@ -764,6 +764,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             configureNormalLaunchInfrastructure(with: wrapper)
 
+            if databaseEncryptionState == .encrypted {
+                try await ensureEncryptedLibraryRecoveryBackup(coordinator: wrapper.coordinator)
+            }
+
             let launchRequestedAutoStart = AppCoordinator.shouldAutoStartRecording()
             let shouldAllowLaunchAutoStart = await handleMissingMasterKeyRedactionIfNeeded(
                 coordinator: wrapper.coordinator,
@@ -964,7 +968,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                   let keyData = try? DatabaseManager.loadDatabaseKeyFromKeychain(account: pendingAccount, source: resolution.keyMaterialSource) else {
                 return false
             }
-            try DatabaseManager.saveDatabaseKeyToKeychain(keyData, account: AppPaths.keychainAccount)
+            try DatabaseManager.restoreLegacyDatabaseKey(keyData)
             Log.warning(
                 "[AppDelegate] Promoted pending migration key into the canonical keychain account during startup recovery",
                 category: .app
@@ -1594,6 +1598,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func ensureEncryptedLibraryRecoveryBackup(coordinator: AppCoordinator) async throws {
+        let resolution = try await Task.detached(priority: .utility) {
+            try DatabaseManager.resolveDatabaseConnection(at: AppPaths.databasePath, preferredEncrypted: true)
+        }.value
+        guard resolution.keyMaterialSource == .masterKeyDerived else { return }
+        let key = try await MasterKeyManager.loadMasterKeyAsync()
+        guard !MasterKeyManager.hasAcknowledgedRecoveryBackup(for: key, defaults: settingsStore) else { return }
+        await presentRecoveryPhraseSavePrompt(coordinator: coordinator,
+            recoveryPhrase: MasterKeyManager.recoveryPhrase(for: key), storagePolicy: .iCloudKeychain,
+            abandonedRewriteCount: 0)
+    }
+
     private func presentRecoveryPhraseSavePrompt(
         coordinator: AppCoordinator,
         recoveryPhrase: String,
@@ -1601,7 +1617,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         abandonedRewriteCount: Int
     ) async {
         let storageMessage = storagePolicy == .iCloudKeychain
-            ? "This master key is configured to sync with iCloud Keychain. Keep the recovery phrase anyway in case the sync copy is unavailable."
+            ? "iCloud Keychain synchronization is enabled, but Retrace cannot confirm that another device has received this key. Save this phrase separately from your library before recording. Retrace cannot reset a lost phrase or recover data after all usable key copies are lost."
             : "Anyone with this phrase can recover your protected data. If you lose both this phrase and the Keychain copy on this Mac, that data is gone."
         let abandonmentMessage: String
         if abandonedRewriteCount > 0 {
@@ -1629,7 +1645,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             switch alert.runModal() {
             case .alertFirstButtonReturn:
-                MasterKeyManager.noteRecoveryPhraseShown(defaults: settingsStore)
+                do {
+                    try MasterKeyManager.acknowledgeRecoveryBackup(fromRecoveryPhrase: recoveryPhrase, defaults: settingsStore)
+                } catch {
+                    MasterKeyPromptUI.showRecoveryErrorAlert("Couldn't verify the recovery phrase. Keep the original key and try again.")
+                    continue
+                }
                 await recordMasterKeyLaunchMetric(
                     coordinator: coordinator,
                     action: "startup_missing_key_recovery_acknowledged"
@@ -1643,7 +1664,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     action: "startup_missing_key_recovery_copied"
                 )
             default:
-                switch MasterKeyPromptUI.saveRecoveryPhraseDocument(recoveryPhrase) {
+                switch await MasterKeyPromptUI.saveRecoveryPhraseDocument(recoveryPhrase) {
                 case .saved:
                     await recordMasterKeyLaunchMetric(
                         coordinator: coordinator,
@@ -3361,6 +3382,7 @@ private struct StartupRecoveryKeyRestoreView: View {
     let onQuit: () -> Void
 
     @State private var recoveryPhraseText = ""
+    @State private var isRestoring = false
     @State private var recoveryError: String?
     @State private var storagePolicy: MasterKeyStoragePolicy = .iCloudKeychain
 
@@ -3397,10 +3419,14 @@ private struct StartupRecoveryKeyRestoreView: View {
                     let panel = NSOpenPanel()
                     panel.allowedContentTypes = [.plainText]
                     panel.allowsMultipleSelection = false
-                    if panel.runModal() == .OK,
-                       let url = panel.url,
-                       let contents = try? String(contentsOf: url) {
-                        recoveryPhraseText = contents
+                    if panel.runModal() == .OK, let url = panel.url {
+                        Task { @MainActor in
+                            do {
+                                recoveryPhraseText = try await Task.detached(priority: .userInitiated) {
+                                    try MasterKeyManager.readRecoveryDocument(at: url)
+                                }.value
+                            } catch { recoveryError = error.localizedDescription }
+                        }
                     }
                 }
 
@@ -3414,6 +3440,7 @@ private struct StartupRecoveryKeyRestoreView: View {
                     restoreKey()
                 }
                 .keyboardShortcut(.defaultAction)
+                .disabled(isRestoring)
             }
         }
         .padding(24)
@@ -3422,50 +3449,54 @@ private struct StartupRecoveryKeyRestoreView: View {
     }
 
     private func restoreKey() {
-        do {
-            guard DatabaseManager.databaseFileEncryptionState(at: AppPaths.databasePath).isEncrypted else {
-                throw DatabaseError.connectionFailed(
-                    underlying: "Key restore is only available for an encrypted database."
-                )
-            }
+        guard !isRestoring else { return }
+        isRestoring = true
+        let text = recoveryPhraseText
+        let policy = storagePolicy
+        Task { @MainActor in
+            defer { isRestoring = false }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    guard DatabaseManager.databaseFileEncryptionState(at: AppPaths.databasePath).isEncrypted else {
+                        throw DatabaseError.connectionFailed(
+                            underlying: "Key restore is only available for an encrypted database."
+                        )
+                    }
 
-            if let masterPhrase = try? MasterKeyManager.recoveryPhrase(fromRecoveryText: recoveryPhraseText) {
-                let masterKeyData = try MasterKeyManager.keyData(fromRecoveryPhrase: masterPhrase)
-                let databaseKeyData = MasterKeyManager.derivedKeyData(
-                    from: masterKeyData,
-                    purpose: .databaseEncryption
-                )
-                try DatabaseManager.verifyDatabaseAccess(
-                    at: AppPaths.databasePath,
-                    keyData: databaseKeyData
-                )
-                _ = try MasterKeyManager.restoreMasterKey(
-                    fromRecoveryPhrase: masterPhrase,
-                    defaults: UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard,
-                    storagePolicy: storagePolicy
-                )
+                    if let masterPhrase = try? MasterKeyManager.recoveryPhrase(fromRecoveryText: text) {
+                        let masterKeyData = try MasterKeyManager.keyData(fromRecoveryPhrase: masterPhrase)
+                        let databaseKeyData = MasterKeyManager.derivedKeyData(
+                            from: masterKeyData,
+                            purpose: .databaseEncryption
+                        )
+                        try DatabaseManager.verifyDatabaseAccess(
+                            at: AppPaths.databasePath,
+                            keyData: databaseKeyData
+                        )
+                        _ = try MasterKeyManager.restoreMasterKey(
+                            fromRecoveryPhrase: masterPhrase,
+                            defaults: UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard,
+                            storagePolicy: policy
+                        )
+                        return
+                    }
+
+                    let phrase = try DatabaseRecoveryPhrase.parse(text)
+                    try DatabaseManager.verifyDatabaseAccess(
+                        at: AppPaths.databasePath,
+                        keyData: phrase.derivedKeyData
+                    )
+                    try DatabaseManager.restoreLegacyDatabaseKey(phrase.derivedKeyData)
+                }.value
                 recoveryError = nil
                 onRestoreSuccess()
-                return
+            } catch {
+                recoveryError = error.localizedDescription
             }
-
-            let phrase = try DatabaseRecoveryPhrase.parse(recoveryPhraseText)
-            try DatabaseManager.verifyDatabaseAccess(
-                at: AppPaths.databasePath,
-                keyData: phrase.derivedKeyData
-            )
-            try DatabaseManager.saveDatabaseKeyToKeychain(
-                phrase.derivedKeyData,
-                account: AppPaths.keychainAccount,
-                storagePolicy: storagePolicy
-            )
-            recoveryError = nil
-            onRestoreSuccess()
-        } catch {
-            recoveryError = error.localizedDescription
         }
     }
 }
+
 
 // MARK: - URL Handling
 

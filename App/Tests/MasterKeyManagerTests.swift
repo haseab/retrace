@@ -1,11 +1,120 @@
 import XCTest
 @testable import Shared
+@testable import App
 import Security
 
 final class MasterKeyManagerTests: XCTestCase {
     override func tearDown() {
         super.tearDown()
         MasterKeyManager.resetCacheForTests()
+    }
+
+    func testRecordingGateRequiresAcknowledgedBackupForTheCurrentKey() async throws {
+        let name = "io.retrace.tests.recording-recovery." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("recording-recovery-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let coordinator = AppCoordinator(services: ServiceContainer(inMemory: true, storageConfig: StorageConfig(storageRootPath: root.path)), recordingDefaults: defaults)
+        let key = Data(repeating: 15, count: 32)
+        do { try await coordinator.requireAcknowledgedRecoveryBackup(for: key); XCTFail("Recording must be blocked before backup acknowledgement") } catch {}
+        try MasterKeyManager.acknowledgeRecoveryBackup(fromRecoveryPhrase: MasterKeyManager.recoveryPhrase(for: key), defaults: defaults)
+        try await coordinator.requireAcknowledgedRecoveryBackup(for: key)
+        do { try await coordinator.requireAcknowledgedRecoveryBackup(for: Data(repeating: 16, count: 32)); XCTFail("A different key needs its own recovery backup") } catch {}
+    }
+
+    func testRecoveryImportRejectsOversizedInputWithoutScanningIt() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("recovery-import-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("too-large.txt")
+        let text = String(repeating: "x", count: 65_537)
+        try Data(text.utf8).write(to: url)
+        XCTAssertThrowsError(try MasterKeyManager.readRecoveryDocument(at: url))
+        XCTAssertThrowsError(try MasterKeyManager.recoveryPhrase(fromRecoveryText: text))
+    }
+
+    func testRecoveryExportReplacesAnExistingFileWithOwnerOnlyPermissions() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("recovery-export-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("recovery.txt")
+        try Data("old-document".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+        let phrase = MasterKeyManager.recoveryPhrase(for: Data(repeating: 14, count: 32))
+        try MasterKeyManager.writeRecoveryDocument(recoveryPhrase: phrase, to: url)
+        XCTAssertEqual(try MasterKeyManager.recoveryPhrase(fromRecoveryText: String(contentsOf: url)), phrase)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["recovery.txt"])
+    }
+
+    func testInvalidRecoveryExportLeavesExistingDocumentUntouched() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("recovery-export-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("recovery.txt")
+        let original = Data("existing-backup".utf8)
+        try original.write(to: url)
+        XCTAssertThrowsError(try MasterKeyManager.writeRecoveryDocument(recoveryPhrase: "invalid", to: url))
+        XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
+    func testRecoveryBackupAcknowledgementIsBoundToTheExactKey() throws {
+        let name = "io.retrace.tests.recovery." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let first = Data(repeating: 12, count: 32)
+        let second = Data(repeating: 13, count: 32)
+        MasterKeyManager.noteRecoveryPhraseShown(defaults: defaults)
+        XCTAssertFalse(MasterKeyManager.hasAcknowledgedRecoveryBackup(for: first, defaults: defaults), "Displaying a phrase is not a backup acknowledgement")
+        try MasterKeyManager.acknowledgeRecoveryBackup(fromRecoveryPhrase: MasterKeyManager.recoveryPhrase(for: first), defaults: defaults)
+        XCTAssertTrue(MasterKeyManager.hasAcknowledgedRecoveryBackup(for: first, defaults: defaults))
+        XCTAssertFalse(MasterKeyManager.hasAcknowledgedRecoveryBackup(for: second, defaults: defaults))
+        XCTAssertFalse(MasterKeyManager.hasAcknowledgedRecoveryBackup(for: Data(), defaults: defaults))
+        XCTAssertFalse(String(describing: defaults.dictionaryRepresentation()).contains(MasterKeyManager.recoveryPhrase(for: first)))
+    }
+
+    func testRestoringDifferentKeyCannotReportSuccessOrReplaceExistingKey() throws {
+        let existing = Data(repeating: 6, count: 32)
+        let phrase = MasterKeyManager.recoveryPhrase(for: Data(repeating: 7, count: 32))
+        var writes = 0
+        XCTAssertThrowsError(try MasterKeyManager.restoreMasterKey(fromRecoveryPhrase: phrase, keychainAccount: "test-only", copyMatching: { _, result in
+            result?.pointee = existing as CFTypeRef
+            return errSecSuccess
+        }, addItem: { _,_ in writes += 1; return errSecSuccess })) { error in
+            XCTAssertEqual(error.localizedDescription, MasterKeyManagerError.conflictingRecoveryKey.localizedDescription)
+        }
+        XCTAssertEqual(writes, 0)
+    }
+
+    func testRestoredKeyMustBeReadBackBeforeSuccess() throws {
+        let phrase = MasterKeyManager.recoveryPhrase(for: Data(repeating: 8, count: 32))
+        var writes = 0
+        XCTAssertThrowsError(try MasterKeyManager.restoreMasterKey(fromRecoveryPhrase: phrase, keychainAccount: "test-only", copyMatching: { _,_ in
+            errSecItemNotFound
+        }, addItem: { _,_ in writes += 1; return errSecSuccess }))
+        XCTAssertEqual(writes, 1)
+    }
+
+    func testRecoveryRejectsDifferentKeyArrivingDuringInsertionRace() throws {
+        let phrase = MasterKeyManager.recoveryPhrase(for: Data(repeating: 9, count: 32))
+        var insertionAttempted = false
+        XCTAssertThrowsError(try MasterKeyManager.restoreMasterKey(fromRecoveryPhrase: phrase, keychainAccount: "test-only", copyMatching: { _, result in
+            guard insertionAttempted else { return errSecItemNotFound }
+            result?.pointee = Data(repeating: 10, count: 32) as CFTypeRef
+            return errSecSuccess
+        }, addItem: { _,_ in insertionAttempted = true; return errSecDuplicateItem }))
+        XCTAssertTrue(insertionAttempted)
+    }
+
+    func testLockedKeychainRecoveryDoesNotInsertAReplacement() throws {
+        let phrase = MasterKeyManager.recoveryPhrase(for: Data(repeating: 11, count: 32))
+        var writes = 0
+        XCTAssertThrowsError(try MasterKeyManager.restoreMasterKey(fromRecoveryPhrase: phrase, keychainAccount: "test-only", copyMatching: { _,_ in
+            errSecInteractionNotAllowed
+        }, addItem: { _,_ in writes += 1; return errSecSuccess }))
+        XCTAssertEqual(writes, 0)
     }
 
     func testNewMasterKeyMustBeReadBackBeforeItCanEncryptData() throws {

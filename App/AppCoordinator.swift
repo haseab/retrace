@@ -1560,6 +1560,14 @@ public actor AppCoordinator {
         return value
     }
 
+    func requireAcknowledgedRecoveryBackup(for keyData: Data) async throws {
+        guard MasterKeyManager.hasAcknowledgedRecoveryBackup(for: keyData, defaults: recordingDefaults) else {
+            try? await recordMetricEvent(metricType: .masterKeyFlow,
+                metadata: "action=recording_blocked_recovery_backup;source=recording_start")
+            throw AppError.recoveryBackupRequired
+        }
+    }
+
     /// Start the capture pipeline
     public func startPipeline() async throws {
         guard !isDatabaseMigrationModeActive else {
@@ -1581,6 +1589,10 @@ public actor AppCoordinator {
         // Join any in-flight crash recovery and ensure WAL writes are available
         // before we start capture.
         try await prepareForPipelineStart()
+        if let account = try await services.database.masterKeyAccountForRecovery() {
+            let key = try await MasterKeyManager.loadMasterKeyAsync(account: account)
+            try await requireAcknowledgedRecoveryBackup(for: key)
+        }
 
         // Check permissions before starting capture
         guard await services.capture.hasPermission() else {
@@ -7393,6 +7405,7 @@ public enum AppError: Error {
     case processingQueueNotAvailable
     case ocrReprocessBlockedForRedactedFrame(frameID: Int64)
     case migrationInProgress
+    case recoveryBackupRequired
     case migrationPostflightFailed(reason: String)
 }
 
@@ -7415,6 +7428,8 @@ extension AppError: LocalizedError {
             return "OCR refresh is not available for frame \(frameID) because it contains protected redacted text."
         case .migrationInProgress:
             return "A database migration is in progress."
+        case .recoveryBackupRequired:
+            return "Save and confirm the recovery phrase for this library in Settings → Privacy → Recovery Phrase before starting recording."
         case .migrationPostflightFailed(let reason):
             return "Database migration completed, but post-migration reinitialization failed: \(reason)"
         }

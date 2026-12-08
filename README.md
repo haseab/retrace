@@ -77,7 +77,7 @@ See [AGENTS.md](AGENTS.md) for detailed architecture documentation.
 ### Planned for Future Releases
 
 - **Audio transcription**: whisper.cpp (bundled, ready but disabled)
-- **Stored-data encryption**: AES-256-GCM encryption is in progress
+- **Database encryption**: SQLCipher protects the database; video-file encryption is not included
 
 ## Requirements
 
@@ -151,7 +151,7 @@ Then turn it on in Settings → Advanced → Semantic Search. Without the first 
 
 **Retrace Dev identity:** Keep the bundle and signing identifier pinned to `io.retrace.app.dev` and reuse the existing signing certificate. Set `RETRACE_DEV_PROVISIONING_PROFILE` to a private macOS development profile authorizing that app ID and its Keychain group. `./dev.sh --package-only` validates and embeds the profile, signs the app and bundled CLI for the same group, and verifies their entitlements. Missing or incompatible profiles stop packaging before launch. Production archives similarly require `RETRACE_RELEASE_PROVISIONING_PROFILE` and `RETRACE_RELEASE_SIGNING_IDENTITY` for the existing Developer ID certificate. Profiles and signing-account values belong in private configuration.
 
-Database encryption uses SQLCipher and a verified iCloud-synchronizable master key. Existing plaintext libraries migrate through Privacy settings; new libraries default to encryption and fail closed when key setup fails. Video files are not encrypted by this change. A private SQLite backup can exercise full-content encryption/decryption and interruption recovery with `RETRACE_ENCRYPTION_EXPERIMENT_SNAPSHOT` set while running `EncryptionSnapshotTests`. Those experiments use isolated copies and ephemeral keys.
+Database encryption uses SQLCipher and a verified iCloud-synchronizable master key. Existing plaintext libraries migrate through Privacy settings; new libraries default to encryption and fail closed when key setup fails. Video files are not encrypted by this change. A private SQLite backup can exercise full-content encryption/decryption and interruption recovery with `RETRACE_ENCRYPTION_EXPERIMENT_SNAPSHOT` set while running `EncryptionSnapshotTests`. Those experiments use isolated copies and ephemeral keys. See [database encryption and recovery](ENCRYPTION.md) for the backup checklist, failure recovery, encryption scope, and release gates.
 
 **Reset database** (keeps settings):
 
@@ -257,7 +257,7 @@ See [GitHub Issues](https://github.com/haseab/retrace/issues) for known bugs and
 ## Privacy & Security
 
 - **100% Local** - All processing happens on your device
-- **Stored-data encryption in progress** - AES-256-GCM support is being worked on
+- **Encryption scope** - Database encryption does not encrypt recording files, thumbnails, exports, or pre-existing backups
 - **No Telemetry** - No data sent to external servers
 - **Open Source** - Audit the code yourself
 

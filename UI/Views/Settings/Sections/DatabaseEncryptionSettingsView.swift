@@ -40,6 +40,17 @@ extension SettingsView {
                         )
                 }
 
+                if let pending = pendingDatabaseMigrationJob, !pending.isTerminal {
+                    ModernButton(title: "Retry Pending Migration", icon: "arrow.clockwise", style: .secondary) {
+                        Task { @MainActor in
+                            try? await coordinatorWrapper.coordinator.recordMetricEvent(metricType: .masterKeyFlow,
+                                metadata: "action=migration_retry_requested;source=databaseEncryption")
+                            AppRelaunch.relaunch()
+                        }
+                    }
+                    .disabled(isRunningDatabaseMigration || databaseMigrationRequiresRestart)
+                }
+
                 HStack(spacing: 12) {
                     ModernButton(
                         title: effectiveDatabaseEncryptionEnabled ? "Decrypt Database" : "Encrypt Database",
@@ -49,7 +60,9 @@ extension SettingsView {
                         openDatabaseMigrationWizard(kind: effectiveDatabaseEncryptionEnabled ? .decrypt : .encrypt)
                     }
                     .disabled(
-                        isRunningDatabaseMigration ||
+                        isRunningDatabaseMigration || isPreparingEncryptionRecovery ||
+                        databaseMigrationRecoveryReadError != nil ||
+                        (pendingDatabaseMigrationJob.map { !$0.isTerminal } ?? false) ||
                         databaseMigrationRequiresRestart ||
                         !databaseSupportsMigration ||
                         (effectiveDatabaseEncryptionEnabled && !hasDatabaseKeyInKeychain)
@@ -114,6 +127,17 @@ extension SettingsView {
             return "Retrace is still using the database location it launched with. Restart the app before running encryption, decryption, or key-recovery actions so they target the same on-disk database."
         }
 
+        if let error = databaseMigrationRecoveryReadError {
+            return "Migration recovery state could not be read. Keep this library and every migration recovery copy intact before troubleshooting. " + error
+        }
+        if let pending = pendingDatabaseMigrationJob, pending.phase != .completed {
+            let reason = pending.lastError.map { " " + $0 } ?? ""
+            if pending.phase == .cleanup {
+                return "The database was replaced, but migration cleanup is incomplete. Recovery copies may still contain plaintext. Resolve the error and retry the pending migration; do not delete recovery files manually." + reason
+            }
+            return "A previous migration did not finish. Your library and its recovery copies have been retained. Resolve the error before retrying the same operation." + reason
+        }
+
         if !databaseSupportsMigration {
             return "Retrace has not created a local database yet, so there is nothing to migrate. Capture some data first, then you can encrypt or decrypt the on-disk database here."
         }
@@ -125,7 +149,7 @@ extension SettingsView {
             return "Your database is marked encrypted, but the required key is missing. Restore the master key before continuing."
         }
 
-        return "Your Retrace database is currently plaintext. Encryption runs in maintenance mode with a dual-shadow copy, verify, and atomic swap."
+        return "Your Retrace database is currently plaintext. Before encryption, back up your 22-word recovery phrase somewhere separate from this library. iCloud Keychain sync is enabled, but Retrace cannot confirm that another device has received your key. Screen recordings remain unencrypted."
     }
 
     var databaseMigrationWizardSheet: some View {
@@ -160,15 +184,21 @@ extension SettingsView {
                 }
             } else if databaseMigrationStep == .warning {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Warnings")
+                    Text(databaseMigrationKind == .decrypt ? "Remove Database Encryption" : "Before You Encrypt")
                         .font(.retraceCalloutBold)
                         .foregroundColor(.retracePrimary)
+
+                    if databaseMigrationKind == .decrypt {
+                        Text("Decryption makes recorded text and database metadata readable to anyone who can access the database file. Keep your recovery keys: older encrypted backups still need them.")
+                            .font(.retraceCaption)
+                            .foregroundColor(.retraceSecondary)
+                    }
 
                     Text("The app will enter database migration mode. Recording stops immediately, timeline/search/dashboard/settings are blocked, and OCR queue polling is disabled until the migration completes.")
                         .font(.retraceCaption)
                         .foregroundColor(.retraceSecondary)
 
-                    Text("Quitting during migration will mark the job interrupted and Retrace will auto-resume it on next launch.")
+                    Text("If the app quits or the Mac restarts, reopen this same library to resume. Keep the storage device connected. If a check fails, Retrace preserves the source and recovery copies and shows the reason.")
                         .font(.retraceCaption)
                         .foregroundColor(.retraceSecondary)
                 }
@@ -178,7 +208,7 @@ extension SettingsView {
                         .font(.retraceCalloutBold)
                         .foregroundColor(.retracePrimary)
 
-                    Text("Retrace will be unusable for about \(max(migrationEstimateMinutes, 1)) minute(s) while the database is migrated.")
+                    Text("Recording and library access pause during migration. Current estimate: \(max(migrationEstimateMinutes, 1)) minute(s). Larger libraries and slower storage can take longer; keep the storage device connected.")
                         .font(.retraceCaption)
                         .foregroundColor(.retraceSecondary)
 
@@ -270,10 +300,14 @@ extension SettingsView {
                     let panel = NSOpenPanel()
                     panel.allowedContentTypes = [.plainText]
                     panel.allowsMultipleSelection = false
-                    if panel.runModal() == .OK,
-                       let url = panel.url,
-                       let contents = try? String(contentsOf: url) {
-                        recoveryPhraseImportText = contents
+                    if panel.runModal() == .OK, let url = panel.url {
+                        Task { @MainActor in
+                            do {
+                                recoveryPhraseImportText = try await Task.detached(priority: .userInitiated) {
+                                    try MasterKeyManager.readRecoveryDocument(at: url)
+                                }.value
+                            } catch { recoveryPhraseImportError = error.localizedDescription }
+                        }
                     }
                 }
 
@@ -300,6 +334,7 @@ extension SettingsView {
         kind: DatabaseMigrationKind,
         skipMasterKeyCheck: Bool = false
     ) {
+        guard !isPreparingEncryptionRecovery else { return }
         guard !databaseMigrationRequiresRestart else {
             showDatabaseAlert(
                 type: .warning,
@@ -320,6 +355,30 @@ extension SettingsView {
 
         if kind == .encrypt, !skipMasterKeyCheck, !hasMasterKeyInKeychain {
             promptForMasterKey(feature: .databaseEncryption)
+            return
+        }
+
+        if kind == .encrypt && !skipMasterKeyCheck {
+            isPreparingEncryptionRecovery = true
+            Task { @MainActor in
+                defer { isPreparingEncryptionRecovery = false }
+                do {
+                    let key = try await MasterKeyManager.loadMasterKeyAsync()
+                    if !MasterKeyManager.hasAcknowledgedRecoveryBackup(for: key, defaults: settingsStore) {
+                        let context = LAContext()
+                        guard try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Back up the recovery phrase before encrypting your database") else { return }
+                        masterKeySetupSession = MasterKeySetupSession(feature: .databaseEncryption,
+                            recoveryPhrase: MasterKeyManager.recoveryPhrase(for: key),
+                            continuesWithDatabaseEncryption: true, step: .recovery)
+                        recordMasterKeyMetric(action: "recovery_step_opened", source: "databaseEncryption")
+                    } else {
+                        isPreparingEncryptionRecovery = false
+                        openDatabaseMigrationWizard(kind: kind, skipMasterKeyCheck: true)
+                    }
+                } catch {
+                    showSettingsToast("Couldn't verify the master key. Unlock Keychain or restore the original key before encrypting.", isError: true)
+                }
+            }
             return
         }
 
@@ -383,6 +442,14 @@ extension SettingsView {
         }.value
         hasMasterKeyInKeychain = await MasterKeyManager.hasMasterKeyAsync()
         detectedDatabaseEncryptionState = state
+        do {
+            let engine = DatabaseMigrationEngine(databasePath: databasePath, storageRootPath: activeMigrationStorageRoot)
+            pendingDatabaseMigrationJob = try await engine.loadPendingJob()
+            databaseMigrationRecoveryReadError = nil
+        } catch {
+            pendingDatabaseMigrationJob = nil
+            databaseMigrationRecoveryReadError = error.localizedDescription
+        }
         hasDatabaseKeyInKeychain = await Task.detached(priority: .utility) { DatabaseManager.hasDatabaseKeyInKeychain() }.value
     }
 
@@ -412,6 +479,13 @@ extension SettingsView {
                 )
                 isRunningDatabaseMigration = false
                 return
+            }
+
+            if databaseMigrationKind == .encrypt {
+                let masterKey = try await MasterKeyManager.loadMasterKeyAsync()
+                guard MasterKeyManager.hasAcknowledgedRecoveryBackup(for: masterKey, defaults: settingsStore) else {
+                    throw DatabaseError.connectionFailed(underlying: "Save and confirm the recovery phrase for the current master key before encrypting this library.")
+                }
             }
 
             switch databaseMigrationKind {
@@ -474,7 +548,7 @@ extension SettingsView {
                 }
                 let phrase = try DatabaseRecoveryPhrase.parse(text)
                 try DatabaseManager.verifyDatabaseAccess(at: path, keyData: phrase.derivedKeyData)
-                try DatabaseManager.saveDatabaseKeyToKeychain(phrase.derivedKeyData, storagePolicy: policy)
+                try DatabaseManager.restoreLegacyDatabaseKey(phrase.derivedKeyData)
                 return false
             }.value
             recoveryPhraseImportError = nil
@@ -492,7 +566,7 @@ extension SettingsView {
         }
     }
 
-    static func availableCapacityBytes(at path: String) -> Int64? {
+    nonisolated static func availableCapacityBytes(at path: String) -> Int64? {
         let url = URL(fileURLWithPath: path, isDirectory: true)
         if let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
            let capacity = values.volumeAvailableCapacityForImportantUsage {

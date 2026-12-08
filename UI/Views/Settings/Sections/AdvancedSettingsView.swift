@@ -226,14 +226,7 @@ extension SettingsView {
                 DatabaseSchemaView(schemaText: databaseSchemaText, isPresented: $showingDatabaseSchema)
             }
 
-            if BuildInfo.isDevBuild {
-                Divider()
-                    .padding(.vertical, 8)
 
-                ModernButton(title: "Reset Master Key", icon: "key.horizontal", style: .danger) {
-                    resetMasterKeyForDebug()
-                }
-            }
         }
         .task {
             refreshRetraceCLIStatus()

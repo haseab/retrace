@@ -172,7 +172,7 @@ enum MasterKeyRedactionFlowCoordinator {
         recordMetric: @escaping (_ action: String, _ metadata: [String: Any]) -> Void
     ) async -> MasterKeyRedactionFlowOutcome? {
         while true {
-            switch MasterKeyPromptUI.presentRecoveryPrompt(
+            switch await MasterKeyPromptUI.presentRecoveryPrompt(
                 onImportSelection: {
                     recordMetric(metrics.importSelected, [:])
                 }
@@ -294,7 +294,7 @@ enum MasterKeyPromptUI {
     static func presentRecoveryPrompt(
         icon: NSImage? = nil,
         onImportSelection: (() -> Void)? = nil
-    ) -> MasterKeyRecoveryPromptAction {
+    ) async -> MasterKeyRecoveryPromptAction {
         while true {
             let (accessoryView, textView) = makeRecoveryTextAccessoryView()
 
@@ -319,7 +319,7 @@ enum MasterKeyPromptUI {
                 return .recover(text: recoveryText, method: .manualText, storagePolicy: storagePolicy)
             case .alertSecondButtonReturn:
                 onImportSelection?()
-                guard let importedText = importRecoveryTextFile() else {
+                guard let importedText = await importRecoveryTextFile() else {
                     continue
                 }
                 let storagePolicy = MasterKeyStoragePolicy.iCloudKeychain
@@ -341,7 +341,7 @@ enum MasterKeyPromptUI {
         return alert.runModal() == .alertFirstButtonReturn
     }
 
-    static func saveRecoveryPhraseDocument(_ recoveryPhrase: String) -> MasterKeyRecoverySaveResult {
+    static func saveRecoveryPhraseDocument(_ recoveryPhrase: String) async -> MasterKeyRecoverySaveResult {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
         panel.canCreateDirectories = true
@@ -352,11 +352,9 @@ enum MasterKeyPromptUI {
         }
 
         do {
-            let contents = MasterKeyManager.recoveryDocumentText(
-                recoveryPhrase: recoveryPhrase,
-                storagePolicy: MasterKeyManager.storagePolicy()
-            )
-            try contents.write(to: url, atomically: true, encoding: .utf8)
+            try await Task.detached(priority: .userInitiated) {
+                try MasterKeyManager.writeRecoveryDocument(recoveryPhrase: recoveryPhrase, to: url)
+            }.value
             return .saved
         } catch {
             showRecoveryErrorAlert("Couldn't save the recovery phrase.")
@@ -404,7 +402,7 @@ enum MasterKeyPromptUI {
         return (scrollView, textView)
     }
 
-    private static func importRecoveryTextFile() -> String? {
+    private static func importRecoveryTextFile() async -> String? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -418,7 +416,7 @@ enum MasterKeyPromptUI {
         }
 
         do {
-            return try String(contentsOf: url, encoding: .utf8)
+            return try await Task.detached(priority: .userInitiated) { try MasterKeyManager.readRecoveryDocument(at: url) }.value
         } catch {
             showRecoveryErrorAlert("Couldn't read the selected recovery file.")
             return nil

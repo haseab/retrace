@@ -68,6 +68,7 @@ retrace/
 ├── AI_ISSUE_TEMPLATE.md         # Canonical markdown template for AI-authored bug reports
 ├── SECURITY.md                  # Private vulnerability reporting policy
 ├── README.md                    # Human-readable project overview
+├── ENCRYPTION.md                # Encryption scope, recovery runbook, safety invariants and release gates
 ├── CONTRIBUTING.md              # Contribution guidelines
 ├── THIRD_PARTY_NOTICES.md       # Licence notices: llama.cpp, code ported from DigUp, the EmbeddingGemma 2 model
 ├── Package.swift                # Swift Package Manager configuration
@@ -437,7 +438,7 @@ frame (1) ──< (1) doc_segment >── (1) searchRanking_content
 | Video Encoding      | VideoToolbox (HEVC)     | Hardware encoding on Apple Silicon     |
 | OCR                 | Vision framework        | macOS native OCR                       |
 | Database            | SQLite + FTS5           | Full-text search built-in              |
-| Encryption          | CryptoKit (AES-256-GCM) | Optional on-device encryption          |
+| Encryption          | SQLCipher + CryptoKit | Database encryption and master-key-derived protections |
 | Audio Transcription | whisper.cpp             | Planned (bundled but disabled)         |
 | Semantic Search     | EmbeddingGemma 2 on llama.cpp | Optional; llama.cpp built by scripts/build_llama_embedding.sh; helper built by SwiftPM when that library exists (always by the Xcode project) |
 
