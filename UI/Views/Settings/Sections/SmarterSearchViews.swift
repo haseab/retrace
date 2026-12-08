@@ -60,7 +60,7 @@ struct SmarterSearchConfirmation: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Label("Storage & memory", systemImage: "internaldrive")
                                         .font(.retraceCaptionMedium)
-                                    Text("About \(SemanticSearchSettingsModel.bytes(estimate.additionalBytes)) additional storage")
+                                    Text("Up to \(SemanticSearchSettingsModel.bytes(estimate.additionalBytes)) additional storage")
                                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                                 }
                                 Spacer(minLength: 0)
@@ -73,17 +73,25 @@ struct SmarterSearchConfirmation: View {
                                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                                 }
                                 Divider()
-                                estimateRow("Search data", "Up to " + SemanticSearchSettingsModel.bytes(estimate.vectorBytes + estimate.databaseAllowanceBytes))
+                                let details = model.storageDetails ?? estimate
+                                estimateRow("Search data", "Up to " + SemanticSearchSettingsModel.bytes(details.vectorBytes + details.databaseAllowanceBytes))
                                 Divider()
-                                VStack(alignment: .leading, spacing: 6) {
-                                    estimateRow("Estimated growth", estimate.monthlySearchBytes.map {
-                                        (Double($0) / 1_000_000_000).formatted(.number.precision(.fractionLength(3))) + " GB/month"
-                                    } ?? "Not enough history yet")
-                                    if let baseline = estimate.monthlyRecordingBytes,
-                                       let percent = estimate.monthlyStorageIncreasePercent {
-                                        Text("You currently use \((Double(baseline) / 1_000_000_000).formatted(.number.precision(.fractionLength(1)))) GB/month. This adds \(percent.formatted(.number.precision(.fractionLength(0...1))))%.")
-                                            .font(.retraceCaption2).foregroundColor(.retraceSecondary)
-                                            .help("Current recording storage is estimated from the last seven days, as on the Dashboard.")
+                                if let error = model.storageDetailsError {
+                                    Text(error).font(.retraceCaption2).foregroundColor(.retraceSecondary)
+                                } else if model.storageDetails == nil {
+                                    ProgressView("Calculating detailed estimate…")
+                                        .font(.retraceCaption2)
+                                } else {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        estimateRow("Estimated growth", details.monthlySearchBytes.map {
+                                            (Double($0) / 1_000_000_000).formatted(.number.precision(.fractionLength(3))) + " GB/month"
+                                        } ?? "Not enough history yet")
+                                        if let baseline = details.monthlyRecordingBytes,
+                                           let percent = details.monthlyStorageIncreasePercent {
+                                            Text("You currently use \((Double(baseline) / 1_000_000_000).formatted(.number.precision(.fractionLength(1)))) GB/month. This adds \(percent.formatted(.number.precision(.fractionLength(0...1))))%.")
+                                                .font(.retraceCaption2).foregroundColor(.retraceSecondary)
+                                                .help("Current recording storage is estimated from the last seven days, as on the Dashboard.")
+                                        }
                                     }
                                 }
                             }
@@ -139,6 +147,9 @@ struct SmarterSearchConfirmation: View {
             pageHeight = height
         }
         .background(Color.retraceBackground)
+        .task(id: isStorageExpanded) {
+            if isStorageExpanded { await model.loadStorageDetails() }
+        }
     }
     private func estimateRow(_ label: String, _ value: String) -> some View {
         HStack { Text(label).foregroundColor(.retraceSecondary); Spacer(); Text(value).monospacedDigit() }

@@ -4280,39 +4280,67 @@ public actor AppCoordinator {
         try await cachedSmarterSearchCoverage()
     }
 
+    /// Fast, conservative activation budget. Detailed index accounting and file
+    /// checksums belong outside the consent path; downloads still verify models.
     public nonisolated func smarterSearchStorageEstimate() async throws -> SmarterSearchStorageEstimate {
-        let coverage = try await services.database.semanticCoverage()
+        try await smarterSearchStorageEstimate(detailed: false)
+    }
+
+    /// Optional history and monthly comparison, requested only by expanded storage details.
+    public nonisolated func smarterSearchStorageDetails() async throws -> SmarterSearchStorageEstimate {
+        try await smarterSearchStorageEstimate(detailed: true)
+    }
+
+    private nonisolated func smarterSearchStorageEstimate(detailed: Bool) async throws -> SmarterSearchStorageEstimate {
+        let started = ContinuousClock.now
+        defer {
+            let elapsed = started.duration(to: .now).components
+            Log.recordLatency(detailed ? "smarter_search.storage_details_ms" : "smarter_search.storage_check_ms",
+                valueMs: Double(elapsed.attoseconds) / 1e15 + Double(elapsed.seconds) * 1000,
+                category: .app)
+        }
+        let coverage: SemanticCoverage
+        if detailed {
+            coverage = try await smarterSearchCoverage()
+        } else {
+            // Budget both vectors for every frame, including pending OCR, hidden
+            // frames and existing vectors. COUNT(*) avoids per-document joins.
+            coverage = SemanticCoverage(total: try await services.database.getFrameCount())
+        }
+        try Task.checkCancellation()
         var missing: Int64 = 0
         for model in [SemanticModel.text, .imageEncoder] {
-            if !(await isSemanticModelDownloaded(model)) { missing += model.info.sizeBytes }
+            if !(await services.modelManager.getModelStatus(model.info).isValid) { missing += model.info.sizeBytes }
         }
         if !(await semanticRerankAvailability()), await services.bundledRerankerAvailable() {
             for asset in try ServiceContainer.rerankerAssets() {
                 if !(await services.modelManager.getModelStatus(asset).isValid) { missing += asset.sizeBytes }
             }
         }
-        let directory = AppPaths.expandedStorageRoot
-        let attributes = try FileManager.default.attributesOfFileSystem(forPath: directory)
+        let directory = await services.storage.getStorageDirectory()
+        let attributes = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
         let free = (attributes[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
-        // Match the Dashboard's recent storage estimate, including durable DB growth.
-        // Both sources perform their I/O asynchronously outside the UI render path.
-        let now = Date()
-        let calendar = Calendar.current
-        let firstDay = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now))!
-        let monthlyRecordingBytes: Int64?
-        do {
-            async let videoBytes = services.storage.getStorageUsedForDateRange(from: firstDay, to: now)
-            async let databaseDays = getDailyDBStorageEstimatedBytes(from: firstDay, to: now)
-            let (videos, database) = try await (videoBytes, databaseDays)
-            let total = videos + database.reduce(Int64(0)) { $0 + $1.value }
-            monthlyRecordingBytes = Int64((Double(total) / 7 * 30).rounded())
-        } catch {
-            monthlyRecordingBytes = nil
-            Log.warning("Unable to estimate existing recording storage growth", category: .app)
+        var monthlyRecordingBytes: Int64?
+        if detailed {
+            // Match the Dashboard's seven-day baseline only when requested.
+            let now = Date()
+            let calendar = Calendar.current
+            let firstDay = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now))!
+            do {
+                try Task.checkCancellation()
+                async let videoBytes = services.storage.getStorageUsedForDateRange(from: firstDay, to: now)
+                async let databaseDays = getDailyDBStorageEstimatedBytes(from: firstDay, to: now)
+                let (videos, database) = try await (videoBytes, databaseDays)
+                let total = videos + database.reduce(Int64(0)) { $0 + $1.value }
+                monthlyRecordingBytes = Int64((Double(total) / 7 * 30).rounded())
+            } catch {
+                Log.warning("Unable to estimate existing recording storage growth", category: .app)
+            }
         }
+        try Task.checkCancellation()
         return SmarterSearchStorageEstimate(coverage: coverage, missingModelBytes: missing,
             freeBytes: free, rerankerReady: await services.bundledRerankerAvailable(),
-            bundledRuntimeBytes: await services.bundledRerankerBytes(), monthlyRecordingBytes: monthlyRecordingBytes)
+            bundledRuntimeBytes: detailed ? await services.bundledRerankerBytes() : 0, monthlyRecordingBytes: monthlyRecordingBytes)
     }
 
     public nonisolated func recordSmarterSearchAction(_ action: String) {

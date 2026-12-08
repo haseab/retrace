@@ -74,6 +74,7 @@ public actor ModelManager {
     private let modelsDirectory: URL
     private var verifiedFiles: [String: String] = [:]
     private let fetch: Fetch
+    private let availableBytes: @Sendable (URL) throws -> Int64
     /// The download running for each model file, shared by everyone who asked for that model.
     private var inFlight: [String: InFlightDownload] = [:]
     /// A cancelled download that is still stopping. The next download of the same file waits for it.
@@ -82,12 +83,20 @@ public actor ModelManager {
     public init(modelsDirectory: URL? = nil) {
         self.modelsDirectory = Self.resolvedModelsDirectory(modelsDirectory)
         self.fetch = { url, progress in try await ModelDownload.run(from: url, progress: progress) }
+        self.availableBytes = Self.diskFreeBytes
     }
 
     /// `fetch` replaces the network step (tests download from memory).
-    init(modelsDirectory: URL?, fetch: @escaping Fetch) {
+    init(modelsDirectory: URL?, fetch: @escaping Fetch,
+         availableBytes: (@Sendable (URL) throws -> Int64)? = nil) {
         self.modelsDirectory = Self.resolvedModelsDirectory(modelsDirectory)
         self.fetch = fetch
+        self.availableBytes = availableBytes ?? Self.diskFreeBytes
+    }
+
+    private static func diskFreeBytes(at directory: URL) throws -> Int64 {
+        let attributes = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
+        return (attributes[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
     }
 
     private static func resolvedModelsDirectory(_ modelsDirectory: URL?) -> URL {
@@ -306,6 +315,7 @@ public actor ModelManager {
         let previous = stopping[key]
         let directory = modelsDirectory
         let fetch = fetch
+        let availableBytes = availableBytes
         let progress = download.progress
         download.task = Task {
             // Two downloads of one file never overlap, so neither can disturb the other's files.
@@ -313,7 +323,8 @@ public actor ModelManager {
             let result: Result<URL, Error>
             do {
                 result = .success(
-                    try await Self.fetchAndInstall(model, into: directory, fetch: fetch, progress: progress)
+                    try await Self.fetchAndInstall(model, into: directory, fetch: fetch,
+                                                   availableBytes: availableBytes, progress: progress)
                 )
             } catch {
                 result = .failure(error)
@@ -377,6 +388,7 @@ public actor ModelManager {
         _ model: ModelInfo,
         into directory: URL,
         fetch: Fetch,
+        availableBytes: @Sendable (URL) throws -> Int64,
         progress: DownloadProgressFanout
     ) async throws -> URL {
         try Task.checkCancellation()
@@ -384,6 +396,13 @@ public actor ModelManager {
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         let destinationURL = directory.appendingPathComponent(model.filename)
         try fileManager.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        // A size-correct existing file can still fail its checksum. Reserve
+        // download/staging space here, after verification and before any fetch.
+        // Keep the old file intact until the replacement has been verified.
+        guard try availableBytes(directory) >= model.sizeBytes * 2 + 64 * 1024 * 1024 else {
+            throw StorageError.insufficientDiskSpace
+        }
 
         guard let url = URL(string: model.url) else {
             throw DownloadError.downloadFailed("Invalid URL: \(model.url)")
