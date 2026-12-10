@@ -85,8 +85,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.retrace.app
         INFOPLIST_FILE: UI/Info.plist
-        MARKETING_VERSION: "0.9.6"
-        CURRENT_PROJECT_VERSION: "18"
+        MARKETING_VERSION: "0.9.7"
+        CURRENT_PROJECT_VERSION: "19"
         CODE_SIGN_ENTITLEMENTS: UI/Retrace.entitlements
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "Developer ID Application"

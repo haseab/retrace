@@ -233,8 +233,8 @@ struct SmarterSearchMonitorCard: View {
                     progress: model.rerankerProgress)
             }
             if let coverage = model.coverage {
-                coverageRow("2 · Text history coverage", ready: coverage.historicalText ?? coverage.text, total: coverage.historicalTotal ?? coverage.total)
-                coverageRow("3 · Screenshot history coverage", ready: coverage.historicalImages ?? coverage.images, total: coverage.historicalTotal ?? coverage.total)
+                coverageRow("2 · Text history", ready: coverage.historicalText ?? coverage.text, total: coverage.historicalTotal ?? coverage.total, estimate: model.textHistoryEstimate)
+                coverageRow("3 · Screenshot history", ready: coverage.historicalImages ?? coverage.images, total: coverage.historicalTotal ?? coverage.total, estimate: model.imageHistoryEstimate)
                 if let total = coverage.historicalTotal, total < coverage.total {
                     Text("New recordings: \(coverage.text + coverage.images - (coverage.historicalText ?? 0) - (coverage.historicalImages ?? 0)) / \((coverage.total - total) * 2) text and screenshot entries ready")
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)
@@ -247,6 +247,15 @@ struct SmarterSearchMonitorCard: View {
                     Text("\(coverage.skippedText + coverage.skippedImages) unavailable entries · \(coverage.pendingImages) screenshots waiting for final processing")
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                 }
+            }
+            HStack(alignment: .top, spacing: 12) {
+                Text("Preparation uses extra power and may slow your Mac.")
+                    .font(.retraceCaption2).foregroundColor(.retraceSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button("Performance & Power") { model.openPerformanceSettings() }
+                    .font(.retraceCaption2)
+                    .buttonStyle(RetraceSecondaryButtonStyle())
             }
             if let date = model.status?.currentRecordingDate, model.status?.state == .indexing {
                 Label("Current batch: " + date.formatted(date: .abbreviated, time: .omitted) + " recordings", systemImage: "calendar")
@@ -346,11 +355,14 @@ struct SmarterSearchMonitorCard: View {
         }
     }
 
-    private func coverageRow(_ title: String, ready: Int, total: Int) -> some View {
+    private func coverageRow(_ title: String, ready: Int, total: Int, estimate: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack { Text(title); Spacer(); Text("\(ready.formatted()) / \(total.formatted())").monospacedDigit() }
                 .font(.retraceCaption)
-            ProgressView(value: Double(ready), total: Double(max(1, total))).tint(.retraceAccent)
+            ProgressView(value: Double(min(max(0, ready), max(1, total))), total: Double(max(1, total))).tint(.retraceAccent)
+            Text(estimate)
+                .font(.retraceCaption2).foregroundColor(.retraceSecondary)
+                .help("Estimated from recent progress for this bar. Speed varies with workload and power settings.")
         }
     }
 }

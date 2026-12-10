@@ -115,6 +115,65 @@ final class SemanticSearchSettingsModel: ObservableObject {
     @Published private(set) var announcementDismissed: Bool
     @Published private(set) var isPreparationPaused: Bool
     @Published private(set) var recentCompletions: [Int] = []
+    private struct HistorySample {
+        let time: ContinuousClock.Instant
+        let total: Int
+        let text: Int
+        let images: Int
+    }
+    private var historySamples: [HistorySample] = []
+    @Published private(set) var textHistoryEstimate = "Estimating…"
+    @Published private(set) var imageHistoryEstimate = "Estimating…"
+
+    func openPerformanceSettings() {
+        backend.recordSmarterSearchAction("power_settings_opened")
+        NotificationCenter.default.post(name: .openSettingsPowerOCRCard, object: nil)
+    }
+
+    /// Each bar uses only its own historical coverage, never live-recording writes or the other model's rate.
+    private func updateHistoryEstimates(now: ContinuousClock.Instant, coverage: SemanticCoverage) {
+        let sample = HistorySample(time: now, total: coverage.historicalTotal ?? coverage.total,
+            text: coverage.historicalText ?? coverage.text, images: coverage.historicalImages ?? coverage.images)
+        let isRunning = isEnabled && !isPreparationPaused && !isWaitingForOCR && status?.state == .indexing
+        if !isRunning || historySamples.last.map({
+            $0.total != sample.total || $0.text > sample.text || $0.images > sample.images
+                || now - $0.time > .seconds(120)
+        }) == true {
+            historySamples.removeAll()
+        }
+        if isRunning {
+            historySamples.removeAll { now - $0.time > .seconds(300) }
+            historySamples.append(sample)
+        }
+        textHistoryEstimate = historyEstimate(ready: sample.text, total: sample.total, now: now, images: false)
+        imageHistoryEstimate = historyEstimate(ready: sample.images, total: sample.total, now: now, images: true)
+    }
+
+    private func historyEstimate(ready: Int, total: Int, now: ContinuousClock.Instant, images: Bool) -> String {
+        guard total > 0 else { return "No history yet" }
+        if ready >= total { return "Complete" }
+        if isPreparationPaused || isWaitingForOCR || status?.state == .paused { return "Paused" }
+        if !isEnabled || (images && !isImagesEnabled) { return "Off" }
+        if status?.state == .failed { return "Needs attention" }
+        if status?.state == .upToDate { return "Some entries unavailable" }
+        guard let first = historySamples.first, let last = historySamples.last,
+              now - first.time >= .seconds(15) else { return "Estimating…" }
+        let count: (HistorySample) -> Int = { images ? $0.images : $0.text }
+        let completed = count(last) - count(first)
+        // Stop displaying an old estimate after two minutes without progress on this bar.
+        guard completed > 0,
+              let beforeLatest = historySamples.last(where: { count($0) < count(last) }),
+              now - beforeLatest.time <= .seconds(120) else { return "Estimating…" }
+        let duration = now - first.time
+        let elapsed = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+        let seconds = Double(total - ready) * elapsed / Double(completed)
+        guard seconds.isFinite, seconds > 0 else { return "Estimating…" }
+        if seconds < 60 { return "Less than a minute left" }
+        if seconds < 3600 { return "About \(Int(ceil(seconds / 60))) min left" }
+        if seconds < 86400 { return "About \((seconds / 3600).formatted(.number.precision(.fractionLength(0...1)))) hr left" }
+        return "About \((seconds / 86400).formatted(.number.precision(.fractionLength(0...1)))) d left"
+    }
+
     private var lastCompletionTotal: Int?
     private var completionMinuteCounts: [Int: Int] = [:]
     private var latestCompletionMinute: Int?
@@ -605,6 +664,9 @@ final class SemanticSearchSettingsModel: ObservableObject {
         pollTask?.cancel()
         pollTask = nil
         if systemMonitorConsumers == 1 {
+            historySamples = []
+            textHistoryEstimate = "Estimating…"
+            imageHistoryEstimate = "Estimating…"
             lastCompletionTotal = nil
             lastSampledRefreshGeneration = nil
             lastMonitorRefresh = nil
@@ -627,6 +689,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
         guard !Task.isCancelled, systemMonitorConsumers > 0,
               lastSampledRefreshGeneration != refreshGeneration, let coverage else { return }
         lastSampledRefreshGeneration = refreshGeneration
+        updateHistoryEstimates(now: now, coverage: coverage)
         let total = coverage.text + coverage.images
         let minute = Int(date.timeIntervalSince1970 / 60)
         latestCompletionMinute = minute
@@ -663,6 +726,8 @@ final class SemanticSearchSettingsModel: ObservableObject {
 
     /// A switch, a download or the index changed: read status again now and for the next few seconds.
     private func stateDidChange() {
+        historySamples.removeAll()
+        if let coverage { updateHistoryEstimates(now: .now, coverage: coverage) }
         refreshRequestedAgain = true
         refreshGeneration += 1
         settlingReads = 4
@@ -732,6 +797,11 @@ final class SemanticSearchSettingsModel: ObservableObject {
         // A status read started before a download completed must not erase that completion.
         textModelReady = textReady || (textModelReady == true && enableTask != nil)
         imageModelReady = imageReady || (imageModelReady == true && enableTask != nil)
+        if readsStatus, newCoverage == nil {
+            historySamples.removeAll()
+            textHistoryEstimate = "Estimating…"
+            imageHistoryEstimate = "Estimating…"
+        }
         if let newCoverage { coverage = newCoverage }
         isRerankEnabled = backend.isSemanticRerankEnabled
         if let newStatus, newStatus != status {

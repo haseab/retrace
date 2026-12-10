@@ -855,3 +855,5 @@ The search filter bar exposes Hybrid, Keywords (FTS), and Semantic candidate sel
 CLI timeline links preserve an optional FrameSource through frame lookup and navigation filters; legacy links without a source retain their existing behavior. App-hosted CLI image exports carry the resolved source as well as the frame ID.
 
 CLI installation displays Command Conflict for unrelated command entries and disables Install, Repair, and Remove. The existing command location remains visible; users can move or rename that file themselves.
+
+Smarter Search history bars show independent completion estimates from a bounded five-minute window of historical coverage. Estimates warm up for 15 seconds and reset on pauses, settings changes, count resets, read failures and monitoring gaps; stalled bars return to Estimating. The visible power note links to Background Processing through the fixed power_settings_opened daily-metrics action.
