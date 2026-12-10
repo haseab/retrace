@@ -122,6 +122,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
         let images: Int
     }
     private var historySamples: [HistorySample] = []
+    private var coverageRefreshGeneration: Int?
     @Published private(set) var textHistoryEstimate = "Estimating…"
     @Published private(set) var imageHistoryEstimate = "Estimating…"
 
@@ -131,10 +132,10 @@ final class SemanticSearchSettingsModel: ObservableObject {
     }
 
     /// Each bar uses only its own historical coverage, never live-recording writes or the other model's rate.
-    private func updateHistoryEstimates(now: ContinuousClock.Instant, coverage: SemanticCoverage) {
+    private func updateHistoryEstimates(now: ContinuousClock.Instant, coverage: SemanticCoverage, fresh: Bool) {
         let sample = HistorySample(time: now, total: coverage.historicalTotal ?? coverage.total,
             text: coverage.historicalText ?? coverage.text, images: coverage.historicalImages ?? coverage.images)
-        let isRunning = isEnabled && !isPreparationPaused && !isWaitingForOCR && status?.state == .indexing
+        let isRunning = fresh && isEnabled && !isPreparationPaused && !isWaitingForOCR && status?.state == .indexing
         if !isRunning || historySamples.last.map({
             $0.total != sample.total || $0.text > sample.text || $0.images > sample.images
                 || now - $0.time > .seconds(120)
@@ -689,7 +690,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
         guard !Task.isCancelled, systemMonitorConsumers > 0,
               lastSampledRefreshGeneration != refreshGeneration, let coverage else { return }
         lastSampledRefreshGeneration = refreshGeneration
-        updateHistoryEstimates(now: now, coverage: coverage)
+        updateHistoryEstimates(now: now, coverage: coverage, fresh: coverageRefreshGeneration == refreshGeneration)
         let total = coverage.text + coverage.images
         let minute = Int(date.timeIntervalSince1970 / 60)
         latestCompletionMinute = minute
@@ -727,7 +728,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
     /// A switch, a download or the index changed: read status again now and for the next few seconds.
     private func stateDidChange() {
         historySamples.removeAll()
-        if let coverage { updateHistoryEstimates(now: .now, coverage: coverage) }
+        if let coverage { updateHistoryEstimates(now: .now, coverage: coverage, fresh: false) }
         refreshRequestedAgain = true
         refreshGeneration += 1
         settlingReads = 4
@@ -802,6 +803,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
             textHistoryEstimate = "Estimating…"
             imageHistoryEstimate = "Estimating…"
         }
+        coverageRefreshGeneration = newCoverage == nil ? nil : generation
         if let newCoverage { coverage = newCoverage }
         isRerankEnabled = backend.isSemanticRerankEnabled
         if let newStatus, newStatus != status {

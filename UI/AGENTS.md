@@ -857,3 +857,5 @@ CLI timeline links preserve an optional FrameSource through frame lookup and nav
 CLI installation displays Command Conflict for unrelated command entries and disables Install, Repair, and Remove. The existing command location remains visible; users can move or rename that file themselves.
 
 Smarter Search history bars show independent completion estimates from a bounded five-minute window of historical coverage. Estimates warm up for 15 seconds and reset on pauses, settings changes, count resets, read failures and monitoring gaps; stalled bars return to Estimating. The visible power note links to Background Processing through the fixed power_settings_opened daily-metrics action.
+
+Only successful, current-generation coverage reads may add ETA samples. Cached counts remain visible during read failures but cannot acquire a new sample timestamp or inflate the recovery rate.
