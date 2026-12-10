@@ -584,6 +584,28 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         XCTAssertEqual(model.textHistoryEstimate, "No history yet")
     }
 
+    func testFailedCoverageReadCannotTimestampOldCountsAsFreshProgress() async {
+        let backend = StubBackend(enabled: true, downloaded: [.text])
+        backend.status = SemanticIndexStatus(state: .indexing, embeddedFrames: 0, indexedFrames: 1000)
+        backend.previewCoverage = SemanticCoverage(total: 1000)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
+        model.systemMonitorDidAppear()
+        defer { model.systemMonitorDidDisappear() }
+        let clock = ContinuousClock.now
+        await model.refreshForSystemMonitor(now: clock)
+        backend.failCoverageRead = true
+        backend.previewCoverage = SemanticCoverage(total: 1000, text: 100)
+        await model.refreshForSystemMonitor(now: clock + .seconds(60))
+        XCTAssertEqual(model.textHistoryEstimate, "Estimating…")
+        backend.failCoverageRead = false
+        backend.previewCoverage = SemanticCoverage(total: 1000, text: 110)
+        await model.refreshForSystemMonitor(now: clock + .seconds(61))
+        XCTAssertEqual(model.textHistoryEstimate, "Estimating…")
+        backend.previewCoverage = SemanticCoverage(total: 1000, text: 120)
+        await model.refreshForSystemMonitor(now: clock + .seconds(76))
+        XCTAssertEqual(model.textHistoryEstimate, "About 22 min left", "Only progress observed after recovery contributes to the rate")
+    }
+
     // MARK: - How often status is read
 
     func testFramesAreNotCountedAgainWhileOffWithNothingIndexed() async {
@@ -716,6 +738,7 @@ private final class StubBackend: SemanticSearchSettingsBackend, @unchecked Senda
     }
     var freeBytes: Int64 = 10_000_000_000
     var previewCoverage: SemanticCoverage?
+    var failCoverageRead = false
     var storageDetailReads = 0
     var failStorageDetails = false
     func smarterSearchStorageDetails() async throws -> SmarterSearchStorageEstimate {
@@ -723,7 +746,10 @@ private final class StubBackend: SemanticSearchSettingsBackend, @unchecked Senda
         if failStorageDetails { throw CocoaError(.fileReadUnknown) }
         return try await smarterSearchStorageEstimate()
     }
-    func smarterSearchCoverage() async throws -> SemanticCoverage { previewCoverage ?? SemanticCoverage(total: 0) }
+    func smarterSearchCoverage() async throws -> SemanticCoverage {
+        if failCoverageRead { throw CocoaError(.fileReadUnknown) }
+        return previewCoverage ?? SemanticCoverage(total: 0)
+    }
     func smarterSearchStorageEstimate() async throws -> SmarterSearchStorageEstimate {
         SmarterSearchStorageEstimate(coverage: previewCoverage ?? SemanticCoverage(total: 0),
             missingModelBytes: 0, freeBytes: freeBytes, rerankerReady: hasReranker)
