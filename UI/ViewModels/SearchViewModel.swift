@@ -2686,7 +2686,7 @@ public class SearchViewModel: ObservableObject {
             if let rawValue = cachedContentTypeRaw, let type = ContentType(rawValue: rawValue) {
                 contentType = type
             }
-            retrievalMode = cachedRetrievalModeRaw.flatMap(SearchRetrievalMode.init(rawValue:)) ?? Self.defaultRetrievalMode
+            retrievalMode = cachedRetrievalModeRaw.flatMap(SearchRetrievalMode.init(rawValue:)) ?? cachedResults.query.retrievalMode
             if let rawValue = cachedSearchModeRaw, let mode = SearchMode(rawValue: rawValue) {
                 searchMode = mode
             }
