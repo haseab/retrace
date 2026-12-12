@@ -851,6 +851,7 @@ Quick-filter shortcuts defer to focused text editors and are consumed by the tim
 panel before native key-equivalent handling.
 
 The search filter bar exposes Hybrid, Keywords (FTS), and Semantic candidate selection separately from order and text reranking. SearchViewModel caches the selection, propagates it through pagination/deeplinks, and records search_retrieval_mode_changed.
+New and reset UI searches default to Keywords (FTS), all matches, newest first, even when Smarter Search is available. Explicit cached selections are restored. CLI searches retain hybrid retrieval and relevance ordering by default.
 
 CLI timeline links preserve an optional FrameSource through frame lookup and navigation filters; legacy links without a source retain their existing behavior. App-hosted CLI image exports carry the resolved source as well as the frame ID.
 

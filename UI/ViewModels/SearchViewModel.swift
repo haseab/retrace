@@ -290,16 +290,13 @@ public class SearchViewModel: ObservableObject {
     @Published public var availableTags: [Tag] = []  // Available tags for filter dropdown
 
     // Search mode (tabs)
-    @Published public var retrievalMode: SearchRetrievalMode = .hybrid
+    @Published public var retrievalMode: SearchRetrievalMode = SearchViewModel.defaultRetrievalMode
     @Published public var searchMode: SearchMode = SearchViewModel.defaultSearchMode
 
-    /// The order a search starts in. With semantic search on and able to run (helper in this build, model
-    /// downloaded), results are ranked by relevance: that is the only order in which matches found by meaning
-    /// are ranked together with keyword matches, and a date order says nothing about how well a description
-    /// fits. Otherwise the default stays newest first, as before.
-    public static var defaultSearchMode: SearchMode {
-        ServiceContainer.isSemanticSearchUsable ? .relevant : .all
-    }
+    /// New UI searches start with all keyword matches, newest first, regardless of semantic availability.
+    /// Semantic and hybrid retrieval remain explicit choices here; the CLI keeps its own defaults.
+    public static let defaultRetrievalMode: SearchRetrievalMode = .fts
+    public static let defaultSearchMode: SearchMode = .all
 
     // Sort order (for "all" mode)
     @Published public var sortOrder: SearchSortOrder = .newestFirst
@@ -2168,7 +2165,7 @@ public class SearchViewModel: ObservableObject {
     }
 
     public func resetSearchOrderToDefault() {
-        retrievalMode = .hybrid
+        retrievalMode = Self.defaultRetrievalMode
         searchMode = Self.defaultSearchMode
         sortOrder = .newestFirst
     }
@@ -2689,7 +2686,7 @@ public class SearchViewModel: ObservableObject {
             if let rawValue = cachedContentTypeRaw, let type = ContentType(rawValue: rawValue) {
                 contentType = type
             }
-            retrievalMode = cachedRetrievalModeRaw.flatMap(SearchRetrievalMode.init(rawValue:)) ?? .hybrid
+            retrievalMode = cachedRetrievalModeRaw.flatMap(SearchRetrievalMode.init(rawValue:)) ?? cachedResults.query.retrievalMode
             if let rawValue = cachedSearchModeRaw, let mode = SearchMode(rawValue: rawValue) {
                 searchMode = mode
             }
