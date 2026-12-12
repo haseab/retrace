@@ -5,6 +5,41 @@ import App
 
 @MainActor
 final class SearchPaginationCancellationTests: XCTestCase {
+    func testDefaultSearchSubmitsFullTextNewestFirst() async {
+        let results = makeResults(queryText: "cobalt", sortOrder: .newestFirst, frameIDs: [], nextCursor: nil)
+        let executor = SearchExecutorStub(initialResults: results, staleLoadMoreResults: results, refreshedResults: results)
+        let viewModel = SearchViewModel(coordinator: AppCoordinator(), executeSearch: { query in
+            try await executor.execute(query)
+        })
+        viewModel.searchQuery = "cobalt"
+        await viewModel.performSearch(query: "cobalt", trigger: "initial-search")
+
+        let queries = await executor.recordedQueries
+        XCTAssertEqual(queries.count, 1)
+        XCTAssertEqual(queries.first?.retrievalMode, .fts)
+        XCTAssertEqual(queries.first?.mode, .all)
+        XCTAssertEqual(queries.first?.sortOrder, .newestFirst)
+    }
+
+    func testNewAndResetSearchUseKeywordsNewestFirst() {
+        let viewModel = SearchViewModel(coordinator: AppCoordinator())
+
+        XCTAssertEqual(viewModel.retrievalMode, .fts)
+        XCTAssertEqual(viewModel.searchMode, .all)
+        XCTAssertEqual(viewModel.sortOrder, .newestFirst)
+
+        for mode in [SearchRetrievalMode.semantic, .hybrid] {
+            viewModel.retrievalMode = mode
+            viewModel.searchMode = .relevant
+            viewModel.sortOrder = .oldestFirst
+            viewModel.resetSearchOrderToDefault()
+
+            XCTAssertEqual(viewModel.retrievalMode, .fts)
+            XCTAssertEqual(viewModel.searchMode, .all)
+            XCTAssertEqual(viewModel.sortOrder, .newestFirst)
+        }
+    }
+
     func testFreshSearchCancelsInFlightLoadMoreAndIgnoresStaleCompletion() async throws {
         let queryText = "lishy"
         let nextCursor = SearchPageCursor(

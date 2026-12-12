@@ -323,8 +323,10 @@ background indexing. Image export requires the app to be running. Relative expor
 paths resolve from your terminal's current directory; existing files require
 `--overwrite`.
 
-Select candidate sources with `--retrieval hybrid|fts|semantic` (default: hybrid).
-The search overlay offers the same Hybrid, Keywords, and Semantic choices.
+Select candidate sources with `--retrieval hybrid|fts|semantic` (default: hybrid,
+ordered by relevance). The search overlay offers the same Hybrid, Keywords, and
+Semantic choices, but new and reset UI searches default to Keywords, newest first,
+even when Smarter Search is enabled. Reopening a cached search preserves its selection.
 FTS requires all separate terms by default; unquoted uppercase `AND` is explicit
 intersection and `OR` is union. AND binds more tightly than OR. Quoted phrases,
 including quoted operator words, stay literal; exclusions apply to every branch.

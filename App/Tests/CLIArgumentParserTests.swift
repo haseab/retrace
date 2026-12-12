@@ -119,6 +119,7 @@ final class CLIArgumentParserTests: XCTestCase {
                 return XCTFail("Expected search request")
             }
             XCTAssertEqual(request.retrievalMode, expected)
+            XCTAssertEqual(request.sort, .relevance, "CLI retrieval should retain relevance ordering by default")
         }
         XCTAssertThrowsError(try parser.parse(arguments: ["search", "cobalt", "--retrieval", "unknown"]))
         XCTAssertThrowsError(try parser.parse(arguments: ["search", "cobalt", "--retrieval"]))
