@@ -485,6 +485,8 @@ public actor RetraceCLIService {
         )
     }
 
+    private static let answerLinkGuidance = CLIAnswerContract.instructions
+
     public func open(_ request: CLIOpenRequest) async throws -> CLIOpenOutput {
         try await ensureInitialized()
 
@@ -581,6 +583,7 @@ public actor RetraceCLIService {
                 usage: "retrace <command> [options]",
                 notes: [
                     "All commands emit JSON.",
+                    Self.answerLinkGuidance,
                     "Search candidate sources: --retrieval hybrid|fts|semantic. Hybrid is the default; FTS enforces keyword AND/OR and semantic matches meaning.",
                     "Use `retrace search --help` for search flags and strategy topics; `retrace usage --help` for analytics commands and calculation guidance.",
                     "Use `retrace <command> --help` or `retrace help <command>` for command-specific details."
@@ -612,6 +615,7 @@ public actor RetraceCLIService {
                 summary: "Follow these steps to find remembered content.",
                 usage: "retrace search <query...> [--retrieval hybrid|fts|semantic] [filters]",
                 notes: [
+                    Self.answerLinkGuidance,
                     "1. START SMALL: choose one or two distinctive words for FTS, or a concise natural-language description for semantic retrieval. Use hybrid when both routes may help. Read `retrace help search syntax` before using phrases or Boolean operators.",
                     "2. TOO MANY: if the user remembers exact wording, use --exact --retrieval fts to require the whole query as a token phrase. Otherwise require reliable words with implicit AND. Add only known --range/--app/--url/--window clues; ask for missing clues rather than inventing them.",
                     "3. WRONG ORDER: keep reliable keywords as the FTS query and put the remembered meaning in --semantic-rank. Example: invoice subscription is the text requirement; charged twice is the ranking description. Requires --retrieval fts, relevance sort (default), and enabled Smarter Search. All FTS filters remain in effect.",
@@ -761,6 +765,7 @@ public actor RetraceCLIService {
                 summary: "Search indexed text and meaning, constrained by recorded metadata filters.",
                 usage: "retrace search <query...> [--retrieval hybrid|fts|semantic] [--semantic-rank <description>] [--rerank on|off] [filters]",
                 notes: [
+                    Self.answerLinkGuidance,
                     "1. ROUTE: remembered words -> search --retrieval fts; remembered meaning -> search --retrieval semantic; both or uncertain -> search --retrieval hybrid (default). Semantic requires enabled Smarter Search; hybrid can fall back to FTS when it is off.",
                     "2. TASK: past content -> retrace help search strategy; a picture/scene -> retrace help search visual; time spent or calculations -> retrace usage --help. A known time with no words -> jump --at, then around.",
                     "3. SCOPE: use only remembered dates, apps, URL/domain, window titles, or visible words. Read `retrace help search syntax` for AND/OR and phrases; `retrace help search filters` for metadata; `retrace help search dates` for time boundaries.",
@@ -847,6 +852,7 @@ public actor RetraceCLIService {
                 summary: "Usage analytics and raw activity exports for apps, websites, tabs, sessions, screen time, and switches.",
                 usage: "retrace usage <apps|websites|tabs|sessions|screen-time|switches> ...",
                 notes: [
+                    Self.answerLinkGuidance,
                     "App totals: usage apps. Site totals within a browser: usage websites. Individual tabs or windows: usage tabs. Daily totals: usage screen-time. Activity detail: usage sessions. App transitions: usage switches.",
                     "Specify --from and --to with dates and optional times. Check the returned resolved time window before calculating; distinguish a single period from daily or hourly groups and use explicit dates for repeatable comparisons.",
                     "Use usage sessions for custom calculations such as hourly groups or averages. Follow its limit/offset pagination and check returned counts before claiming a complete export. Do not treat a limited list of top apps or transitions as the entire dataset.",

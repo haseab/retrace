@@ -679,11 +679,15 @@ public struct CLICommandEnvelope<Payload: Encodable>: Encodable {
     public let command: String
     public let generatedAt: Date
     public let result: Payload
+    public let answerInstructions: String
+    public let deepLinks: [CLIAnswerLink]
 
     public init(command: String, generatedAt: Date = Date(), result: Payload) {
         self.command = command
         self.generatedAt = generatedAt
         self.result = result
+        self.answerInstructions = CLIAnswerContract.instructions
+        self.deepLinks = CLIAnswerLink.unique((result as? any CLIAnswerLinkProviding)?.answerLinks ?? [])
     }
 }
 
@@ -759,6 +763,8 @@ public struct CLIErrorEnvelope: Encodable {
     public let command: String?
     public let generatedAt: Date
     public let error: CLIErrorPayload
+    public let answerInstructions = CLIAnswerContract.instructions
+    public let deepLinks: [CLIAnswerLink] = []
 
     public init(command: String? = nil, generatedAt: Date = Date(), error: CLIErrorPayload) {
         self.command = command

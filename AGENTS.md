@@ -196,6 +196,7 @@ retrace/
 │   ├── RetentionDeletionJournal.swift # Durable retries for database-first video deletion
 │   ├── RetentionManager.swift   # Data retention policies
 │   └── Tests/
+│       ├── CLIAnswerLinksTests.swift # Per-response answer instructions and source-preserving deep-link contracts
 │       ├── CLIArgumentParserTests.swift # CLI argument parsing, help/usage parsing, isolated config and unsafe-setting guards
 │       ├── CLIImageExportIPCTests.swift # App-backed image export IPC round trips and traversal, identity, size, symlink, age guards
 │       ├── CLILauncherManagerTests.swift # Terminal command launcher install/repair/remove coverage
@@ -662,6 +663,8 @@ Capture, Shared, Database and Processing jointly carry geometry-only, front-to-b
 Shared/Processing ledger coordination: fire-and-forget telemetry is capped at 256 pending writes. `MemoryLedger.remove` is async and waits for capacity and completion rather than dropping cleanup; `removeOrdered` uses the same bounded admission. OCR crop cleanup awaits removal on success, failure and cancellation before releasing its two-request limiter. Ordered non-removal writes remain lossless and their callers must await them. This is maintenance instrumentation, with no new user action or daily metric.
 
 CLI and app searches share uppercase AND/OR parsing (implicit AND, AND precedence) and independently select hybrid, FTS-only, or semantic-only retrieval. Boolean requirements apply to FTS; semantic results retain meaning-based matching. Legacy SearchQuery/deeplink payloads default to hybrid.
+
+Every CLI success/error JSON envelope includes `answerInstructions` and `deepLinks`. `App/CLI/CLIAnswerLinks.swift` builds source-aware frame links for search, jump, around, extraction and inspection, and dashboard range links for usage. Keep the response contract independent of help discovery; preserve the existing result/error payload keys.
 
 The CLI search playbook is included in `retrace search --help`. Focused help topics use `retrace help search <topic>`: strategy, syntax, filters, dates, limits, visual, and troubleshooting. Analytics and calculation guidance lives in `retrace usage --help`, alongside the usage command list. Help topics are documentation paths, not executable search subcommands. Keep examples aligned with the shared query tokenizer, DataAdapter retrieval/filter behavior, and CLITimeParser; search cursors are returned but are not accepted as CLI resume arguments.
 
