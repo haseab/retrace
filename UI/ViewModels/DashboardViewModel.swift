@@ -2124,10 +2124,10 @@ public class DashboardViewModel: ObservableObject {
         let calendar = Calendar.current
 
         let dbEstimateStartedAt = CFAbsoluteTimeGetCurrent()
-        let dbEstimates: [(date: Date, value: Int64)]
+        let dbEstimates: [(date: Date, value: Int64, recurring: Int64?)]
         if let firstDay = days.first, let lastDay = days.last {
             dbEstimates = try await trace.measure("storage.daily_db_estimates") {
-                try await coordinator.getDailyDBStorageEstimatedBytes(from: firstDay, to: lastDay)
+                try await coordinator.dailyStorageGrowth(from: firstDay, to: lastDay)
             }
         } else {
             dbEstimates = []
@@ -2142,7 +2142,7 @@ public class DashboardViewModel: ObservableObject {
             criticalThresholdMs: 2000
         )
         let dbEstimateByDay = Dictionary(
-            uniqueKeysWithValues: dbEstimates.map { (calendar.startOfDay(for: $0.date), $0.value) }
+            uniqueKeysWithValues: dbEstimates.map { (calendar.startOfDay(for: $0.date), $0) }
         )
 
         var dataPoints: [DailyDataPoint] = []
@@ -2160,13 +2160,14 @@ public class DashboardViewModel: ObservableObject {
                 warningThresholdMs: 250,
                 criticalThresholdMs: 1000
             )
-            let dbEstimate = dbEstimateByDay[calendar.startOfDay(for: day)] ?? 0
+            let dbEstimate = dbEstimateByDay[calendar.startOfDay(for: day)]
             dataPoints.append(
                 DailyDataPoint(
                     date: day,
-                    value: dayStorage + dbEstimate,
+                    value: dayStorage + (dbEstimate?.value ?? 0),
                     storageBreakdown: DailyStorageBreakdown(
-                        databaseBytes: dbEstimate,
+                        databaseBytes: dbEstimate?.value ?? 0,
+                        recurringDatabaseBytes: dbEstimate?.recurring,
                         mp4Bytes: dayStorage
                     )
                 )
@@ -2541,6 +2542,7 @@ public struct WindowUsageData: Identifiable, Sendable {
 
 struct DailyStorageBreakdown: Equatable, Sendable {
     let databaseBytes: Int64
+    let recurringDatabaseBytes: Int64?
     let mp4Bytes: Int64
 }
 

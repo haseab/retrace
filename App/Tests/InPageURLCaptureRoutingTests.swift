@@ -215,6 +215,46 @@ final class DBStorageSnapshotLoggingTests: XCTestCase {
     }
 }
 
+final class EmbeddingForecastTests: XCTestCase {
+    func testOnlyHistoricalWritesChangeForecastSampling() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let yesterday = try XCTUnwrap(calendar.date(byAdding: .day, value: -1, to: today))
+        let cutoff = yesterday.addingTimeInterval(300)
+        let tracker = EmbeddingForecast(defaults: defaults)
+        tracker.startTracking(at: yesterday)
+        tracker.record(oldestFrame: today, cutoff: cutoff, at: today)
+        XCTAssertTrue(tracker.excludedDays(cutoff: cutoff, now: today).isEmpty)
+        tracker.record(oldestFrame: yesterday, cutoff: cutoff, at: today)
+        let excluded = EmbeddingForecast(defaults: defaults).excludedDays(cutoff: cutoff, now: today)
+        XCTAssertEqual(excluded, [today])
+        let samples: [(date: Date, value: Int64)] = [(yesterday, 200), (today, 2_000_000_200)]
+        let result = EmbeddingForecast.growth(samples, excluding: excluded, from: yesterday)
+        XCTAssertEqual(result.map(\.value), [200, 2_000_000_200])
+        XCTAssertEqual(result.map(\.recurring), [200, 200])
+    }
+
+    func testUpgradeDoesNotProjectUntrackedHistoryOrInventBaseline() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let today = Calendar.current.startOfDay(for: Date())
+        let yesterday = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: -1, to: today))
+        let tracker = EmbeddingForecast(defaults: defaults)
+        tracker.startTracking(at: today.addingTimeInterval(3600))
+        let excluded = tracker.excludedDays(cutoff: yesterday, now: today)
+        XCTAssertTrue(excluded.isSuperset(of: [yesterday, today]))
+        let result = EmbeddingForecast.growth([(today, 1_000_000)], excluding: excluded, from: today)
+        XCTAssertNil(result.first?.recurring)
+        let prior = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: -2, to: today))
+        let withBaseline = EmbeddingForecast.growth([(prior, 50), (today, 1_000_000)], excluding: excluded, from: today)
+        XCTAssertEqual(withBaseline.map(\.recurring), [50])
+    }
+}
+
 final class DBStorageSnapshotEstimateTests: XCTestCase {
     private func makeServices(storageRoot: URL) -> ServiceContainer {
         let crashReportDirectory = storageRoot.appendingPathComponent("crash_reports", isDirectory: true).path

@@ -69,11 +69,15 @@ public actor SemanticIndexer {
     private let isImagesEnabled: @Sendable () -> Bool
     private let isReady: @Sendable (EmbeddingKind) -> SemanticIndexStatus.State?
     private let isOnPower: @Sendable () -> Bool
+    private let didIndexHistory: @Sendable () -> Void
+    private let didStoreOldestFrame: @Sendable (Date) -> Void
     private let resourcePauseReason: @Sendable () -> String?
 
     private var task: Task<Void, Never>?
     private var idleWait: Task<Void, Never>?
     private var settingsChanged = false
+    private var passRunning = false
+    private var preferMigration = false
     private var state: SemanticIndexStatus.State = .off
     private var detail: String?
     private var currentRecordingDate: Date?
@@ -104,6 +108,8 @@ public actor SemanticIndexer {
         isImagesEnabled: @escaping @Sendable () -> Bool = { SemanticSearchSettings.isImagesEnabled },
         isReady: @escaping @Sendable (EmbeddingKind) -> SemanticIndexStatus.State?,
         isOnPower: @escaping @Sendable () -> Bool = { !PowerStateMonitor.shared.isOnBattery },
+        didIndexHistory: @escaping @Sendable () -> Void = {},
+        didStoreOldestFrame: @escaping @Sendable (Date) -> Void = { _ in },
         resourcePauseReason: @escaping @Sendable () -> String? = { nil }
     ) {
         self.store = store
@@ -114,6 +120,8 @@ public actor SemanticIndexer {
         self.isImagesEnabled = isImagesEnabled
         self.isReady = isReady
         self.isOnPower = isOnPower
+        self.didIndexHistory = didIndexHistory
+        self.didStoreOldestFrame = didStoreOldestFrame
         self.resourcePauseReason = resourcePauseReason
     }
 
@@ -132,9 +140,10 @@ public actor SemanticIndexer {
 
     /// Wake the existing loop without cancelling an embedding batch or starting a second worker.
     public func settingsDidChange() {
+        // A settings notification must never restart a stopped worker during removal or shutdown.
+        guard task != nil else { return }
         settingsChanged = true
         idleWait?.cancel()
-        start()
     }
 
     private func waitBeforeNextPass(_ duration: Duration) async {
@@ -192,6 +201,8 @@ public actor SemanticIndexer {
     private enum Step {
         /// Records were written. `backfill`: they were history rather than new frames.
         case embedded(backfill: Bool)
+        case vectorPage
+        case unavailable(SemanticIndexStatus.State)
         /// There was a batch, but nothing could be written (its frames changed while they were being embedded).
         case stalled
         case nothing
@@ -201,6 +212,10 @@ public actor SemanticIndexer {
     /// it is public so a caller (a test, a one-off import) can drive indexing itself.
     @discardableResult
     public func runPass() async -> Duration {
+        guard !passRunning, !Task.isCancelled else { return configuration.idleInterval }
+        passRunning = true
+        defer { passRunning = false }
+        currentRecordingDate = nil
         guard isEnabled() else {
             // Every pass while off, not only the first: the search box may have loaded the vectors and started
             // the model between two passes, without this loop ever seeing the feature on.
@@ -209,25 +224,7 @@ public actor SemanticIndexer {
             return configuration.idleInterval
         }
         await service.releaseIndexIfIdle()
-        if let blocked = isReady(.text) {
-            set(blocked)
-            return configuration.idleInterval
-        }
-        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
-        if let reason = SmarterSearchSettings.pauseReason(defaults: defaults, onPower: isOnPower(),
-                lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) {
-            await service.releaseModelsUnlessSearching()
-            set(.paused, detail: reason)
-            return configuration.idleInterval
-        }
-        if SemanticMemoryPressure.shared.isPressured
-            || ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
-            await service.releaseModelsUnlessSearching()
-            set(.paused, detail: "Paused to save power")
-            return configuration.idleInterval
-        }
-
-        if let reason = resourcePauseReason() {
+        if let reason = pauseReason() {
             await service.releaseModelsUnlessSearching()
             set(.paused, detail: reason)
             return configuration.idleInterval
@@ -239,10 +236,18 @@ public actor SemanticIndexer {
         // Clear a previous pause before model startup or a batch can take time.
         set(.indexing)
         do {
-            let outcome = try await nextStep()
+            let outcome = try await scheduledStep()
             switch outcome.step {
+            case .unavailable(let reason):
+                set(reason)
+                return configuration.idleInterval
+            case .vectorPage:
+                didIndexHistory()
+                set(.indexing, detail: "Preparing search index")
+                return .milliseconds(25)
             case .embedded(let backfill):
                 set(.indexing)
+                let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
                 let level = defaults.object(forKey: "ocrProcessingLevel") as? Int ?? 3
                 let efficient = level <= 2 && !(defaults.bool(forKey: "autoMaxOCR") && isOnPower())
                 return efficient ? .seconds(2) : (backfill ? configuration.backfillInterval : .zero)
@@ -266,6 +271,46 @@ public actor SemanticIndexer {
             set(.failed, detail: "\(error)")
             return configuration.retryInterval
         }
+    }
+
+    private nonisolated func pauseReason() -> String? {
+        if let reason = SmarterSearchSettings.pauseReason(onPower: isOnPower(),
+                lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) { return reason }
+        if SemanticMemoryPressure.shared.isPressured || ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+            return "Paused to save power"
+        }
+        return resourcePauseReason()
+    }
+
+    /// One worker owns both queues. Alternate when both have work, and let an
+    /// idle embedding queue yield its turn immediately. Migration needs no encoder.
+    private func scheduledStep() async throws -> (step: Step, waitingDetail: String?) {
+        let blocked = isReady(.text)
+        guard let disk = store as? any VectorSearchStore, try await disk.hasPendingVectorWork() else {
+            preferMigration = false
+            if let blocked { return (.unavailable(blocked), nil) }
+            return try await nextStep()
+        }
+        let onPower = isOnPower()
+        if blocked == nil && (!preferMigration || !onPower) {
+            preferMigration = true
+            let outcome = try await nextStep()
+            guard case .nothing = outcome.step else { return outcome }
+            if await service.shouldYieldToSearch(interval: configuration.searchYieldInterval) {
+                return (.nothing, "Giving search priority")
+            }
+        }
+        guard onPower else { return (.nothing, "Search index upgrade is waiting for power") }
+        preferMigration = false
+        currentRecordingDate = nil
+        set(.indexing, detail: "Updating the search index from saved embeddings")
+        if try await disk.advanceVectorIndex(whileAllowed: { [self] in
+            isEnabled() && isOnPower() && pauseReason() == nil
+        }) {
+            return (.vectorPage, nil)
+        }
+        if let blocked { return (.unavailable(blocked), nil) }
+        return (.nothing, nil)
     }
 
     /// The most useful batch that can be done right now, and why anything is being held back.
@@ -466,7 +511,9 @@ public actor SemanticIndexer {
         // Before anything is written, the vectors these frames have in memory are forgotten. A search that
         // has already scored one of them then finds it gone when it checks, instead of trusting a score made
         // from the old text because the database has a (new) vector for the frame.
+        guard isEnabled(), pauseReason() == nil else { throw CancellationError() }
         await service.willStore(records)
+        try Task.checkCancellation()
         // The store writes only records whose frame still has the text (and pixels) they were made from.
         var stored = try await store.storeFrameEmbeddings(records, from: sources, model: model)
 
@@ -485,6 +532,9 @@ public actor SemanticIndexer {
                 from: sources,
                 model: model
             )
+        }
+        if let oldest = stored.compactMap({ $0.vector.isEmpty ? nil : sourceOfFrame[$0.frameID]?.createdAt }).min() {
+            didStoreOldestFrame(oldest)
         }
         await service.didStore(stored)
         forgetWaiting(stored, kind: kind)

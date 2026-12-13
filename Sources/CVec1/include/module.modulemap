@@ -1,0 +1,4 @@
+module CVec1 {
+    header "CVec1.h"
+    export *
+}

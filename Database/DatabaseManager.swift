@@ -471,6 +471,7 @@ public actor DatabaseManager: DatabaseProtocol {
         try await migrationRunner.runMigrations()
         try AccessibilitySnapshotQueries.ensureSchema(db: db!)
         try FrameOCRRegionQueries.ensureSchema(db: db!)
+        try Vec1Store.install(db!)
         Log.debug("[DatabaseManager] Migrations complete", category: .database)
 
         try FrameQueries.ensureInPageURLSchema(db: db!)

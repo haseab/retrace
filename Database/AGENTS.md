@@ -42,6 +42,7 @@ Database/
 │   ├── SegmentQueries.swift   # Segment CRUD operations
 │   ├── DailyMetricsQueries.swift # Metric events and local-day counts, with optional exact timestamp bounds
 │   ├── DocumentQueries.swift  # Document/FTS operations
+│   ├── Vec1Store.swift       # SQLCipher Vec1 indexes, migration cursor, training and retrieval
 │   └── EmbeddingQueries.swift # Indexer cursors, guarded vector writes, reads and deletes
 └── Tests/                    # Real SQLite production V21 and legacy embedding V20 upgrade coverage
     ├── AsyncQueuePipelineTests.swift
@@ -705,3 +706,8 @@ Capture-time AX: `Queries/AccessibilitySnapshotQueries.swift` owns the idempoten
 `Queries/FrameOCRRegionQueries.swift` owns the idempotent `frame_ocr_regions` auxiliary table (16 KiB/16-window bound, version 2 envelope) and explicit delete trigger. Native frame, AX reference, and OCR geometry inserts commit atomically. Geometry survives OCR completion for deterministic replay, but is deleted with its frame even when foreign keys are disabled. Absent/malformed geometry and the old fragment-array format use legacy OCR; an empty versioned window list means no eligible application windows. Ordered overlapping bounds round-trip without losing ownership order. `Tests/FrameOCRRegionTests.swift` exercises real SQLite round trips and deletion. `window_ocr` daily metrics contain aggregate counts/timing only.
 
 V22 creates embeddings after production V20/V21. Its idempotent DDL retains existing Dev vectors, and repairs the recognizable full processing-status index left by unreleased embedding-V20 databases. Upgrade tests cover production V21, legacy embedding V20, preserved history/vectors and repeat application.
+
+
+### Vec1 search indexes
+
+`Queries/Vec1Store.swift` installs additive per-kind virtual tables after V22. Register the statically linked CVec1 module on each native writer and reader. The canonical Float16 rows and derived Float32 indexes share one database. Triggers keep changes and deletes atomic. The background indexer advances one persisted page per pass and trains a 256-bucket model per kind after 25,600 valid vectors. Use nprobe=256 for all buckets. A migration page and its cursor commit together. Check cancellation and the caller’s resource policy before saving the cursor and after training. A cursor of -1 means copying has finished. Training may still be pending. Keep model changes, retries, scoped ranking and read-only reopen covered in FrameEmbeddingTests.

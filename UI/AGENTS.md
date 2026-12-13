@@ -781,7 +781,7 @@ The opt-in `SemanticSearchSettingsModelTests.testInteractiveSmarterSearchPreview
 
 Dashboard observes the shared Smart Search preparation state while visible. Its active status hint opens System Monitor at the stable Smarter Search progress anchor. Model download rows retain verified completion across stage changes and pauses; progress navigation records the fixed `progress_opened` daily-metrics action.
 
-Smarter Search monitors refresh on OCRPowerSettingsNotification.didApply, so power-setting changes do not wait for the paused-card polling interval.
+Smarter Search monitors refresh on OCRPowerSettingsNotification.didApply, so power-setting changes do not wait for the paused-card polling interval. During a Vec1 upgrade, show pending saved embeddings separately from text and screenshot coverage. Pause and resume use the persisted preparation setting and wake the shared indexer without restarting completed downloads.
 
 Native Settings commands route to the dashboard settings page through LaunchMenuRouting. The Settings scene uses NativeSettingsRouteView to close and redirect restored or externally opened native windows; it must never contain an empty placeholder. UI/Tests/Settings/NativeSettingsRoutingTests.swift exercises the real AppKit window close and coalesced navigation behavior.
 

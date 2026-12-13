@@ -116,7 +116,7 @@ retrace/
 │       ├── ProcessingProtocol.swift
 │       ├── SearchProtocol.swift
 │       ├── TextReranking.swift    # Local raw-score text reranking protocol and settings
-│       ├── SemanticSearchProtocol.swift # Semantic search settings, EmbeddingStoreProtocol, ScopedSemanticRanking, SemanticMatch, index status
+│       ├── SemanticSearchProtocol.swift # Semantic search settings, EmbeddingStoreProtocol, VectorSearchStore, ScopedSemanticRanking, SemanticMatch, index status
 │       └── MigrationProtocol.swift
 │
 ├── Database/                    # SQLite + FTS5 storage
@@ -128,7 +128,7 @@ retrace/
 │   ├── IDMappingService.swift   # ID mapping between sources
 │   ├── Schema.swift             # Current schema definition
 │   ├── Migrations/              # Through V22_FrameEmbeddings.swift, following production V20/V21
-│   ├── Queries/                 # Includes EmbeddingQueries.swift, DisplayQueries.swift and FrameOCRRegionQueries.swift
+│   ├── Queries/                 # Includes Vec1Store.swift, EmbeddingQueries.swift, DisplayQueries.swift and FrameOCRRegionQueries.swift
 │   └── Tests/                   # Real SQLite migrations, embedding lifecycle and retention guards
 │
 ├── Storage/                     # File I/O, HEVC encoding
@@ -219,10 +219,9 @@ retrace/
 │       └── UnexpectedRecordingStopHeuristicTests.swift # Watchdog and automatic write-recovery pipeline integration coverage
 │
 ├── Sources/
+│   ├── CVec1/                   # Pinned Vec1 C source, SQLCipher bridge, include/CVec1.h and module.modulemap
 │   ├── CLlamaEmbedding/         # Module map for the llama.cpp static library in Vendors/llamacpp
-│   └── RetraceEmbeddingHelper/  # Embedding model (text + image encoder) as a child process; built only when llama.cpp is (SwiftPM; the Xcode target always builds it)
-│
-├── Sources/                     # Swift executable entrypoints
+│   ├── RetraceEmbeddingHelper/  # Embedding model (text + image encoder) as a child process; built only when llama.cpp is (SwiftPM; the Xcode target always builds it)
 │   ├── RetraceCLI/              # JSON terminal executable; flushes diagnostics before exit
 │   ├── QueryRewindApps/         # Rewind database inspection helper
 │   └── TestMostRecentFrame/     # Latest-frame probe helper
@@ -380,8 +379,8 @@ SEMANTIC SEARCH (optional, off by default):
             image      the screenshot, once OCR is done and any redaction is burned in   (0.24–0.34 s a frame measured, on power)
             → RetraceEmbeddingHelper (EmbeddingGemma 2 on llama.cpp, separate process)
             → 256-dim float16 vector per frame and kind in frame_embedding
-  Query:    SemanticSearchService embeds the query, scores every vector (held in memory around searches), returns
-            frames that stand out
+  Query:    App and CLI search both Vec1 indexes with all 256 buckets and rescore candidates from frame_embedding.
+            Scoped ranking scores all eligible IDs. The indexer copies old vectors in resumable batches.
             → DataAdapter.search applies the query's filters and adds them to page 1 of the results
               (Relevance order: reciprocal rank fusion with the keyword order; date order: after the keyword matches)
 ```

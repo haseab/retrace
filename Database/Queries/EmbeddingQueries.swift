@@ -391,7 +391,7 @@ enum EmbeddingQueries {
             let placeholders = chunk.map { _ in "?" }.joined(separator: ", ")
             let sql = """
                 SELECT frameId FROM frame_embedding
-                WHERE kind = ? AND model = ? AND state = 0 AND frameId IN (\(placeholders));
+                WHERE +kind = ? AND model = ? AND state = 0 AND frameId IN (\(placeholders));
                 """
             var statement: OpaquePointer?
             defer { sqlite3_finalize(statement) }
@@ -664,7 +664,9 @@ extension DatabaseManager: EmbeddingStoreProtocol {
               SUM(CASE WHEN i.state=2 THEN 1 ELSE 0 END),
               SUM(CASE WHEN f.createdAt<=?3 THEN 1 ELSE 0 END),
               SUM(CASE WHEN f.createdAt<=?3 AND t.state=0 THEN 1 ELSE 0 END),
-              SUM(CASE WHEN f.createdAt<=?3 AND i.state=0 THEN 1 ELSE 0 END)
+              SUM(CASE WHEN f.createdAt<=?3 AND i.state=0 THEN 1 ELSE 0 END),
+              (SELECT members FROM vec1_progress WHERE kind=0 AND cursor>=0),
+              (SELECT members FROM vec1_progress WHERE kind=1 AND cursor>=0)
             FROM doc_segment ds JOIN frame f ON f.id=ds.frameId
             LEFT JOIN frame_embedding t ON t.frameId=f.id AND t.docid=ds.docid AND t.kind=0 AND t.model=?1
             LEFT JOIN frame_embedding i ON i.frameId=f.id AND i.docid=ds.docid AND i.kind=1 AND i.model=?2
@@ -706,7 +708,7 @@ extension DatabaseManager: EmbeddingStoreProtocol {
         guard sqlite3_step(pendingStatement) == SQLITE_ROW else {
             throw DatabaseError.queryFailed(query: pendingSQL, underlying: String(cString: sqlite3_errmsg(db)))
         }
-        return SemanticCoverage(total: Int(sqlite3_column_int64(statement, 0)),
+        var coverage = SemanticCoverage(total: Int(sqlite3_column_int64(statement, 0)),
             text: Int(sqlite3_column_int64(statement, 1)), images: Int(sqlite3_column_int64(statement, 2)),
             skippedText: Int(sqlite3_column_int64(statement, 3)), skippedImages: Int(sqlite3_column_int64(statement, 4)),
             pendingImages: Int(sqlite3_column_int64(statement, 5)), awaitingOCR: Int(sqlite3_column_int64(pendingStatement, 0)),
@@ -715,6 +717,11 @@ extension DatabaseManager: EmbeddingStoreProtocol {
             recentFrames: Int(sqlite3_column_int64(pendingStatement, 1)),
             observedDays: sqlite3_column_type(pendingStatement, 2) == SQLITE_NULL ? nil
                 : min(30, max(0, (now - sqlite3_column_double(pendingStatement, 2)) / 86_400_000)))
+        for (column, existing) in [(Int32(9), coverage.text), (Int32(10), coverage.images)]
+            where sqlite3_column_type(statement, column) != SQLITE_NULL {
+            coverage.pendingIndexVectors += max(0, existing - Int(sqlite3_column_int64(statement, column)))
+        }
+        return coverage
         }
     }
 
@@ -731,6 +738,6 @@ extension DatabaseManager: EmbeddingStoreProtocol {
     }
 
     public func deleteAllFrameEmbeddings(kind: EmbeddingKind?) async throws {
-        try EmbeddingQueries.deleteAll(db: try embeddingConnection(), kind: kind)
+        try Vec1Store.clear(try embeddingConnection(), kind: kind)
     }
 }

@@ -11,6 +11,60 @@ import AppKit
 import ImageIO
 import CryptoKit
 
+// MARK: - Storage forecast
+
+/// DB snapshots cannot separate recording writes from one-time indexing. Keep the
+/// full delta for charts, substituting ordinary DB growth only for projections.
+struct EmbeddingForecast {
+    let defaults: UserDefaults
+    private let startedKey = "embeddingStorageTrackingStarted"
+    private let daysKey = "embeddingHistoryWriteDays"
+
+    func startTracking(at date: Date) {
+        if defaults.object(forKey: startedKey) == nil { defaults.set(date, forKey: startedKey) }
+    }
+
+    func record(oldestFrame: Date, cutoff: Date?, at date: Date) {
+        guard let cutoff, oldestFrame <= cutoff else { return }
+        recordBackfill(at: date)
+    }
+
+    func recordBackfill(at date: Date) {
+        let calendar = Calendar.current
+        let day = calendar.startOfDay(for: date)
+        var days = defaults.array(forKey: daysKey) as? [Date] ?? []
+        guard days.last != day else { return }
+        days.append(day)
+        defaults.set(Array(days.suffix(32)), forKey: daysKey)
+    }
+
+    func excludedDays(cutoff: Date?, now: Date) -> Set<Date> {
+        let calendar = Calendar.current
+        var days = Set((defaults.array(forKey: daysKey) as? [Date] ?? []).map { calendar.startOfDay(for: $0) })
+        // Upgrades have no per-day attribution before tracking started. Only
+        // the period since Smarter Search activation could contain backfill.
+        let started = defaults.object(forKey: startedKey) as? Date ?? now
+        if let cutoff, cutoff < started {
+            for offset in 0...30 {
+                guard let day = calendar.date(byAdding: .day, value: -offset, to: calendar.startOfDay(for: now)),
+                      day >= calendar.startOfDay(for: cutoff) else { break }
+                if day <= started { days.insert(day) }
+            }
+        }
+        return days
+    }
+
+    static func growth(
+        _ samples: [(date: Date, value: Int64)], excluding days: Set<Date>, from start: Date
+    ) -> [(date: Date, value: Int64, recurring: Int64?)] {
+        let ordinary = samples.filter { !days.contains($0.date) }.suffix(7)
+        let baseline = ordinary.isEmpty ? nil : ordinary.reduce(Int64(0)) { $0 + $1.value } / Int64(ordinary.count)
+        return samples.filter { $0.date >= start }.map {
+            ($0.date, $0.value, days.contains($0.date) ? baseline : $0.value)
+        }
+    }
+}
+
 // MARK: - OCR Power Settings Notifications
 
 public enum OCRPowerSettingsNotification {
@@ -4071,6 +4125,10 @@ public actor AppCoordinator {
         SemanticSearchSettings.isEnabled
     }
 
+    public nonisolated func semanticPreparationDidChange() {
+        Task { await services.semanticIndexer?.settingsDidChange() }
+    }
+
     /// Turns semantic search on or off. The indexer notices within a few seconds: turning it off frees the
     /// vectors in memory and stops the model; stored vectors are kept until `removeSemanticIndex()`.
     /// Setting the position it already has does nothing (and records nothing).
@@ -4078,6 +4136,7 @@ public actor AppCoordinator {
         let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         guard defaults.bool(forKey: SemanticSearchSettings.enabledDefaultsKey) != enabled else { return }
         defaults.set(enabled, forKey: SemanticSearchSettings.enabledDefaultsKey)
+        semanticPreparationDidChange()
         Task {
             try? await self.recordMetricEvent(metricType: .semanticSearchToggled, metadata: enabled ? "on" : "off")
         }
@@ -4095,6 +4154,7 @@ public actor AppCoordinator {
         let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         guard defaults.bool(forKey: SemanticSearchSettings.imagesEnabledDefaultsKey) != enabled else { return }
         defaults.set(enabled, forKey: SemanticSearchSettings.imagesEnabledDefaultsKey)
+        semanticPreparationDidChange()
         Task {
             try? await self.recordMetricEvent(
                 metricType: .semanticSearchToggled,
@@ -4282,10 +4342,13 @@ public actor AppCoordinator {
             do {
                 try Task.checkCancellation()
                 async let videoBytes = services.storage.getStorageUsedForDateRange(from: firstDay, to: now)
-                async let databaseDays = getDailyDBStorageEstimatedBytes(from: firstDay, to: now)
+                async let databaseDays = dailyStorageGrowth(from: firstDay, to: now)
                 let (videos, database) = try await (videoBytes, databaseDays)
-                let total = videos + database.reduce(Int64(0)) { $0 + $1.value }
-                monthlyRecordingBytes = Int64((Double(total) / 7 * 30).rounded())
+                let recurring = database.compactMap(\.recurring)
+                if !recurring.isEmpty, recurring.count == database.count {
+                    let total = videos + recurring.reduce(0, +)
+                    monthlyRecordingBytes = Int64((Double(total) / 7 * 30).rounded())
+                }
             } catch {
                 Log.warning("Unable to estimate existing recording storage growth", category: .app)
             }
@@ -5874,6 +5937,23 @@ public actor AppCoordinator {
         to endDate: Date
     ) async throws -> [(date: Date, value: Int64)] {
         try await services.database.getDailyScreenTime(from: startDate, to: endDate)
+    }
+
+    public func dailyStorageGrowth(
+        from start: Date, to end: Date
+    ) async throws -> [(date: Date, value: Int64, recurring: Int64?)] {
+        let calendar = Calendar.current
+        let firstDay = calendar.startOfDay(for: start)
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+        let tracker = EmbeddingForecast(defaults: defaults)
+        let cutoff = defaults.object(forKey: SmarterSearchSettings.historyCutoffKey) as? Date
+        let excluded = tracker.excludedDays(cutoff: cutoff, now: Date())
+        let lookback = calendar.date(byAdding: .day, value: -30, to: calendar.startOfDay(for: end)) ?? firstDay
+        let needsBaseline = excluded.contains { $0 >= firstDay && $0 <= end }
+        let samples = try await getDailyDBStorageEstimatedBytes(
+            from: needsBaseline ? min(firstDay, lookback) : firstDay, to: end
+        )
+        return EmbeddingForecast.growth(samples, excluding: excluded, from: firstDay)
     }
 
     /// Estimate per-day durable DB growth from daily snapshots.

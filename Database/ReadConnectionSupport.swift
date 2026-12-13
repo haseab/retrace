@@ -118,6 +118,7 @@ public enum SQLiteReadOnlyConnectionFactory {
                 let keyHex = keyData.map { String(format: "%02hhx", $0) }.joined()
                 try execSQL("PRAGMA key = \"x'\(keyHex)'\";", db: db)
             }
+            try Vec1Store.register(db)
             try configureReadOnlyConnection(db)
         }
     }

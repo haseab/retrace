@@ -1498,10 +1498,12 @@ public struct DashboardView: View {
 
     private func formatStoragePerMonth() -> String {
         let dailyData = viewModel.dailyStorageData
-        guard !dailyData.isEmpty else { return "est. 0 GB/month" }
-
-        // Estimate based on current loaded daily storage series.
-        let totalBytes = dailyData.reduce(0) { $0 + $1.value }
+        let breakdowns = dailyData.compactMap(\.storageBreakdown)
+        let recurring = breakdowns.compactMap(\.recurringDatabaseBytes)
+        guard !recurring.isEmpty, !breakdowns.contains(where: {
+            $0.databaseBytes > 0 && $0.recurringDatabaseBytes == nil
+        }) else { return "Estimate unavailable" }
+        let totalBytes = breakdowns.reduce(recurring.reduce(0, +)) { $0 + $1.mp4Bytes }
         let daysWithData = dailyData.count
         let bytesPerDay = Double(totalBytes) / Double(daysWithData)
         let bytesPerMonth = bytesPerDay * 30.0

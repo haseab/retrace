@@ -61,8 +61,15 @@ let package = Package(
         // requires SQLCipher for Rewind database, and we can't mix both in one app.
         // SQLCipher works with unencrypted databases too (just don't set PRAGMA key).
         .target(
+            name: "CVec1",
+            dependencies: [.product(name: "SQLCipher", package: "swift-sqlcipher")],
+            path: "Sources/CVec1",
+            sources: ["bridge.c"]
+        ),
+        .target(
             name: "Database",
             dependencies: [
+                "CVec1",
                 "Shared",
                 .product(name: "SQLCipher", package: "swift-sqlcipher")
             ],

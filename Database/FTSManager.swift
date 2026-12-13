@@ -34,6 +34,7 @@ public actor FTSManager: FTSProtocol {
             throw DatabaseError.connectionFailed(underlying: errorMsg)
         }
 
+        if let db { try Vec1Store.register(db) }
         SQLiteRuntimeDiagnostics.log(label: "FTSManager/open", db: db)
     }
 
