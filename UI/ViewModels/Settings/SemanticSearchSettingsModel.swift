@@ -7,6 +7,7 @@ import App
 protocol SemanticSearchSettingsBackend: AnyObject, Sendable {
     var isSemanticSearchEnabled: Bool { get }
     func setSemanticSearchEnabled(_ enabled: Bool)
+    func semanticPreparationDidChange()
     var isSemanticRerankEnabled: Bool { get }
     func setSemanticRerankEnabled(_ enabled: Bool)
     func semanticRerankAvailability() async -> Bool
@@ -35,6 +36,7 @@ protocol SemanticSearchSettingsBackend: AnyObject, Sendable {
 extension AppCoordinator: SemanticSearchSettingsBackend {}
 
 extension SemanticSearchSettingsBackend {
+    func semanticPreparationDidChange() {}
     func removeSmarterSearchData() async throws { try await removeSemanticIndex() }
     func prepareSmarterSearchReranker(progress: @escaping @Sendable (Double) -> Void) async throws { throw CocoaError(.executableNotLoadable) }
     func smarterSearchStorageEstimate() async throws -> SmarterSearchStorageEstimate {
@@ -235,7 +237,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
         if errorMessage != nil || status?.state == .failed { return "Needs attention" }
         if isPreparationPaused || status?.state == .paused { return "Paused" }
         if status?.state == .upToDate { return nil }
-        return status?.state == .indexing ? "Preparing history" : "Preparing models"
+        return status?.state == .indexing ? preparationTitle : "Preparing models"
     }
 
     func openPreparationProgress() {
@@ -331,10 +333,11 @@ final class SemanticSearchSettingsModel: ObservableObject {
     func setPreparationPaused(_ paused: Bool) {
         isPreparationPaused = paused
         defaults.set(paused, forKey: SmarterSearchSettings.pausedKey)
+        backend.semanticPreparationDidChange()
         backend.recordSmarterSearchAction(paused ? "paused" : "resumed")
         if paused {
             cancelPendingWork()
-        } else if defaults.bool(forKey: SmarterSearchSettings.preparingKey) {
+        } else if defaults.bool(forKey: SmarterSearchSettings.preparingKey) || nextModelToEnable() != nil {
             startPendingWork()
         }
         stateDidChange()
@@ -344,7 +347,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
         if isPreparationPaused { return "Paused" }
         if downloading != nil || preparingReranker { return "Preparing models" }
         switch status?.state {
-        case .indexing: return "Preparing history"
+        case .indexing: return (coverage?.pendingIndexVectors ?? 0) > 0 ? "Updating search index" : "Preparing history"
         case .upToDate: return "Up to date"
         case .paused: return "Paused"
         case .failed: return "Needs attention"
@@ -478,7 +481,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
 
     private func startPendingWork() {
         // Work already running picks up a switch turned on meanwhile when it gets to it
-        guard enableTask == nil else { return }
+        guard !isPreparationPaused, enableTask == nil else { return }
         enableGeneration += 1
         let generation = enableGeneration
         enableTask = Task { [weak self] in

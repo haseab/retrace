@@ -239,6 +239,10 @@ struct SmarterSearchMonitorCard: View {
                     Text("New recordings: \(coverage.text + coverage.images - (coverage.historicalText ?? 0) - (coverage.historicalImages ?? 0)) / \((coverage.total - total) * 2) text and screenshot entries ready")
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                 }
+                if coverage.pendingIndexVectors > 0 {
+                    Text("Search index upgrade · \(coverage.pendingIndexVectors.formatted()) saved embeddings remaining")
+                        .font(.retraceCaption2).foregroundColor(.retraceSecondary)
+                }
                 if coverage.awaitingOCR > 0 {
                     Text("\(coverage.awaitingOCR.formatted()) frames await OCR or searchable text")
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)

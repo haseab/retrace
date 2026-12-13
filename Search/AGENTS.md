@@ -23,7 +23,7 @@ Search/
 │   │                                # and the float16 storage format (EmbeddingVector)
 │   ├── ImageSizing.swift            # Screenshot size for a soft-token budget; CGImage → packed RGB at that size
 │   ├── SemanticSearchService.swift  # SemanticSearchProtocol: query and document prompts, text and screenshot
-│   │                                # embedding batches, loading stored vectors, matches across both kinds
+│   │                                # embedding batches, Vec1 retrieval and fusion across both kinds
 │   ├── EttinReranker.swift        # Local raw-score text cross-encoder over the best twenty hybrid results
 │   ├── SemanticCheckService.swift # Local screenshot decision checker, streaming verdicts and revision validation
 │   └── SemanticIndexer.swift        # Background loop: new text, new screenshots, then history, newest first;
@@ -62,7 +62,7 @@ Search/
 - Never throws and returns nothing when semantic search is off or the model is missing, so keyword search keeps working
 - Implemented by `SemanticSearchService`
 
-The same file defines `EmbeddingStoreProtocol` (the `frame_embedding` table, implemented by the DATABASE module), `FrameImageProviding` (reads a frame's screenshot, implemented in `App/ServiceContainer.swift`), `SemanticSearchSettings`, `SemanticMatch` and `SemanticIndexStatus`.
+The same file defines `VectorSearchStore`, `EmbeddingStoreProtocol` (the `frame_embedding` table, implemented by the DATABASE module), `FrameImageProviding` (reads a frame's screenshot, implemented in `App/ServiceContainer.swift`), `SemanticSearchSettings`, `SemanticMatch` and `SemanticIndexStatus`.
 
 ## Key Implementation Details
 
@@ -351,12 +351,13 @@ Semantic search finds frames by meaning. It is optional and off by default: the 
 - There are two kinds (`EmbeddingKind`): `text` (OCR text with the window title) and `image` (the screenshot). Both are in one vector space, so one query vector is compared with both.
 - Vectors are stored in the `frame_embedding` table through `EmbeddingStoreProtocol`, one row per frame and kind, tagged with `SemanticSearchSettings.modelIdentifier(for:)`. Vectors made by another model identifier are deleted and the frames are embedded again.
 - Every frame the indexer has looked at gets a row with a state (`FrameEmbeddingRecord.State`): a vector; "nothing to embed" (fewer than 24 characters of text, a frame the user deleted, a failed redaction), which is not looked at again; or "try again later" (a screenshot that isn't final or readable yet, or a frame that changed while it was being embedded).
-- The vectors are held in memory only around searches: they are read when the search box opens and dropped after 10 minutes without a search (`SemanticSearchService.indexIdleTimeout`). A vector is 512 bytes, so 100,000 frames of one kind are about 50 MB while loaded.
+- App and CLI use the persistent SQLCipher Vec1 indexes through VectorSearchStore. Opening search warms the model without loading history. VectorIndex remains the reference for custom stores and test models.
 
 **Indexing** (`SemanticIndexer`)
 
 - Runs in the background after OCR has indexed a frame's text, never in the capture or OCR path.
 - Walks FTS documents by id, separately for each kind. Order of work: new text, new screenshots, text history, screenshot history. History is walked newest first.
+- The same worker alternates embedding batches with Vec1 migration pages on power. A missing helper or encoder blocks generating vectors but existing rows can still migrate. Disabled and paused users keep their checkpoints. Settings wake the active loop without starting another worker during removal or shutdown.
 - A screenshot is embedded only when the frame's pixels are final (encoded, OCR finished, any redaction applied). `ImageSizing` scales it for a budget of 280 soft tokens.
 - A screenshot that isn't final yet, or whose video can't be read right now, is marked "try again later" and the walk moves on. Those frames are looked at again between batches, and given up on 24 hours after they were first tried (`retryTimeout`).
 - Nothing is embedded from a frame the user has deleted, even while it is still waiting to be removed from its video.
@@ -366,11 +367,10 @@ Semantic search finds frames by meaning. It is optional and off by default: the 
 
 **Query** (`SemanticSearchService.matches`)
 
-- Strips keyword-search syntax from the query (`queryText`, using `QueryTokenizer`, so excluded words and phrases are the same ones keyword search excludes), embeds it with the query prompt, and scores every stored vector in memory (`VectorIndex`, one per kind).
-- A frame's score is how many standard deviations its cosine similarity is above the mean of all frames of that kind. Only frames at or above the gate (2.0) are matches. A frame is a match when either of its vectors clears the gate; a frame with both kinds is ranked by a weighted mean of the two (`SemanticSearchService.textWeight`, 0.7 text). The gate puts every query on one scale; about 2% of frames clear it for any query, so it does not decide whether anything truly matches. That is what `SemanticSearchSettings.strongMatchCosine` (0.69) is for: `DataAdapter` shows at most three matches below it, so a query about something that was never on screen gets a few results, not a page.
-- Matches whose vector is no longer in the database are dropped.
+- QueryTokenizer extracts the positive query text. Each trained index probes all 256 buckets and retrieves at least 1,000 candidates. Small indexes use exact Vec1 search. During backfill a bounded SQLite cosine query covers the whole kind. Scoped ranking scores every requested frame.
+- Rescore both modalities from the canonical rows in one snapshot. Standardize each score using a stable random sample of up to 2,048 vectors per kind, with a 0.02 spread floor. Either kind can pass the gate of 2.0. Fusion weights text and image equally.
 - `App/DataAdapter.swift` applies the query's filters to the matches and adds them to the first page of keyword results. Later pages are keyword-only. In Relevance order the two are combined by reciprocal rank fusion; in date order the semantic matches follow the keyword matches. Keyword results wait at most 400 ms for the semantic side (3 s when there are no keyword results).
-- `Log.recordLatency` metrics: `search.semantic.match_ms` (embed the query and scan), `search.semantic.index_load_ms`, and in the App module `search.semantic.added_ms` (what the semantic side added once keyword results were ready).
+- `Log.recordLatency` metrics: `search.semantic.match_ms` (embed the query and retrieve candidates), and in the App module `search.semantic.added_ms` (what the semantic side added once keyword results were ready).
 
 **Superseded code**: `Search/VectorSearchTODO/` is an earlier Nomic-based prototype. It is not used by `Search/Semantic/` and is still excluded from the build in `Package.swift`.
 

@@ -122,7 +122,8 @@ final class SemanticSearchTests: XCTestCase {
         batchSize: Int = 4,
         newFrameBatchMinimum: Int = 1,
         newFrameMaximumWait: TimeInterval = 0,
-        retryBackoff: TimeInterval = 300
+        retryBackoff: TimeInterval = 300,
+        didStoreOldestFrame: @escaping @Sendable (Date) -> Void = { _ in }
     ) -> SemanticIndexer {
         var configuration = SemanticIndexer.Configuration()
         configuration.searchYieldInterval = 0
@@ -139,7 +140,8 @@ final class SemanticSearchTests: XCTestCase {
             isEnabled: { enabled },
             isImagesEnabled: { false },
             isReady: { _ in ready },
-            isOnPower: { canBackfill }
+            isOnPower: { canBackfill },
+            didStoreOldestFrame: didStoreOldestFrame
         )
     }
 
@@ -195,6 +197,21 @@ final class SemanticSearchTests: XCTestCase {
             if state != .indexing { return state }
         }
         return await indexer.status().state
+    }
+
+    func testStorageTrackingReportsOnlyStoredVectorsInMixedBatch() async throws {
+        let old = Date(timeIntervalSince1970: 1_700_000_000)
+        try await insertFrame(text: "ok", capturedAt: old.addingTimeInterval(-60))
+        try await insertFrame(text: "ceramic pottery glazing kiln temperature notebook", capturedAt: old)
+        try await insertFrame(text: "airline flight booking confirmation departure gate", capturedAt: Date())
+        let reported = Flag()
+        let indexer = makeIndexer { date in
+            XCTAssertEqual(date, old)
+            reported.set()
+        }
+        let state = await runUntilSettled(indexer)
+        XCTAssertEqual(state, .upToDate)
+        XCTAssertTrue(reported.isSet)
     }
 
     func testIndexerEmbedsHistoryAndSearchFindsTheFrameByItsWords() async throws {
@@ -1848,4 +1865,117 @@ private final class TopicImageEmbedder: ImageEmbedding, @unchecked Sendable {
     }
 
     func shutdown() {}
+}
+
+extension SemanticSearchTests {
+    func testNativeSemanticSearchRanksWithoutLoadingHistory() async throws {
+        struct Probe: TextEmbedding {
+            func embed(_ texts: [String]) async throws -> [[Float]] {
+                texts.map { _ in [1] + [Float](repeating: 0, count: 255) }
+            }
+            func shutdown() {}
+        }
+        let engine = SemanticSearchService(store: database, embedder: Probe(), isEnabled: { true })
+        for index in 0..<12 {
+            try await insertFrame(text: "Indexed document number \(index) for search")
+        }
+        let sources = try await database.embeddingSources(afterDocID: 0, limit: 12)
+        let target = try XCTUnwrap(sources.first?.frameID)
+        let name = SemanticSearchSettings.modelIdentifier(for: .text)
+        let records = sources.map { source -> FrameEmbeddingRecord in
+            var vector = [Float](repeating: 0, count: 256)
+            vector[source.frameID == target ? 0 : 1] = 1
+            return FrameEmbeddingRecord(frameID: source.frameID, kind: .text, docID: source.docID,
+                                        vector: EmbeddingVector.storageData(vector))
+        }
+        _ = try await database.storeFrameEmbeddings(records, from: sources, model: name)
+        await engine.prepareForSearch()
+        let matches = await engine.matches(for: "document", limit: 5)
+        XCTAssertEqual(matches.first?.frameID, target)
+        let ranked = await engine.rank(for: "document", frameIDs: Set(sources.map(\.frameID)))
+        XCTAssertEqual(ranked.count, 12)
+        let loaded = await engine.loadedVectorCount(kind: .text)
+        XCTAssertEqual(loaded, 0)
+    }
+}
+
+extension SemanticSearchTests {
+    private func legacyVector() async throws -> FrameEmbeddingSource {
+        let id = try await insertFrame(text: "Existing recording with an embedding to preserve")
+        let sources = try await database.embeddingSources(afterDocID: 0, limit: 10)
+        let source = try XCTUnwrap(sources.first { $0.frameID == id })
+        let vector = EmbeddingVector.storageData([1] + [Float](repeating: 0, count: 255))
+        _ = try await database.storeFrameEmbeddings(
+            [FrameEmbeddingRecord(frameID: id, docID: source.docID, vector: vector)],
+            from: [source], model: SemanticSearchSettings.modelIdentifier(for: .text))
+        guard let db = await database.getConnection() else { throw CancellationError() }
+        XCTAssertEqual(sqlite3_exec(db, """
+            DELETE FROM vec1_member;
+            UPDATE vec1_progress SET cursor=0 WHERE kind=0;
+            """, nil, nil, nil), SQLITE_OK)
+        return source
+    }
+
+    func testCompletedEmbeddingsMigrateWithoutModelsOnlyAfterResumeAndPower() async throws {
+        let old = try await legacyVector()
+        let enabled = Flag(), resumed = Flag(), pluggedIn = Flag(), migrated = Flag()
+        let engine = SemanticSearchService(store: database, embedder: embedder, isEnabled: { true })
+        let worker = SemanticIndexer(store: database, service: engine,
+            isEnabled: { enabled.isSet }, isImagesEnabled: { false },
+            isReady: { _ in .modelMissing }, isOnPower: { pluggedIn.isSet },
+            didIndexHistory: { migrated.set() },
+            resourcePauseReason: { resumed.isSet ? nil : "Preparation paused" })
+        await worker.runPass()
+        let off = await worker.status()
+        XCTAssertEqual(off.state, .off)
+        enabled.set()
+        await worker.runPass()
+        let paused = await worker.status()
+        XCTAssertEqual(paused.state, .paused)
+        resumed.set()
+        await worker.runPass()
+        let battery = await worker.status()
+        XCTAssertEqual(battery.state, .paused)
+        XCTAssertFalse(migrated.isSet)
+        let pending = try await database.semanticCoverage()
+        XCTAssertEqual(pending.pendingIndexVectors, 1)
+        pluggedIn.set()
+        for _ in 0..<4 { await worker.runPass() }
+        let done = try await database.semanticCoverage()
+        XCTAssertEqual(done.pendingIndexVectors, 0)
+        XCTAssertTrue(migrated.isSet)
+        XCTAssertEqual(embedder.embeddedTextCount, 0)
+        let result = try await database.vectorScores(query: [1] + [Float](repeating: 0, count: 255), limit: 1, scope: nil)
+        XCTAssertEqual(result.map(\.frameID), [old.frameID])
+        let waiting = await worker.status()
+        XCTAssertEqual(waiting.state, .modelMissing)
+    }
+
+    func testOngoingNewEmbeddingsCannotStarveUpgradeOrRegenerateHistory() async throws {
+        struct Encoder: TextEmbedding {
+            func embed(_ texts: [String]) async throws -> [[Float]] {
+                texts.map { _ in [0, 1] + [Float](repeating: 0, count: 254) }
+            }
+            func shutdown() {}
+        }
+        let old = try await legacyVector()
+        let engine = SemanticSearchService(store: database, embedder: Encoder(), isEnabled: { true })
+        var config = SemanticIndexer.Configuration()
+        config.newFrameBatchMinimum = 1
+        let worker = SemanticIndexer(store: database, service: engine, configuration: config,
+            isEnabled: { true }, isImagesEnabled: { false }, isReady: { _ in nil }, isOnPower: { true })
+        for i in 0..<4 {
+            try await insertFrame(text: "Fresh recording with enough searchable text number \(i)")
+            await worker.runPass()
+        }
+        let active = try await database.semanticCoverage()
+        XCTAssertGreaterThan(active.text, 1)
+        XCTAssertEqual(active.pendingIndexVectors, 0)
+        for _ in 0..<5 { await worker.runPass() }
+        let complete = await worker.status()
+        XCTAssertEqual(complete.state, .upToDate)
+        let result = try await database.vectorScores(query: [1] + [Float](repeating: 0, count: 255), limit: 5, scope: nil)
+        XCTAssertEqual(result.count, 5)
+        XCTAssertEqual(result.first { $0.frameID == old.frameID }?.cosine, 1)
+    }
 }

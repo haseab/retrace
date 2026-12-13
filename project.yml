@@ -8,6 +8,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
+    SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/Sources/CVec1/include"
     MACOSX_DEPLOYMENT_TARGET: "13.0"
   configs:
     Debug:
@@ -200,6 +201,7 @@ targets:
     type: framework
     platform: macOS
     sources:
+      - path: Sources/CVec1/bridge.c
       - path: Database
         excludes:
           - Tests

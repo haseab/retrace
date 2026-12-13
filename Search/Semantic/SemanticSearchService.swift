@@ -4,15 +4,9 @@ import Shared
 
 /// Search by meaning over frames' OCR text and, optionally, their screenshots.
 ///
-/// While search is in use it holds every stored vector in memory (one `VectorIndex` per kind), embeds a query
-/// with the same model that embedded the frames, and returns the frames whose meaning stands out. Text and image
-/// vectors share one space, so a single query vector is compared with both, and a frame that has both is ranked
-/// by a weighted mean of how far each stands out. The vectors are read from the
-/// database when the search box opens and dropped again after `indexIdleTimeout` without a search, so they cost
-/// memory only around searches (512 bytes a vector: about 50 MB per 100,000 frames of one kind).
-///
-/// Vectors are written by `SemanticIndexer` through `embed(sources:kind:)`, and `didStore(_:)` keeps the
-/// in-memory indexes current.
+/// App and CLI use the database's Vec1 indexes. Custom stores and alternate
+/// model dimensions retain the reference scanner for compatibility testing.
+/// The database scores both kinds for each candidate using one read snapshot.
 ///
 /// Model: EmbeddingGemma 2, run by `RetraceEmbeddingHelper`. Prompts follow the model card: queries as
 /// `task: search result | query: …`, documents as `title: <window title> | text: <OCR text>`; images take no prompt.
@@ -41,6 +35,7 @@ public actor SemanticSearchService: ScopedSemanticRanking {
     /// The vectors are dropped from memory this long after the last search.
     public static let indexIdleTimeout: TimeInterval = 10 * 60
 
+    private let vectorStore: (any VectorSearchStore)?
     private let store: any EmbeddingStoreProtocol
     private let textEmbedder: any TextEmbedding
     private let imageEmbedder: (any ImageEmbedding)?
@@ -70,6 +65,10 @@ public actor SemanticSearchService: ScopedSemanticRanking {
         isEnabled: @escaping @Sendable () -> Bool = { SemanticSearchSettings.isEnabled }
     ) {
         self.store = store
+        let native = dimension == SemanticSearchSettings.dimension && EmbeddingKind.allCases.allSatisfy {
+            model($0) == SemanticSearchSettings.modelIdentifier(for: $0)
+        }
+        self.vectorStore = native ? store as? any VectorSearchStore : nil
         self.textEmbedder = embedder
         self.imageEmbedder = imageEmbedder
         self.imageProvider = imageProvider
@@ -106,11 +105,34 @@ public actor SemanticSearchService: ScopedSemanticRanking {
         let started = Date()
         lastSearchAt = started
         do {
-            try await loadIndexIfNeeded()
-            guard indexes.values.contains(where: { $0.count > 0 }) else { return [] }
+            if vectorStore == nil {
+                try await loadIndexIfNeeded()
+                guard indexes.values.contains(where: { $0.count > 0 }) else { return [] }
+            }
             guard let vector = try await textEmbedder.embed([Self.queryPrompt(text)]).first,
                   let queryVector = EmbeddingVector.truncated(vector, to: dimension) else {
                 return []
+            }
+            if let vectorStore {
+                let generation = indexGeneration
+                guard isEnabled() else { return [] }
+                let rows = try await vectorStore.vectorScores(query: queryVector, limit: limit, scope: frameIDs)
+                guard isEnabled(), generation == indexGeneration else { return [] }
+                let ranked = try Self.fuse(rows, gate: gate, limit: limit)
+                // A long scan can outlive a redaction. Check both contributing
+                // kinds against the latest committed rows before publishing.
+                var valid = Set(ranked.map(\.frameID))
+                for kind in EmbeddingKind.allCases {
+                    let ids = rows.filter { $0.kind == kind && valid.contains($0.frameID) }.map(\.frameID)
+                    guard !ids.isEmpty else { continue }
+                    let current = try await store.framesWithEmbedding(kind: kind, model: model(kind), among: ids)
+                    valid.subtract(Set(ids).subtracting(current))
+                }
+                guard isEnabled(), generation == indexGeneration else { return [] }
+                let matches = ranked.filter { valid.contains($0.frameID) }
+                Log.recordLatency("search.semantic.match_ms", valueMs: Date().timeIntervalSince(started) * 1000,
+                                  category: .search, summaryEvery: 10, warningThresholdMs: 250)
+                return matches
             }
             // Other calls run on this actor whenever this one waits (another search, the indexer, an unload),
             // and any of them may drop or reload the vectors. So the vectors are made sure of again after the
@@ -155,6 +177,26 @@ public actor SemanticSearchService: ScopedSemanticRanking {
             Log.warning("[Semantic] Search unavailable: \(error)", category: .search)
             return []
         }
+    }
+
+    private static func fuse(_ rows: [VectorSearchStore.Score], gate: Double, limit: Int) throws -> [SemanticMatch] {
+        var matches: [SemanticMatch] = []
+        for (id, scores) in Dictionary(grouping: rows, by: \.frameID) {
+            try Task.checkCancellation()
+            guard let best = scores.max(by: { $0.standing < $1.standing }), best.standing >= gate else { continue }
+            let text = scores.first { $0.kind == .text }
+            let image = scores.first { $0.kind == .image }
+            let score: Double
+            if let text, let image {
+                score = textWeight * text.standing + (1 - textWeight) * image.standing
+            } else {
+                score = best.standing
+            }
+            matches.append(SemanticMatch(frameID: id, score: score,
+                                         cosine: max(text?.cosine ?? -1, image?.cosine ?? -1), kind: best.kind))
+        }
+        matches.sort { $0.score == $1.score ? $0.frameID > $1.frameID : $0.score > $1.score }
+        return Array(matches.prefix(limit))
     }
 
     /// Scores every vector for `queryVector` and returns the frames that stand out, best first, together with
@@ -262,8 +304,10 @@ public actor SemanticSearchService: ScopedSemanticRanking {
         guard isEnabled() else { return }
         lastSearchAt = Date()
         do {
-            try await loadIndexIfNeeded()
-            guard indexes.values.contains(where: { $0.count > 0 }) else { return }
+            if vectorStore == nil {
+                try await loadIndexIfNeeded()
+                guard indexes.values.contains(where: { $0.count > 0 }) else { return }
+            }
             _ = try await textEmbedder.embed([Self.queryPrompt("warm up")])
         } catch {
             Log.warning("[Semantic] Couldn't prepare for search: \(error)", category: .search)
@@ -441,6 +485,7 @@ public actor SemanticSearchService: ScopedSemanticRanking {
 
     /// Frees the vectors and stops the models (semantic search was turned off, or the index was removed).
     public func unload() {
+        if vectorStore != nil { indexGeneration += 1 }
         dropIndex()
         textEmbedder.shutdown()
         imageEmbedder?.shutdown()

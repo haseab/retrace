@@ -421,6 +421,8 @@ public actor ServiceContainer {
             // the timeline's.
             imageProvider: StorageFrameImageProvider(extractor: HEVCStorageExtractor(storageManager: storage))
         )
+        EmbeddingForecast(defaults: UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard)
+            .startTracking(at: Date())
         let indexer = SemanticIndexer(
             store: database,
             service: semanticService,
@@ -434,10 +436,19 @@ public actor ServiceContainer {
                 }
                 return nil
             },
+            didIndexHistory: {
+                let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+                EmbeddingForecast(defaults: defaults).recordBackfill(at: Date())
+            },
+            didStoreOldestFrame: { oldest in
+                let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
+                let cutoff = defaults.object(forKey: SmarterSearchSettings.historyCutoffKey) as? Date
+                EmbeddingForecast(defaults: defaults).record(oldestFrame: oldest, cutoff: cutoff, at: Date())
+            },
             resourcePauseReason: {
                 guard let attributes = try? FileManager.default.attributesOfFileSystem(forPath: AppPaths.expandedStorageRoot),
                       let free = attributes[.systemFreeSize] as? NSNumber else { return "Recording storage is unavailable" }
-                return free.int64Value < 64 * 1024 * 1024 ? "Waiting for free recording storage" : nil
+                return free.int64Value < SmarterSearchStorageEstimate.recordingReserveBytes ? "Waiting for free recording storage" : nil
             }
         )
         Self.semanticSearchCanRun.withLock {

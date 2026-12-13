@@ -163,6 +163,17 @@ public struct FrameEmbeddingRecord: Sendable, Equatable {
     }
 }
 
+/// Database-backed retrieval shared by desktop and CLI. A scope is exhaustive:
+/// every eligible frame must remain available for ranking keyword results.
+public protocol VectorSearchStore: Actor {
+    typealias Score = (frameID: Int64, kind: EmbeddingKind, cosine: Float, standing: Double)
+    func vectorScores(query: [Float], limit: Int, scope: Set<Int64>?) async throws -> [Score]
+    /// Cheap persisted state check, including training due after live writes.
+    func hasPendingVectorWork() async throws -> Bool
+    /// Recheck user and resource policy before committing a page or installing a trained model.
+    func advanceVectorIndex(whileAllowed: @Sendable () -> Bool) async throws -> Bool
+}
+
 /// Storage for frame embeddings (the `frame_embedding` table).
 /// Owner: DATABASE agent
 public protocol EmbeddingStoreProtocol: Actor {
@@ -539,6 +550,8 @@ public struct SemanticCoverage: Sendable, Equatable {
         self.historicalTotal = historicalTotal; self.historicalText = historicalText; self.historicalImages = historicalImages
         self.recentFrames = recentFrames; self.observedDays = observedDays
     }
+    /// Existing embeddings still awaiting the one-time Vec1 upgrade.
+    public var pendingIndexVectors: Int = 0
     public var potentialTotal: Int { total + awaitingOCR }
     public var remainingVectors: Int { max(0, total - text - skippedText) + max(0, total - images - skippedImages) + awaitingOCR * 2 }
 }
@@ -554,13 +567,18 @@ public struct SmarterSearchStorageEstimate: Sendable, Equatable {
     /// The upper bound for vector payload; unavailable OCR/pixels may reduce it.
     public var vectorBytes: Int64 { Int64(coverage.remainingVectors) * Int64(SemanticSearchSettings.dimension * 2) }
     /// Conservative SQLite allowance, separately labeled as an estimate in the UI.
-    public var databaseAllowanceBytes: Int64 { Int64(coverage.remainingVectors) * 256 + (coverage.remainingVectors > 0 ? 4 * 1024 * 1024 : 0) }
+    private static let indexBytesPerVector: Int64 = 1536
+    public var databaseAllowanceBytes: Int64 {
+        Int64(coverage.remainingVectors) * (256 + Self.indexBytesPerVector)
+            + Int64(coverage.pendingIndexVectors) * Self.indexBytesPerVector
+            + (coverage.remainingVectors > 0 ? 4 * 1024 * 1024 : 0)
+    }
     public var additionalBytes: Int64 { missingModelBytes + vectorBytes + databaseAllowanceBytes }
     /// Projects a 30-day month from up to 30 days of retained eligible history.
-    /// Includes two Float16 vectors and their SQLite allowance, regardless of indexing progress.
+    /// Includes both Float16 vectors, their Vec1 indexes and SQLite allowance, regardless of indexing progress.
     public var monthlySearchBytes: Int64? {
         guard let days = coverage.observedDays, days >= 1, days.isFinite else { return nil }
-        let bytesPerFrame = Double(2 * (SemanticSearchSettings.dimension * 2 + 256))
+        let bytesPerFrame = Double(2 * (Int64(SemanticSearchSettings.dimension * 2 + 256) + Self.indexBytesPerVector))
         return Int64((Double(coverage.recentFrames) * bytesPerFrame * 30 / days).rounded(.up))
     }
     public var monthlyStorageIncreasePercent: Double? {
@@ -568,8 +586,9 @@ public struct SmarterSearchStorageEstimate: Sendable, Equatable {
               let additional = monthlySearchBytes else { return nil }
         return Double(additional) / Double(baseline) * 100
     }
-    /// Downloads can coexist with staging files, plus a small write-ahead-log reserve.
-    public var requiredFreeBytes: Int64 { additionalBytes + missingModelBytes + 64 * 1024 * 1024 }
+    /// Leave room for a Vec1 rebuild transaction, its WAL and ongoing recording.
+    public static let recordingReserveBytes: Int64 = 256 * 1024 * 1024
+    public var requiredFreeBytes: Int64 { additionalBytes + missingModelBytes + Self.recordingReserveBytes }
     public var hasCapacity: Bool { freeBytes >= requiredFreeBytes }
     public init(coverage: SemanticCoverage, missingModelBytes: Int64, freeBytes: Int64, rerankerReady: Bool, bundledRuntimeBytes: Int64 = 0, monthlyRecordingBytes: Int64? = nil) {
         self.coverage = coverage; self.missingModelBytes = missingModelBytes

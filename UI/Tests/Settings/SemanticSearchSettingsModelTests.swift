@@ -205,6 +205,26 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         XCTAssertTrue(backend.downloadsStarted.isEmpty)
     }
 
+    func testPausedUpgradeSurvivesRelaunchWithoutRestartingDownloads() async throws {
+        let backend = StubBackend(enabled: true, downloaded: [.text, .imageEncoder])
+        let suite = "test.upgrade.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: SmarterSearchSettings.pausedKey)
+        backend.status = SemanticIndexStatus(state: .paused, embeddedFrames: 12, indexedFrames: 12)
+        let restored = SemanticSearchSettingsModel(backend: backend, defaults: defaults)
+        await restored.refresh()
+        XCTAssertEqual(restored.preparationTitle, "Paused")
+        XCTAssertNil(restored.downloading)
+        XCTAssertTrue(backend.isSemanticSearchEnabled)
+        restored.setPreparationPaused(false)
+        backend.status = SemanticIndexStatus(state: .upToDate, embeddedFrames: 12, indexedFrames: 12)
+        await restored.refresh()
+        XCTAssertEqual(restored.preparationTitle, "Up to date")
+        XCTAssertNil(restored.downloading)
+        XCTAssertFalse(defaults.bool(forKey: SmarterSearchSettings.preparingKey))
+    }
+
     func testPausedSetupRetainsItsRequestedStateAcrossRefreshAndResume() async throws {
         let backend = StubBackend()
         backend.hasReranker = true
