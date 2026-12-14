@@ -117,13 +117,43 @@ final class SemanticSearchSettingsModel: ObservableObject {
     @Published private(set) var announcementDismissed: Bool
     @Published private(set) var isPreparationPaused: Bool
     @Published private(set) var recentCompletions: [Int] = []
-    private struct HistorySample {
-        let time: ContinuousClock.Instant
-        let total: Int
-        let text: Int
-        let images: Int
+    private struct HistoryRate {
+        private var samples: [(time: ContinuousClock.Instant, ready: Int)] = []
+
+        private(set) var warmupMessage = "Estimating…"
+
+        mutating func record(_ ready: Int, at now: ContinuousClock.Instant) {
+            if let last = samples.last, ready < last.ready || now - last.time > .seconds(120) {
+                warmupMessage = ready < last.ready ? "History count changed" : "Updates too far apart to estimate"
+                samples.removeAll()
+            }
+            samples.removeAll { now - $0.time > .seconds(300) }
+            samples.append((now, ready))
+        }
+
+        var isWarmingUp: Bool {
+            guard let first = samples.first, let last = samples.last else { return true }
+            return last.time - first.time < .seconds(15)
+        }
+
+        var secondsPerEntry: Double? {
+            guard !isWarmingUp, let first = samples.first, let last = samples.last,
+                  let previous = samples.last(where: { $0.ready < last.ready }),
+                  last.time - previous.time <= .seconds(120) else { return nil }
+            let duration = (last.time - first.time).components
+            let elapsed = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
+            return elapsed / Double(last.ready - first.ready)
+        }
     }
-    private var historySamples: [HistorySample] = []
+
+    private var textRate = HistoryRate()
+    private var imageRate = HistoryRate()
+
+    private func resetHistoryRates() {
+        textRate = HistoryRate()
+        imageRate = HistoryRate()
+    }
+
     private var coverageRefreshGeneration: Int?
     @Published private(set) var textHistoryEstimate = "Estimating…"
     @Published private(set) var imageHistoryEstimate = "Estimating…"
@@ -135,42 +165,41 @@ final class SemanticSearchSettingsModel: ObservableObject {
 
     /// Each bar uses only its own historical coverage, never live-recording writes or the other model's rate.
     private func updateHistoryEstimates(now: ContinuousClock.Instant, coverage: SemanticCoverage, fresh: Bool) {
-        let sample = HistorySample(time: now, total: coverage.historicalTotal ?? coverage.total,
-            text: coverage.historicalText ?? coverage.text, images: coverage.historicalImages ?? coverage.images)
-        let isRunning = fresh && isEnabled && !isPreparationPaused && !isWaitingForOCR && status?.state == .indexing
-        if !isRunning || historySamples.last.map({
-            $0.total != sample.total || $0.text > sample.text || $0.images > sample.images
-                || now - $0.time > .seconds(120)
-        }) == true {
-            historySamples.removeAll()
+        let total = coverage.historicalTotal ?? coverage.total
+        let text = coverage.historicalText ?? coverage.text
+        let images = coverage.historicalImages ?? coverage.images
+        // Eligibility changes affect remaining work, not the rate of the other queue.
+        if fresh, isEnabled, !isPreparationPaused, !isWaitingForOCR,
+           status?.state == .indexing, coverage.pendingIndexVectors == 0 {
+            textRate.record(text, at: now)
+            if isImagesEnabled { imageRate.record(images, at: now) }
+            else { imageRate = HistoryRate() }
+        } else {
+            resetHistoryRates()
         }
-        if isRunning {
-            historySamples.removeAll { now - $0.time > .seconds(300) }
-            historySamples.append(sample)
-        }
-        textHistoryEstimate = historyEstimate(ready: sample.text, total: sample.total, now: now, images: false)
-        imageHistoryEstimate = historyEstimate(ready: sample.images, total: sample.total, now: now, images: true)
+        textHistoryEstimate = historyEstimate(ready: text, total: total, images: false, fresh: fresh)
+        imageHistoryEstimate = historyEstimate(ready: images, total: total, images: true, fresh: fresh)
     }
 
-    private func historyEstimate(ready: Int, total: Int, now: ContinuousClock.Instant, images: Bool) -> String {
+    private func historyEstimate(ready: Int, total: Int, images: Bool, fresh: Bool) -> String {
         guard total > 0 else { return "No history yet" }
         if ready >= total { return "Complete" }
         if isPreparationPaused || isWaitingForOCR || status?.state == .paused { return "Paused" }
         if !isEnabled || (images && !isImagesEnabled) { return "Off" }
         if status?.state == .failed { return "Needs attention" }
         if status?.state == .upToDate { return "Some entries unavailable" }
-        guard let first = historySamples.first, let last = historySamples.last,
-              now - first.time >= .seconds(15) else { return "Estimating…" }
-        let count: (HistorySample) -> Int = { images ? $0.images : $0.text }
-        let completed = count(last) - count(first)
-        // Stop displaying an old estimate after two minutes without progress on this bar.
-        guard completed > 0,
-              let beforeLatest = historySamples.last(where: { count($0) < count(last) }),
-              now - beforeLatest.time <= .seconds(120) else { return "Estimating…" }
-        let duration = now - first.time
-        let elapsed = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
-        let seconds = Double(total - ready) * elapsed / Double(completed)
-        guard seconds.isFinite, seconds > 0 else { return "Estimating…" }
+        guard fresh else { return "Waiting for updated counts" }
+        if status?.state != .indexing || (coverage?.pendingIndexVectors ?? 0) > 0 { return preparationTitle }
+        let rate = images ? imageRate : textRate
+        if rate.isWarmingUp { return rate.warmupMessage }
+        guard let secondsPerEntry = rate.secondsPerEntry else {
+            if images, textRate.secondsPerEntry != nil, let coverage,
+               (coverage.historicalText ?? coverage.text) < total {
+                return "Waiting for text history"
+            }
+            return "No recent progress"
+        }
+        let seconds = Double(total - ready) * secondsPerEntry
         if seconds < 60 { return "Less than a minute left" }
         if seconds < 3600 { return "About \(Int(ceil(seconds / 60))) min left" }
         if seconds < 86400 { return "About \((seconds / 3600).formatted(.number.precision(.fractionLength(0...1)))) hr left" }
@@ -668,7 +697,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
         pollTask?.cancel()
         pollTask = nil
         if systemMonitorConsumers == 1 {
-            historySamples = []
+            resetHistoryRates()
             textHistoryEstimate = "Estimating…"
             imageHistoryEstimate = "Estimating…"
             lastCompletionTotal = nil
@@ -685,15 +714,18 @@ final class SemanticSearchSettingsModel: ObservableObject {
         if systemMonitorConsumers == 0, visibleCards > 0 { restartPolling() }
     }
 
-    func refreshForSystemMonitor(now: ContinuousClock.Instant = .now, date: Date = Date()) async {
+    func refreshForSystemMonitor(now suppliedTime: ContinuousClock.Instant? = nil, date: Date = Date()) async {
         // Multiple monitor windows still produce one read/sample per shared interval.
+        let now = suppliedTime ?? .now
         if let lastMonitorRefresh, now - lastMonitorRefresh < SystemMonitorViewModel.refreshInterval { return }
         lastMonitorRefresh = now
         await refresh()
         guard !Task.isCancelled, systemMonitorConsumers > 0,
               lastSampledRefreshGeneration != refreshGeneration, let coverage else { return }
         lastSampledRefreshGeneration = refreshGeneration
-        updateHistoryEstimates(now: now, coverage: coverage, fresh: coverageRefreshGeneration == refreshGeneration)
+        // A large coverage query may take much longer than the polling interval.
+        updateHistoryEstimates(now: suppliedTime ?? .now, coverage: coverage,
+                               fresh: coverageRefreshGeneration == refreshGeneration)
         let total = coverage.text + coverage.images
         let minute = Int(date.timeIntervalSince1970 / 60)
         latestCompletionMinute = minute
@@ -730,7 +762,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
 
     /// A switch, a download or the index changed: read status again now and for the next few seconds.
     private func stateDidChange() {
-        historySamples.removeAll()
+        resetHistoryRates()
         if let coverage { updateHistoryEstimates(now: .now, coverage: coverage, fresh: false) }
         refreshRequestedAgain = true
         refreshGeneration += 1
@@ -802,7 +834,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
         textModelReady = textReady || (textModelReady == true && enableTask != nil)
         imageModelReady = imageReady || (imageModelReady == true && enableTask != nil)
         if readsStatus, newCoverage == nil {
-            historySamples.removeAll()
+            resetHistoryRates()
             textHistoryEstimate = "Estimating…"
             imageHistoryEstimate = "Estimating…"
         }
