@@ -578,6 +578,27 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         XCTAssertEqual(model.textHistoryEstimate, "Estimating…")
     }
 
+    func testHistoryEstimatesSurviveChangingTotalsAndIndependentCountResets() async {
+        let backend = StubBackend(enabled: true, imagesEnabled: true, downloaded: [.text, .imageEncoder])
+        backend.status = SemanticIndexStatus(state: .indexing, embeddedFrames: 0, indexedFrames: 1000)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
+        model.systemMonitorDidAppear()
+        defer { model.systemMonitorDidDisappear() }
+        let clock = ContinuousClock.now
+        for step in 0...6 {
+            backend.previewCoverage = SemanticCoverage(total: 2000, historicalTotal: 994 + step,
+                historicalText: 950 - step, historicalImages: step * 10)
+            await model.refreshForSystemMonitor(now: clock + .seconds(step * 10))
+        }
+        XCTAssertEqual(model.imageHistoryEstimate, "About 16 min left")
+        backend.previewCoverage = SemanticCoverage(total: 2000, historicalTotal: 1000,
+            historicalText: 944, historicalImages: 60)
+        await model.refreshForSystemMonitor(now: clock + .seconds(120))
+        XCTAssertEqual(model.textHistoryEstimate, "No recent progress")
+        await model.refreshForSystemMonitor(now: clock + .seconds(181))
+        XCTAssertEqual(model.imageHistoryEstimate, "No recent progress")
+    }
+
     func testHistoryEstimatesDropStalledResetAndUnavailableRates() async {
         let backend = StubBackend(enabled: true, imagesEnabled: true, downloaded: [.text])
         backend.status = SemanticIndexStatus(state: .indexing, embeddedFrames: 0, indexedFrames: 1000)
@@ -590,12 +611,12 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         backend.previewCoverage = SemanticCoverage(total: 1000, text: 100)
         await model.refreshForSystemMonitor(now: clock + .seconds(60))
         XCTAssertEqual(model.textHistoryEstimate, "About 9 min left")
-        XCTAssertEqual(model.imageHistoryEstimate, "Estimating…")
+        XCTAssertEqual(model.imageHistoryEstimate, "Waiting for text history")
         await model.refreshForSystemMonitor(now: clock + .seconds(181))
-        XCTAssertEqual(model.textHistoryEstimate, "Estimating…", "A stalled rate must not keep promising a finish time")
+        XCTAssertEqual(model.textHistoryEstimate, "Updates too far apart to estimate")
         backend.previewCoverage = SemanticCoverage(total: 1000, text: 10)
         await model.refreshForSystemMonitor(now: clock + .seconds(182))
-        XCTAssertEqual(model.textHistoryEstimate, "Estimating…")
+        XCTAssertEqual(model.textHistoryEstimate, "History count changed")
         backend.previewCoverage = SemanticCoverage(total: 1000, text: 1000, images: 1000)
         await model.refreshForSystemMonitor(now: clock + .seconds(183))
         XCTAssertEqual(model.textHistoryEstimate, "Complete")
@@ -616,7 +637,7 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         backend.failCoverageRead = true
         backend.previewCoverage = SemanticCoverage(total: 1000, text: 100)
         await model.refreshForSystemMonitor(now: clock + .seconds(60))
-        XCTAssertEqual(model.textHistoryEstimate, "Estimating…")
+        XCTAssertEqual(model.textHistoryEstimate, "Waiting for updated counts")
         backend.failCoverageRead = false
         backend.previewCoverage = SemanticCoverage(total: 1000, text: 110)
         await model.refreshForSystemMonitor(now: clock + .seconds(61))
