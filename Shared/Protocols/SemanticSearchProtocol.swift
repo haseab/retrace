@@ -509,7 +509,7 @@ public enum SemanticCheckEvent: Sendable, Equatable {
     case decided(frameID: Int64, confidence: Double, isKept: Bool)
 }
 
-/// Shared consent and scheduling keys. Existing OCR power choices also govern embedding work.
+/// Shared consent and scheduling keys. Only automatic power rules are shared with OCR.
 public enum SmarterSearchSettings {
     public static let announcementKey = "smarterSearchAnnouncementDismissedV1"
     public static let acceptedKey = "smarterSearchAcceptedV1"
@@ -522,7 +522,6 @@ public enum SmarterSearchSettings {
         onPower: Bool, lowPower: Bool
     ) -> String? {
         if defaults.bool(forKey: pausedKey) { return "Preparation paused" }
-        if defaults.object(forKey: "ocrEnabled") as? Bool == false { return "Paused with OCR in Power Settings" }
         if defaults.bool(forKey: "ocrOnlyWhenPluggedIn") && !onPower { return "Waiting for power" }
         if defaults.bool(forKey: "ocrPauseInLowPowerMode") && lowPower { return "Paused in Low Power Mode" }
         return nil

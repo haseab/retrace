@@ -465,7 +465,7 @@ idle unloading. `setup_ettin_reranker.py` registers a separate pinned Python/mod
 runtime; no recording database or embeddings are modified. The opt-in
 `RETRACE_ETTIN_LIVE_CONFIG` test compares real local scores with a saved benchmark.
 
-Smarter Search preparation observes shared OCR power choices and DispatchSource memory pressure. The optional generated Reranker/Runtime helper is frozen by scripts/build_ettin_runtime.py; it is ignored, must be included in release resources and signed with the app. Its assets are checksum-pinned in Reranker/identity.json.
+Smarter Search preparation ignores the manual OCR pause, observes shared battery and Low Power Mode choices and DispatchSource memory pressure. The optional generated Reranker/Runtime helper is frozen by scripts/build_ettin_runtime.py; it is ignored, must be included in release resources and signed with the app. Its assets are checksum-pinned in Reranker/identity.json.
 
 OCR power-setting changes wake the existing SemanticIndexer loop immediately, interrupting only its idle wait and preserving any batch in flight. The idle timer remains a fallback for external power and resource changes.
 

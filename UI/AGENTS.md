@@ -775,7 +775,7 @@ a verified runtime is configured. Its switch is shared through
 `SemanticSearchSettingsModel`, disabled until semantic search and model availability
 are ready, and reports user changes through the coordinator daily metrics.
 
-UI/Views/Settings/Sections/SmarterSearchViews.swift contains the shared opt-in confirmation, model details, blue Dashboard announcement, and native System Monitor preparation card. The shared settings model owns consent, storage estimates and pause state. Power Settings couples embedding scheduling to the existing OCR controls when enabled.
+UI/Views/Settings/Sections/SmarterSearchViews.swift contains the shared opt-in confirmation, model details, blue Dashboard announcement, and native System Monitor preparation card. The shared settings model owns consent, storage estimates and pause state. Power Settings uses the same preparation pause as System Monitor. OCR has an independent pause. Plugged-in and Low Power Mode rules apply to both.
 Closing the Smart Search confirmation (X or Escape) leaves the announcement visible. Only the announcement's own X persists dismissal; Settings can still reopen setup.
 The opt-in `SemanticSearchSettingsModelTests.testInteractiveSmarterSearchPreview` hosts the native components in an isolated XCTest window with sample history and mocked downloads. It does not initialize production services. Computer-use verification still requires actual observed interaction evidence; creating this window alone is not a visual pass.
 

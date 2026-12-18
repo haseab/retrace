@@ -21,9 +21,9 @@ extension SettingsView {
                 .frame(height: 0)
                 .id(Self.powerOCRCardAnchorID)
             ocrProcessingCard
-            if smarterSearchEnabled {
+            if showsEmbeddingControls {
                 ModernSettingsCard(title: "Smarter Search preparation", icon: "sparkle.magnifyingglass") {
-                    Text("The OCR controls above also govern embedding preparation: pausing OCR pauses embeddings, plugged-in-only queues both on battery, and Low Power Mode delays both when selected. Efficiency and Light processing levels also add pauses between embedding batches. Existing indexed search remains available while preparation is paused.")
+                    Text("Smarter Search can prepare recordings that already have text while OCR is paused. New recordings wait for OCR. Efficiency and Light processing levels add pauses between embedding batches.")
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                 }
             }
@@ -87,11 +87,11 @@ extension SettingsView {
 
     @ViewBuilder
     var ocrProcessingCard: some View {
-        ModernSettingsCard(title: smarterSearchEnabled ? "Background Processing" : "OCR Processing", icon: "text.viewfinder") {
+        ModernSettingsCard(title: showsEmbeddingControls ? "Background Processing" : "OCR Processing", icon: "text.viewfinder") {
                 VStack(spacing: 16) {
                     ModernToggleRow(
-                        title: smarterSearchEnabled ? "Pause OCR and embeddings" : "Pause OCR",
-                        subtitle: smarterSearchEnabled ? "Delay text extraction and Smarter Search preparation; recording and indexed search continue" : "Stop OCR for now; captured frames will be processed when resumed",
+                        title: "Pause OCR",
+                        subtitle: "Keep recording and queue text extraction until you resume.",
                         isOn: Binding(
                             get: { !ocrEnabled },
                             set: { shouldPause in
@@ -128,13 +128,17 @@ extension SettingsView {
                         .cornerRadius(8)
                     }
 
-                    if ocrEnabled {
+                    if showsEmbeddingControls {
+                        EmbeddingPauseRow(model: .shared(for: coordinatorWrapper.coordinator))
+                    }
+
+                    if ocrEnabled || showsEmbeddingControls {
                         Divider()
                             .background(Color.retraceBorder)
 
                         ModernToggleRow(
                             title: "Process only when plugged in",
-                            subtitle: smarterSearchEnabled ? "Queue OCR and embeddings on battery; prepare when connected to power" : "Queue OCR on battery, process when connected to power",
+                            subtitle: showsEmbeddingControls ? "Queue OCR and embeddings on battery; prepare when connected to power" : "Queue OCR on battery, process when connected to power",
                             isOn: $ocrOnlyWhenPluggedIn
                         )
                         .onChange(of: ocrOnlyWhenPluggedIn) { _ in
@@ -143,7 +147,7 @@ extension SettingsView {
 
                         ModernToggleRow(
                             title: "Pause in Low Power Mode",
-                            subtitle: smarterSearchEnabled ? "Delay OCR and embeddings while macOS Low Power Mode is enabled" : "Queue OCR while macOS Low Power Mode is enabled",
+                            subtitle: showsEmbeddingControls ? "Delay OCR and embeddings while macOS Low Power Mode is enabled" : "Queue OCR while macOS Low Power Mode is enabled",
                             isOn: $ocrPauseInLowPowerMode
                         )
                         .onChange(of: ocrPauseInLowPowerMode) { _ in
@@ -156,7 +160,7 @@ extension SettingsView {
                                 Image(systemName: currentPowerSource == .ac ? "bolt.fill" : "battery.50")
                                     .foregroundColor(currentPowerSource == .ac ? .green : .orange)
                                     .font(.system(size: 14))
-                                Text(currentPowerSource == .ac ? "On AC power - processing OCR" : "On battery - OCR queued")
+                                Text(currentPowerSource == .ac ? "Connected to power" : "On battery")
                                     .font(.retraceCaption2)
                                     .foregroundColor(.retraceSecondary)
                             }
@@ -171,7 +175,7 @@ extension SettingsView {
                                 Image(systemName: isLowPowerModeEnabled ? "leaf.fill" : "leaf")
                                     .foregroundColor(isLowPowerModeEnabled ? .orange : .green)
                                     .font(.system(size: 14))
-                                Text(isLowPowerModeEnabled ? "Low Power Mode is on - OCR queued" : "Low Power Mode is off - processing OCR")
+                                Text(isLowPowerModeEnabled ? "Low Power Mode is on" : "Low Power Mode is off")
                                     .font(.retraceCaption2)
                                     .foregroundColor(.retraceSecondary)
                             }
@@ -762,6 +766,10 @@ extension SettingsView {
     }
 
     func resetPowerSettings() {
+        if showsEmbeddingControls {
+            let model = SemanticSearchSettingsModel.shared(for: coordinatorWrapper.coordinator)
+            if model.isPreparationPaused { model.setPreparationPaused(false) }
+        }
         ocrEnabled = SettingsDefaults.ocrEnabled
         ocrOnlyWhenPluggedIn = SettingsDefaults.ocrOnlyWhenPluggedIn
         ocrPauseInLowPowerMode = SettingsDefaults.ocrPauseInLowPowerMode
@@ -773,4 +781,19 @@ extension SettingsView {
     }
 
     // MARK: - Tag Management Settings
+}
+
+private struct EmbeddingPauseRow: View {
+    @ObservedObject var model: SemanticSearchSettingsModel
+
+    var body: some View {
+        ModernToggleRow(
+            title: "Pause embeddings",
+            subtitle: "Pause Smarter Search preparation. You can still search indexed recordings.",
+            isOn: Binding(
+                get: { model.isPreparationPaused },
+                set: { model.setPreparationPaused($0) }
+            )
+        )
+    }
 }

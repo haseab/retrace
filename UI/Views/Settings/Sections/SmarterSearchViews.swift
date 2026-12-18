@@ -265,18 +265,7 @@ struct SmarterSearchMonitorCard: View {
                 Label("Current batch: " + date.formatted(date: .abbreviated, time: .omitted) + " recordings", systemImage: "calendar")
                     .font(.retraceCaption).foregroundColor(.retraceSecondary)
             }
-            if model.isWaitingForOCR {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundColor(.retraceWarning)
-                    Text("History preparation is paused until OCR is turned on.")
-                        .foregroundColor(.retraceWarning)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("Open OCR settings") { model.openOCRSettings() }
-                        .buttonStyle(.plain).foregroundColor(.retraceAccent)
-                }
-                .font(.retraceCaption2)
-            } else if let detail = model.status?.detail {
+            if let detail = model.status?.detail {
                 Text(detail).font(.retraceCaption2).foregroundColor(.retraceSecondary)
             }
             if let error = model.errorMessage {
