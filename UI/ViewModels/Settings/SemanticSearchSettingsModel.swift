@@ -169,7 +169,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
         let text = coverage.historicalText ?? coverage.text
         let images = coverage.historicalImages ?? coverage.images
         // Eligibility changes affect remaining work, not the rate of the other queue.
-        if fresh, isEnabled, !isPreparationPaused, !isWaitingForOCR,
+        if fresh, isEnabled, !isPreparationPaused,
            status?.state == .indexing, coverage.pendingIndexVectors == 0 {
             textRate.record(text, at: now)
             if isImagesEnabled { imageRate.record(images, at: now) }
@@ -184,7 +184,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
     private func historyEstimate(ready: Int, total: Int, images: Bool, fresh: Bool) -> String {
         guard total > 0 else { return "No history yet" }
         if ready >= total { return "Complete" }
-        if isPreparationPaused || isWaitingForOCR || status?.state == .paused { return "Paused" }
+        if isPreparationPaused || status?.state == .paused { return "Paused" }
         if !isEnabled || (images && !isImagesEnabled) { return "Off" }
         if status?.state == .failed { return "Needs attention" }
         if status?.state == .upToDate { return "Some entries unavailable" }
@@ -227,12 +227,6 @@ final class SemanticSearchSettingsModel: ObservableObject {
     private var estimateTask: Task<Void, Never>?
     private var estimateGeneration = 0
     var shouldShowAnnouncement: Bool { !announcementDismissed && !isEnabled }
-    var isWaitingForOCR: Bool { isEnabled && defaults.object(forKey: "ocrEnabled") as? Bool == false }
-
-    func openOCRSettings() {
-        backend.recordSmarterSearchAction("ocr_settings_opened")
-        NotificationCenter.default.post(name: .openSettingsPowerOCRCard, object: nil)
-    }
 
     enum ModelDownloadState { case checking, waiting, downloading, complete, paused, failed }
 

@@ -12,13 +12,18 @@ import SQLCipher
 /// that share words are close and everything else is roughly orthogonal. That is enough to exercise what this
 /// code owns: which frames get embedded and in what order, what is stored, and what a query returns.
 final class SemanticSearchTests: XCTestCase {
-    func testEmbeddingPowerPolicyUsesExistingOCRChoices() {
+    func testEmbeddingPowerPolicySeparatesManualPausesAndSharesPowerRules() {
         let suite = "test.embedding-power.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(false, forKey: "ocrEnabled")
+        XCTAssertNil(SmarterSearchSettings.pauseReason(defaults: defaults, onPower: true, lowPower: false))
+        defaults.set(true, forKey: SmarterSearchSettings.pausedKey)
         XCTAssertNotNil(SmarterSearchSettings.pauseReason(defaults: defaults, onPower: true, lowPower: false))
         defaults.set(true, forKey: "ocrEnabled")
+        XCTAssertNotNil(SmarterSearchSettings.pauseReason(defaults: defaults, onPower: true, lowPower: false))
+        defaults.set(false, forKey: SmarterSearchSettings.pausedKey)
+        defaults.set(false, forKey: "ocrEnabled")
         defaults.set(true, forKey: "ocrOnlyWhenPluggedIn")
         XCTAssertNotNil(SmarterSearchSettings.pauseReason(defaults: defaults, onPower: false, lowPower: false))
         XCTAssertNil(SmarterSearchSettings.pauseReason(defaults: defaults, onPower: true, lowPower: false))

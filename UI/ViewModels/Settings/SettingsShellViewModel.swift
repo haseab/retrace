@@ -207,7 +207,7 @@ final class SettingsShellViewModel: ObservableObject {
         SettingsSearchEntry(id: "privacy.permissions", tab: .privacy, cardTitle: "Permissions", cardIcon: "hand.raised",
             searchableText: ["permissions", "screen recording", "accessibility", "grant permission"]),
         SettingsSearchEntry(id: "power.ocrProcessing", tab: .power, cardTitle: "OCR Processing", cardIcon: "text.viewfinder",
-            searchableText: ["ocr processing", "enable ocr", "text extraction", "plugged in", "battery", "ocr"]),
+            searchableText: ["background processing", "pause embeddings", "pause ocr", "ocr processing", "enable ocr", "text extraction", "plugged in", "battery", "ocr"]),
         SettingsSearchEntry(id: "power.powerEfficiency", tab: .power, cardTitle: "Power Efficiency", cardIcon: "leaf.fill",
             searchableText: ["power efficiency", "max ocr rate", "energy", "fan noise", "cpu usage", "fps"]),
         SettingsSearchEntry(id: "power.appFilter", tab: .power, cardTitle: "App Filter", cardIcon: "app.badge",

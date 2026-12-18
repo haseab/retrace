@@ -208,7 +208,9 @@ public struct SettingsView: View {
     @State var isPerformingRetraceCLILauncherOperation = false
 
     // MARK: OCR Power Settings
-    @AppStorage(SemanticSearchSettings.enabledDefaultsKey, store: settingsStore) var smarterSearchEnabled = false
+    @AppStorage(SemanticSearchSettings.enabledDefaultsKey, store: settingsStore) private var smarterSearchEnabled = false
+    @AppStorage(SmarterSearchSettings.preparingKey, store: settingsStore) private var smarterSearchPreparing = false
+    var showsEmbeddingControls: Bool { smarterSearchEnabled || smarterSearchPreparing }
     @AppStorage("ocrEnabled", store: settingsStore) var ocrEnabled = SettingsDefaults.ocrEnabled
     @AppStorage("ocrOnlyWhenPluggedIn", store: settingsStore) var ocrOnlyWhenPluggedIn = SettingsDefaults.ocrOnlyWhenPluggedIn
     @AppStorage("ocrPauseInLowPowerMode", store: settingsStore) var ocrPauseInLowPowerMode = SettingsDefaults.ocrPauseInLowPowerMode

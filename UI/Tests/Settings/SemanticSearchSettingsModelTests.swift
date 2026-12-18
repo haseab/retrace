@@ -162,22 +162,6 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         XCTAssertEqual(model.dashboardPreparationHint, "Preparing history")
     }
 
-    func testOCRPauseNoticeFollowsTheActualPowerSetting() async {
-        let backend = StubBackend(enabled: true, downloaded: [.text, .imageEncoder])
-        backend.status = SemanticIndexStatus(state: .paused, embeddedFrames: 0, indexedFrames: 100)
-        let suite = "test.smarter-ocr-notice.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.set(false, forKey: "ocrEnabled")
-        let model = SemanticSearchSettingsModel(backend: backend, defaults: defaults)
-        await model.refresh()
-        XCTAssertTrue(model.isWaitingForOCR)
-        defaults.set(true, forKey: "ocrEnabled")
-        XCTAssertFalse(model.isWaitingForOCR, "Other pause reasons must not tell users that OCR is disabled")
-        defaults.removeObject(forKey: "ocrEnabled")
-        XCTAssertFalse(model.isWaitingForOCR, "The default OCR setting is enabled")
-    }
-
     func testDashboardHintTracksIndexingAndClearsWhenReady() async {
         let backend = StubBackend(enabled: true, downloaded: [.text, .imageEncoder])
         backend.status = SemanticIndexStatus(state: .indexing, embeddedFrames: 10, indexedFrames: 100)
@@ -558,7 +542,9 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         let backend = StubBackend(enabled: true, imagesEnabled: true, downloaded: [.text, .imageEncoder])
         backend.status = SemanticIndexStatus(state: .indexing, embeddedFrames: 0, indexedFrames: 1000)
         backend.previewCoverage = SemanticCoverage(total: 2000, historicalTotal: 1000, historicalText: 0, historicalImages: 0)
-        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
+        let defaults = isolatedDefaults
+        defaults.set(false, forKey: "ocrEnabled")
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: defaults)
         model.systemMonitorDidAppear()
         defer { model.systemMonitorDidDisappear() }
         let clock = ContinuousClock.now
