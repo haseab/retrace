@@ -212,6 +212,95 @@ final class DatabaseManagerTests: XCTestCase {
         }
     }
 
+    func testLegacyVaultBootstrapPreservesIDAndReplacementRotatesIt() async throws {
+        for hasLegacyMetadata in [false, true] {
+            let testRoot = try makeTemporaryDirectory(prefix: "RetraceLegacyIdentityBootstrap")
+            let appHomeRoot = try makeTemporaryDirectory(prefix: "RetraceLegacyIdentityAppHome")
+            defer {
+                try? FileManager.default.removeItem(at: testRoot)
+                try? FileManager.default.removeItem(at: appHomeRoot)
+            }
+
+            try createPlaintextDatabase(at: testRoot.appendingPathComponent("retrace.db").path)
+            try FileManager.default.createDirectory(
+                at: testRoot.appendingPathComponent("chunks", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+            if hasLegacyMetadata {
+                try DatabaseIdentityStore.persistVaultMetadata(
+                    RetraceVaultMetadata(
+                        vaultID: "abcdef-legacy-vault",
+                        libraryID: "legacy-library",
+                        createdAt: Date(),
+                        updatedAt: Date()
+                    ),
+                    vaultPath: testRoot.path
+                )
+            }
+
+            let vaultPath = try RetraceVaultLayoutManager.prepareRootLayoutIfNeeded(
+                at: testRoot.path,
+                allowDefaultBootstrapCreation: false,
+                context: VaultLayoutContext(appHomeRootPath: appHomeRoot.path)
+            )
+            let pendingMetadata = try XCTUnwrap(DatabaseIdentityStore.loadVaultMetadata(vaultPath: vaultPath))
+            XCTAssertTrue(pendingMetadata.bootstrapPending)
+            if hasLegacyMetadata {
+                XCTAssertEqual(pendingMetadata.vaultID, "abcdef-legacy-vault")
+            }
+            XCTAssertEqual(
+                URL(fileURLWithPath: vaultPath).lastPathComponent,
+                "vault-\(pendingMetadata.vaultID.prefix(6))"
+            )
+
+            let dbPath = (vaultPath as NSString).appendingPathComponent("retrace.db")
+            let firstDatabase = DatabaseManager(
+                databasePath: dbPath,
+                storageRootPath: vaultPath,
+                appSupportRootPath: appHomeRoot.path
+            )
+            let firstIdentity: DatabaseIdentity
+            do {
+                try await firstDatabase.initialize()
+                firstIdentity = try await firstDatabase.currentDatabaseIdentity()
+                try await firstDatabase.close()
+            } catch {
+                try? await firstDatabase.close()
+                throw error
+            }
+            XCTAssertEqual(firstIdentity.vaultID, pendingMetadata.vaultID)
+            let initializedMetadata = try XCTUnwrap(DatabaseIdentityStore.loadVaultMetadata(vaultPath: vaultPath))
+            XCTAssertEqual(initializedMetadata.vaultID, firstIdentity.vaultID)
+            XCTAssertFalse(initializedMetadata.bootstrapPending)
+            XCTAssertEqual(try DatabaseIdentityStore.readIdentity(at: dbPath)?.vaultID, firstIdentity.vaultID)
+
+            try removeDatabaseArtifacts(at: dbPath)
+            _ = try RetraceVaultLayoutManager.canonicalizeSelectedVaultPath(
+                vaultPath,
+                context: VaultLayoutContext(appHomeRootPath: appHomeRoot.path)
+            )
+            XCTAssertFalse(try XCTUnwrap(DatabaseIdentityStore.loadVaultMetadata(vaultPath: vaultPath)).bootstrapPending)
+            // Keep this regression isolated from the live Keychain/new-library key creation path.
+            try createPlaintextDatabase(at: dbPath)
+            let replacementDatabase = DatabaseManager(
+                databasePath: dbPath,
+                storageRootPath: vaultPath,
+                appSupportRootPath: appHomeRoot.path
+            )
+            do {
+                try await replacementDatabase.initialize()
+                let replacementIdentity = try await replacementDatabase.currentDatabaseIdentity()
+                try await replacementDatabase.close()
+                XCTAssertEqual(replacementIdentity.libraryID, firstIdentity.libraryID)
+                XCTAssertNotEqual(replacementIdentity.vaultID, firstIdentity.vaultID)
+                XCTAssertNotEqual(replacementIdentity.generationID, firstIdentity.generationID)
+            } catch {
+                try? await replacementDatabase.close()
+                throw error
+            }
+        }
+    }
+
     func testLoadVaultMetadataDefaultsBootstrapPendingForLegacyMetadata() throws {
         let testRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("RetraceVaultMetadataLegacy_\(UUID().uuidString)", isDirectory: true)

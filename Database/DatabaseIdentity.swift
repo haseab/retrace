@@ -434,7 +434,8 @@ public enum RetraceVaultLayoutManager {
             RetraceVaultMetadata(
                 vaultID: vaultID,
                 libraryID: libraryID,
-                bootstrapPending: false,
+                // A legacy database without an identity still needs to adopt this vault ID.
+                bootstrapPending: existingIdentity == nil,
                 createdAt: createdAt,
                 updatedAt: Date()
             ),
@@ -1060,7 +1061,8 @@ enum DatabaseIdentityStore {
             updatedAt: Date()
         )
         if currentVaultMetadata?.vaultID != desiredVaultMetadata.vaultID
-            || currentVaultMetadata?.libraryID != desiredVaultMetadata.libraryID {
+            || currentVaultMetadata?.libraryID != desiredVaultMetadata.libraryID
+            || currentVaultMetadata?.bootstrapPending != desiredVaultMetadata.bootstrapPending {
             try persistVaultMetadata(desiredVaultMetadata, vaultPath: vaultPath)
         } else if currentVaultMetadata == nil {
             try persistVaultMetadata(desiredVaultMetadata, vaultPath: vaultPath)

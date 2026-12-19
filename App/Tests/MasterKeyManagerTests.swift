@@ -521,7 +521,11 @@ final class MasterKeyManagerTests: XCTestCase {
                 return errSecSuccess
             },
             addItem: { _, _ in synced = Data(repeating: 2, count: 32); return errSecDuplicateItem }
-        ))
+        )) { error in
+            guard case MasterKeyManagerError.conflictingICloudKey = error else {
+                return XCTFail("Expected conflictingICloudKey, got \(error)")
+            }
+        }
     }
 
     func testUnverifiedSyncCopyIsNotReportedAsAMissingMasterKey() {
