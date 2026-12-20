@@ -6,6 +6,8 @@ Retrace's optional semantic search uses the third-party software listed below. E
 
 Retrace statically compiles [Vec1 0.8](https://github.com/sqlite/sqlite/blob/4039e31d60a3730bb192705761cc430bab2b22f9/ext/vec1/vec1.c) into the database module against SQLCipher. The original public-domain dedication is retained in `Sources/CVec1/vec1.inc`. Upstream SHA-256 is `9636a52bc34ef6708266617c63f8dafe5d4bfcf7fb2207dd64312b8a3a0e41e6`.
 
+Retrace adds a separate retrace_vec2 module to the vendored source. It reads full vectors from the application database and stores bucket identifiers alongside the quantized search index.
+
 ## llama.cpp
 
 - **Project**: llama.cpp, https://github.com/ggml-org/llama.cpp

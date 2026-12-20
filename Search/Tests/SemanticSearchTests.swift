@@ -1915,8 +1915,8 @@ extension SemanticSearchTests {
             from: [source], model: SemanticSearchSettings.modelIdentifier(for: .text))
         guard let db = await database.getConnection() else { throw CancellationError() }
         XCTAssertEqual(sqlite3_exec(db, """
-            DELETE FROM vec1_member;
-            UPDATE vec1_progress SET cursor=0 WHERE kind=0;
+            DELETE FROM vec2_member;
+            UPDATE vec2_progress SET cursor=0 WHERE kind=0;
             """, nil, nil, nil), SQLITE_OK)
         return source
     }
@@ -1972,6 +1972,11 @@ extension SemanticSearchTests {
         for i in 0..<4 {
             try await insertFrame(text: "Fresh recording with enough searchable text number \(i)")
             await worker.runPass()
+            if i == 0 {
+                let first = try await database.semanticCoverage()
+                XCTAssertEqual(first.text, 1, "Transfer saved vectors before encoding new frames")
+                XCTAssertEqual(first.pendingIndexVectors, 0)
+            }
         }
         let active = try await database.semanticCoverage()
         XCTAssertGreaterThan(active.text, 1)

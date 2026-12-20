@@ -380,7 +380,7 @@ SEMANTIC SEARCH (optional, off by default):
             → RetraceEmbeddingHelper (EmbeddingGemma 2 on llama.cpp, separate process)
             → 256-dim float16 vector per frame and kind in frame_embedding
   Query:    App and CLI search both Vec1 indexes with all 256 buckets and rescore candidates from frame_embedding.
-            Scoped ranking scores all eligible IDs. The indexer copies old vectors in resumable batches.
+            Scoped ranking scores all eligible IDs. The indexer builds compact indexes from saved vectors in resumable batches before encoding new frames.
             → DataAdapter.search applies the query's filters and adds them to page 1 of the results
               (Relevance order: reciprocal rank fusion with the keyword order; date order: after the keyword matches)
 ```

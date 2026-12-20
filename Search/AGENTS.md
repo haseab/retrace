@@ -357,7 +357,7 @@ Semantic search finds frames by meaning. It is optional and off by default: the 
 
 - Runs in the background after OCR has indexed a frame's text, never in the capture or OCR path.
 - Walks FTS documents by id, separately for each kind. Order of work: new text, new screenshots, text history, screenshot history. History is walked newest first.
-- The same worker alternates embedding batches with Vec1 migration pages on power. A missing helper or encoder blocks generating vectors but existing rows can still migrate. Disabled and paused users keep their checkpoints. Settings wake the active loop without starting another worker during removal or shutdown.
+- The same worker finishes pending Vec1 migration, training and legacy cleanup on power before it generates more embeddings. A missing helper or encoder blocks generating vectors but existing rows can still migrate. Disabled and paused users keep their checkpoints. Settings wake the active loop without starting another worker during removal or shutdown.
 - A screenshot is embedded only when the frame's pixels are final (encoded, OCR finished, any redaction applied). `ImageSizing` scales it for a budget of 280 soft tokens.
 - A screenshot that isn't final yet, or whose video can't be read right now, is marked "try again later" and the walk moves on. Those frames are looked at again between batches, and given up on 24 hours after they were first tried (`retryTimeout`).
 - Nothing is embedded from a frame the user has deleted, even while it is still waiting to be removed from its video.

@@ -747,8 +747,8 @@ extension DatabaseManager: EmbeddingStoreProtocol {
               SUM(CASE WHEN f.createdAt<=?3 THEN 1 ELSE 0 END),
               SUM(CASE WHEN f.createdAt<=?3 AND t.state=0 THEN 1 ELSE 0 END),
               SUM(CASE WHEN f.createdAt<=?3 AND i.state=0 THEN 1 ELSE 0 END),
-              (SELECT members FROM vec1_progress WHERE kind=0 AND cursor>=0),
-              (SELECT members FROM vec1_progress WHERE kind=1 AND cursor>=0)
+              (SELECT members FROM vec2_progress WHERE kind=0 AND cursor>=0),
+              (SELECT members FROM vec2_progress WHERE kind=1 AND cursor>=0)
             FROM doc_segment ds JOIN frame f ON f.id=ds.frameId
             LEFT JOIN frame_embedding t ON t.frameId=f.id AND t.docid=ds.docid AND t.kind=0 AND t.model=?1
             LEFT JOIN frame_embedding i ON i.frameId=f.id AND i.docid=ds.docid AND i.kind=1 AND i.model=?2

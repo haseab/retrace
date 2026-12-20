@@ -677,9 +677,9 @@ extension FrameEmbeddingTests {
         _ = try await store([(a, vector)], model: name)
         let connection = await database.getConnection()
         let db = try XCTUnwrap(connection)
-        XCTAssertEqual(try scalar(db, "SELECT count(*) FROM vec1_text"), 1)
+        XCTAssertEqual(try scalar(db, "SELECT count(*) FROM vec2_text"), 1)
         // Simulate an existing V22 row that predates the derived index.
-        XCTAssertEqual(sqlite3_exec(db, "DELETE FROM vec1_member; UPDATE vec1_progress SET cursor=0", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "DELETE FROM vec2_member; UPDATE vec2_progress SET cursor=0", nil, nil, nil), SQLITE_OK)
         let migrating = try await database.semanticCoverage()
         XCTAssertEqual(migrating.pendingIndexVectors, 1)
         let pending = try await database.vectorScores(query: query, limit: 10, scope: nil)
@@ -698,10 +698,10 @@ extension FrameEmbeddingTests {
         let scoped = try await database.vectorScores(query: query, limit: 1, scope: [b.frameID])
         XCTAssertEqual(scoped.map(\.frameID), [b.frameID])
         try EmbeddingQueries.requeue(db: db, docID: a.docID)
-        XCTAssertEqual(try scalar(db, "SELECT count(*) FROM vec1_text"), 1)
+        XCTAssertEqual(try scalar(db, "SELECT count(*) FROM vec2_text"), 1)
         try await database.deleteAllFrameEmbeddings(kind: nil)
-        XCTAssertEqual(try scalar(db, "SELECT count(*) FROM vec1_text"), 0)
-        XCTAssertEqual(try scalar(db, "SELECT count(*) FROM vec1_member"), 0)
+        XCTAssertEqual(try scalar(db, "SELECT count(*) FROM vec2_text"), 0)
+        XCTAssertEqual(try scalar(db, "SELECT count(*) FROM vec2_member"), 0)
     }
 }
 
@@ -745,7 +745,9 @@ extension FrameEmbeddingTests {
         _ = try await store.advanceVectorIndex()
         let after = try await store.vectorScores(query: query, limit: 5, scope: nil)
         XCTAssertTrue(after.contains { $0.frameID == 100 })
-        XCTAssertEqual(try scalar(db, "SELECT trained FROM vec1_progress WHERE kind=1"), 1)
+        XCTAssertEqual(try scalar(db, "SELECT trained FROM vec2_progress WHERE kind=1"), 1)
+        XCTAssertEqual(try scalar(db, "SELECT count(*) FROM vec2_image_base WHERE typeof(vector)='integer' AND vector BETWEEN 0 AND 255"), 25600)
+        XCTAssertGreaterThan(try scalar(db, "SELECT count(DISTINCT vector) FROM vec2_image_base"), 1)
         try await store.close()
         let reopened = DatabaseManager(databasePath: file)
         try await reopened.initialize()
@@ -757,22 +759,106 @@ extension FrameEmbeddingTests {
         XCTAssertFalse(remaining.contains { $0.frameID == 100 })
         XCTAssertFalse(remaining.isEmpty)
         let handle = try XCTUnwrap(writer)
-        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec1_image WHERE rowid=100"), 0)
+        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec2_image WHERE rowid=100"), 0)
         try Vec1Store.execute(handle, """
             PRAGMA foreign_keys=OFF;
             INSERT INTO frame_embedding SELECT 30000,kind,state,30000,model,0,vector
                 FROM frame_embedding WHERE frameId=101;
             PRAGMA foreign_keys=ON;
             """)
-        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec1_image WHERE rowid=30000"), 1)
+        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec2_image WHERE rowid=30000"), 1)
         try await reopened.deleteAllFrameEmbeddings(kind: .image)
-        XCTAssertEqual(try scalar(handle, "SELECT trained FROM vec1_progress WHERE kind=1"), 0)
-        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec1_image"), 0)
+        XCTAssertEqual(try scalar(handle, "SELECT trained FROM vec2_progress WHERE kind=1"), 0)
+        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec2_image"), 0)
         try await reopened.close()
     }
 }
 
 extension FrameEmbeddingTests {
+    func testRetirePartialLegacyIndexesOnlyAfterVerifiedTransfer() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("legacy.db").path
+        let store = DatabaseManager(databasePath: file)
+        try await store.initialize()
+        let connection = await store.getConnection()
+        let db = try XCTUnwrap(connection)
+        try Vec1Store.execute(db, """
+            PRAGMA foreign_keys=OFF;
+            CREATE TABLE vec1_progress(kind INTEGER PRIMARY KEY,cursor INTEGER);
+            CREATE TABLE vec1_member(kind INTEGER,frameId INTEGER,PRIMARY KEY(kind,frameId));
+            CREATE TRIGGER vec1_delete AFTER DELETE ON frame_embedding BEGIN
+                DELETE FROM vec1_member WHERE kind=OLD.kind AND frameId=OLD.frameId;
+            END;
+            """)
+        for kind in EmbeddingKind.allCases {
+            let k = kind.rawValue
+            let model = SemanticSearchSettings.modelIdentifier(for: kind)
+            let table = kind == .text ? "vec1_text" : "vec1_image"
+            try Vec1Store.execute(db, """
+                DROP TRIGGER vec2_\(kind == .text ? "text" : "image")_insert;
+                CREATE VIRTUAL TABLE \(table) USING vec1(vector);
+                INSERT INTO frame_embedding VALUES
+                    (1,\(k),0,1,'\(model)',0,CAST(x'003C'||zeroblob(510) AS BLOB)),
+                    (2,\(k),0,2,'\(model)',0,CAST(x'003C'||zeroblob(510) AS BLOB));
+                INSERT INTO \(table)(rowid,vector) SELECT frameId,retrace_f32(vector)
+                    FROM frame_embedding WHERE kind=\(k) AND frameId=1;
+                INSERT INTO vec1_member VALUES(\(k),1);
+                INSERT INTO vec1_progress VALUES(\(k),1);
+                CREATE TRIGGER \(table)_remove AFTER DELETE ON vec1_member WHEN OLD.kind=\(k) BEGIN
+                    DELETE FROM \(table) WHERE rowid=OLD.frameId;
+                END;
+                """)
+        }
+        try Vec1Store.execute(db, "DELETE FROM vec2_progress")
+        try await store.close()
+
+        let upgrade = DatabaseManager(databasePath: file)
+        try await upgrade.initialize()
+        let second = await upgrade.getConnection()
+        let writer = try XCTUnwrap(second)
+        try Vec1Store.execute(writer, "DROP TRIGGER vec2_text_add")
+        XCTAssertThrowsError(try Vec1Store.advance(writer, whileAllowed: { true }))
+        XCTAssertEqual(try scalar(writer, "SELECT count(*) FROM vec2_member"), 0)
+        XCTAssertEqual(try scalar(writer, "SELECT length(vector) FROM vec1_text_base"), 1024)
+        try await upgrade.close()
+
+        let retry = DatabaseManager(databasePath: file)
+        try await retry.initialize()
+        let third = await retry.getConnection()
+        let handle = try XCTUnwrap(third)
+        for _ in 0..<2 { _ = try await retry.advanceVectorIndex() }
+        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec2_member"), 4)
+        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec1_image"), 1)
+        // An unmatched old id must prevent retirement even when new counts agree.
+        try Vec1Store.execute(handle, """
+            INSERT INTO vec1_text(rowid,vector) SELECT 99,vector FROM vec1_text_base WHERE id=1
+            """)
+        XCTAssertThrowsError(try Vec1Store.advance(handle, whileAllowed: { true }))
+        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec1_text"), 2)
+        try Vec1Store.execute(handle, "DELETE FROM vec1_text WHERE rowid=99")
+        for _ in 0..<2 { _ = try await retry.advanceVectorIndex() }
+        XCTAssertThrowsError(try Vec1Store.advance(handle, whileAllowed: { false }))
+        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec1_text"), 1)
+        _ = try await retry.advanceVectorIndex()
+        try await retry.close()
+
+        let finish = DatabaseManager(databasePath: file)
+        try await finish.initialize()
+        _ = try await finish.advanceVectorIndex()
+        let pending = try await finish.hasPendingVectorWork()
+        XCTAssertFalse(pending)
+        let fourth = await finish.getConnection()
+        let finalDB = try XCTUnwrap(fourth)
+        XCTAssertEqual(try scalar(finalDB, "SELECT count(*) FROM sqlite_master WHERE name GLOB 'vec1_*'"), 0)
+        XCTAssertEqual(try scalar(finalDB, "SELECT count(*) FROM frame_embedding WHERE length(vector)=512"), 4)
+        XCTAssertEqual(try scalar(finalDB, "SELECT count(*) FROM vec2_image_base WHERE typeof(vector)='integer'"), 2)
+        try Vec1Store.execute(finalDB, "DELETE FROM frame_embedding WHERE frameId=1")
+        XCTAssertEqual(try scalar(finalDB, "SELECT count(*) FROM vec2_member"), 2)
+        try await finish.close()
+    }
+
     func testUpgradeRollsBackInterruptedPageAndResumesAcrossLaunchesWithLiveChanges() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -785,8 +871,8 @@ extension FrameEmbeddingTests {
         let name = SemanticSearchSettings.modelIdentifier(for: .text)
         // Populate the real canonical table as it was before the derived index existed.
         try Vec1Store.execute(db, """
-            DROP TRIGGER vec1_text_insert;
-            DELETE FROM vec1_progress;
+            DROP TRIGGER vec2_text_insert;
+            DELETE FROM vec2_progress;
             PRAGMA foreign_keys=OFF;
             WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<1028)
             INSERT INTO frame_embedding
@@ -800,15 +886,15 @@ extension FrameEmbeddingTests {
         try await upgraded.initialize()
         let second = await upgraded.getConnection()
         let writer = try XCTUnwrap(second)
-        XCTAssertEqual(try scalar(writer, "SELECT COUNT(*) FROM vec1_member"), 0)
+        XCTAssertEqual(try scalar(writer, "SELECT COUNT(*) FROM vec2_member"), 0)
         do {
             _ = try Vec1Store.advance(writer, whileAllowed: { false })
             XCTFail("A pause before the checkpoint should roll back the entire page")
         } catch is CancellationError {}
-        XCTAssertEqual(try scalar(writer, "SELECT COUNT(*) FROM vec1_text"), 0)
-        XCTAssertEqual(try scalar(writer, "SELECT cursor FROM vec1_progress WHERE kind=0"), 0)
+        XCTAssertEqual(try scalar(writer, "SELECT COUNT(*) FROM vec2_text"), 0)
+        XCTAssertEqual(try scalar(writer, "SELECT cursor FROM vec2_progress WHERE kind=0"), 0)
         _ = try await upgraded.advanceVectorIndex()
-        XCTAssertEqual(try scalar(writer, "SELECT cursor FROM vec1_progress WHERE kind=0"), 1024)
+        XCTAssertEqual(try scalar(writer, "SELECT cursor FROM vec2_progress WHERE kind=0"), 1024)
         try Vec1Store.execute(writer, """
             DELETE FROM frame_embedding WHERE frameId IN (4,1025);
             UPDATE frame_embedding SET updatedAt=1 WHERE frameId=1026;
@@ -821,13 +907,14 @@ extension FrameEmbeddingTests {
         try await resumed.initialize()
         let third = await resumed.getConnection()
         let handle = try XCTUnwrap(third)
-        XCTAssertEqual(try scalar(handle, "SELECT cursor FROM vec1_progress WHERE kind=0"), 1024)
+        XCTAssertEqual(try scalar(handle, "SELECT cursor FROM vec2_progress WHERE kind=0"), 1024)
         _ = try await resumed.advanceVectorIndex()
         let pending = try await resumed.hasPendingVectorWork()
         XCTAssertFalse(pending)
-        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec1_text"), 1025)
-        XCTAssertEqual(try scalar(handle, "SELECT members FROM vec1_progress WHERE kind=0"), 1025)
-        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec1_text WHERE rowid IN (4,1025,1027,1028)"), 0)
+        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec2_text_base WHERE typeof(vector)='integer'"), 1025)
+        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec2_text WHERE length(vector)=1024"), 1025)
+        XCTAssertEqual(try scalar(handle, "SELECT members FROM vec2_progress WHERE kind=0"), 1025)
+        XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM vec2_text WHERE rowid IN (4,1025,1027,1028)"), 0)
         XCTAssertEqual(try scalar(handle, "SELECT count(*) FROM frame_embedding"), 1027)
         try await resumed.close()
     }

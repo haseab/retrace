@@ -77,7 +77,6 @@ public actor SemanticIndexer {
     private var idleWait: Task<Void, Never>?
     private var settingsChanged = false
     private var passRunning = false
-    private var preferMigration = false
     private var state: SemanticIndexStatus.State = .off
     private var detail: String?
     private var currentRecordingDate: Date?
@@ -244,7 +243,8 @@ public actor SemanticIndexer {
             case .vectorPage:
                 didIndexHistory()
                 set(.indexing, detail: "Preparing search index")
-                return .milliseconds(25)
+                await Task.yield()
+                return .zero
             case .embedded(let backfill):
                 set(.indexing)
                 let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
@@ -282,26 +282,13 @@ public actor SemanticIndexer {
         return resourcePauseReason()
     }
 
-    /// One worker owns both queues. Alternate when both have work, and let an
-    /// idle embedding queue yield its turn immediately. Migration needs no encoder.
+    /// Finish transferring saved embeddings before asking either encoder for work.
     private func scheduledStep() async throws -> (step: Step, waitingDetail: String?) {
-        let blocked = isReady(.text)
         guard let disk = store as? any VectorSearchStore, try await disk.hasPendingVectorWork() else {
-            preferMigration = false
-            if let blocked { return (.unavailable(blocked), nil) }
+            if let blocked = isReady(.text) { return (.unavailable(blocked), nil) }
             return try await nextStep()
         }
-        let onPower = isOnPower()
-        if blocked == nil && (!preferMigration || !onPower) {
-            preferMigration = true
-            let outcome = try await nextStep()
-            guard case .nothing = outcome.step else { return outcome }
-            if await service.shouldYieldToSearch(interval: configuration.searchYieldInterval) {
-                return (.nothing, "Giving search priority")
-            }
-        }
-        guard onPower else { return (.nothing, "Search index upgrade is waiting for power") }
-        preferMigration = false
+        guard isOnPower() else { return (.nothing, "Search index upgrade is waiting for power") }
         currentRecordingDate = nil
         set(.indexing, detail: "Updating the search index from saved embeddings")
         if try await disk.advanceVectorIndex(whileAllowed: { [self] in
@@ -309,7 +296,6 @@ public actor SemanticIndexer {
         }) {
             return (.vectorPage, nil)
         }
-        if let blocked { return (.unavailable(blocked), nil) }
         return (.nothing, nil)
     }
 
