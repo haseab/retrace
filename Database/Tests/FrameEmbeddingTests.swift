@@ -339,6 +339,54 @@ final class FrameEmbeddingTests: XCTestCase {
         XCTAssertEqual(present, [inserted.frameID])
     }
 
+    func testImageActivityCountsOnlySuccessfulSavesAcrossMinuteBoundaries() async throws {
+        let source = try await insertFrame(text: "chart activity", index: 0)
+        try await database.updateFrameProcessingStatus(frameID: source.frameID, status: 2)
+        let ready = try await current(source)
+        guard let db = await database.getConnection() else { return XCTFail("No connection") }
+        let minute = Int(Date().timeIntervalSince1970 / 60) + 1
+        let image = FrameEmbeddingRecord(frameID: ready.frameID, kind: .image, docID: ready.docID, vector: vector(1))
+        func save(_ records: [FrameEmbeddingRecord], second: Int) throws {
+            _ = try EmbeddingQueries.store(db: db, records: records, sources: [ready], model: model,
+                now: Date(timeIntervalSince1970: Double(minute * 60 + second)))
+        }
+        try save([marker(ready, .retryLater), marker(ready, .nothingToEmbed)], second: 0)
+        try await store([(ready, vector(1))], kind: .text)
+        try save([image], second: 1)
+        try save([image], second: 59)
+        try save([image], second: 60)
+        try save([FrameEmbeddingRecord(frameID: ready.frameID, kind: .image,
+            docID: ready.docID + 1, vector: vector(2))], second: 61)
+        let history = try await database.imageEmbeddingHistory(through: minute + 1)
+        XCTAssertEqual(history, [minute: 2, minute + 1: 1])
+        let rolled = try await database.imageEmbeddingHistory(through: minute + 30)
+        XCTAssertEqual(rolled, [minute + 1: 1])
+    }
+
+    func testImageActivitySeedsEarlierSavesOnceAndMergesCurrentMinute() async throws {
+        let first = try await insertFrame(text: "invoice", index: 0)
+        let second = try await insertFrame(text: "contract", index: 1)
+        guard let db = await database.getConnection() else { return XCTFail("No connection") }
+        let minute = Int(Date().timeIntervalSince1970 / 60)
+        let start = Date(timeIntervalSince1970: Double(minute * 60))
+        func save(_ source: FrameEmbeddingSource, second: Double) async throws {
+            try await database.updateFrameProcessingStatus(frameID: source.frameID, status: 2)
+            let ready = try await current(source)
+            let row = FrameEmbeddingRecord(frameID: ready.frameID, kind: .image, docID: ready.docID, vector: vector(1))
+            _ = try EmbeddingQueries.store(db: db, records: [row], sources: [ready], model: model,
+                now: start.addingTimeInterval(second))
+        }
+        try await save(first, second: 10)
+        XCTAssertEqual(sqlite3_exec(db, "DROP TABLE image_embedding_activity", nil, nil, nil), SQLITE_OK)
+        try EmbeddingQueries.ensureImageActivity(db: db, now: start.addingTimeInterval(20))
+        try await save(second, second: 30)
+        let history = try await database.imageEmbeddingHistory(through: minute)
+        XCTAssertEqual(history, [minute: 2])
+        try EmbeddingQueries.ensureImageActivity(db: db, now: start.addingTimeInterval(40))
+        let reopened = try await database.imageEmbeddingHistory(through: minute)
+        XCTAssertEqual(reopened, history)
+    }
+
     func testAFrameWaitingToBeRetriedIsOfferedAgainAndNotCountedAsDone() async throws {
         let imageModel = "image-model/1"
         let waiting = try await insertFrame(text: "alpha budget review", index: 0)

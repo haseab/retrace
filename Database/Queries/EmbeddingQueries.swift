@@ -368,12 +368,70 @@ enum EmbeddingQueries {
                     stored.append(record)
                 }
             }
+            let images = stored.filter { $0.kind == .image && $0.state == .vector && !$0.vector.isEmpty }.count
+            if images > 0 {
+                let minute = Int(nowMs / 60000)
+                try addImageSaves(db: db, minute: minute, count: images)
+                try exec(db: db, sql: "DELETE FROM image_embedding_activity WHERE minute < \(minute - 29)")
+            }
             try exec(db: db, sql: "RELEASE frame_embedding_store;")
         } catch {
             try? exec(db: db, sql: "ROLLBACK TO frame_embedding_store; RELEASE frame_embedding_store;")
             throw error
         }
         return stored
+    }
+
+    /// Keep counts with the vector transaction, independent of monitor visibility and later deletions.
+    /// On upgrade, defer reading pre-existing vectors until the chart actually needs those minutes.
+    static func ensureImageActivity(db: OpaquePointer, now: Date = Date()) throws {
+        let start = Int64(now.timeIntervalSince1970 * 1000)
+        try exec(db: db, sql: """
+            CREATE TABLE IF NOT EXISTS image_embedding_activity(
+                minute INTEGER PRIMARY KEY, saved INTEGER NOT NULL, legacyBeforeMs INTEGER
+            );
+            INSERT INTO image_embedding_activity(minute, saved, legacyBeforeMs)
+            SELECT \(start / 60000), 0, \(start)
+            WHERE NOT EXISTS(SELECT 1 FROM image_embedding_activity)
+              AND EXISTS(SELECT 1 FROM frame_embedding WHERE kind=1);
+            """)
+    }
+
+    private static func addImageSaves(db: OpaquePointer, minute: Int, count: Int) throws {
+        try exec(db: db, sql: """
+            INSERT INTO image_embedding_activity(minute, saved) VALUES(\(minute), \(count))
+            ON CONFLICT(minute) DO UPDATE SET saved = saved + excluded.saved;
+            """)
+    }
+
+    static func activityRows(db: OpaquePointer, sql: String) throws -> [Int: Int] {
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+        var counts: [Int: Int] = [:]
+        while try SQLiteReadStep.next(statement) == SQLITE_ROW {
+            counts[Int(sqlite3_column_int64(statement, 0))] = Int(sqlite3_column_int64(statement, 1))
+        }
+        return counts
+    }
+
+    static func mergeLegacyActivity(db: OpaquePointer, before: Int, counts: [Int: Int]) throws {
+        try exec(db: db, sql: "SAVEPOINT image_activity_seed")
+        do {
+            // A second reader or a new batch may already have consumed or expired this marker.
+            try exec(db: db, sql: "UPDATE image_embedding_activity SET legacyBeforeMs=NULL WHERE legacyBeforeMs=\(before)")
+            if sqlite3_changes(db) > 0 {
+                for (minute, count) in counts {
+                    try addImageSaves(db: db, minute: minute, count: count)
+                }
+            }
+            try exec(db: db, sql: "RELEASE image_activity_seed")
+        } catch {
+            try? exec(db: db, sql: "ROLLBACK TO image_activity_seed; RELEASE image_activity_seed")
+            throw error
+        }
     }
 
     static func framesWithEmbedding(
@@ -648,6 +706,30 @@ extension DatabaseManager: EmbeddingStoreProtocol {
             guard let db = connection.getConnection() else { throw DatabaseError.connectionFailed(underlying: "Read connection unavailable") }
             return try EmbeddingQueries.missingSources(db: db, kind: kind, model: model, limit: limit)
         }
+    }
+
+    /// The current calendar minute and the preceding 29, keyed by Unix minute.
+    public func imageEmbeddingHistory(through minute: Int) async throws -> [Int: Int] {
+        let first = minute - 29
+        let window = "minute BETWEEN \(first) AND \(minute)"
+        let marker = try EmbeddingQueries.activityRows(db: embeddingConnection(), sql:
+            "SELECT minute, legacyBeforeMs FROM image_embedding_activity WHERE \(window) AND legacyBeforeMs IS NOT NULL")
+        if let before = marker.values.first {
+            let legacy = try await readConnectionPool.withConnection(operation: "smarter_search.image_history") { connection in
+                guard let db = connection.getConnection() else {
+                    throw DatabaseError.connectionFailed(underlying: "Read connection unavailable")
+                }
+                return try EmbeddingQueries.activityRows(db: db, sql: """
+                    SELECT updatedAt / 60000, COUNT(*) FROM frame_embedding
+                    WHERE kind=1 AND state=0 AND length(vector)>0
+                      AND updatedAt >= \(first * 60000) AND updatedAt < \(before)
+                    GROUP BY 1
+                    """)
+            }
+            try EmbeddingQueries.mergeLegacyActivity(db: embeddingConnection(), before: before, counts: legacy)
+        }
+        return try EmbeddingQueries.activityRows(db: embeddingConnection(), sql:
+            "SELECT minute, saved FROM image_embedding_activity WHERE \(window) AND saved>0")
     }
 
     public nonisolated func semanticCoverage() async throws -> SemanticCoverage {

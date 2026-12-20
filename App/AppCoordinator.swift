@@ -4289,6 +4289,10 @@ public actor AppCoordinator {
         lastCoverageIndexState = state
     }
 
+    public nonisolated func imageEmbeddingHistory(through minute: Int) async throws -> [Int: Int] {
+        try await services.database.imageEmbeddingHistory(through: minute)
+    }
+
     public nonisolated func smarterSearchCoverage() async throws -> SemanticCoverage {
         try await cachedSmarterSearchCoverage()
     }

@@ -488,6 +488,26 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         XCTAssertEqual(backend.statusReads, 2, "A settings change must not be lost by joining an older read")
     }
 
+    func testPausedMonitorLoadsSavedImagesOnEveryOpen() async {
+        let backend = StubBackend(enabled: true, downloaded: [.text, .imageEncoder])
+        backend.previewCoverage = SemanticCoverage(total: 1000, text: 500, images: 120)
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
+        model.setPreparationPaused(true)
+        let minute = Date(timeIntervalSince1970: 6000)
+        backend.savedImages = [70: 20, 71: 8, 99: 3, 100: 2]
+        model.systemMonitorDidAppear()
+        await model.refreshForSystemMonitor(date: minute)
+        XCTAssertEqual(model.recentCompletions.first, 8)
+        XCTAssertEqual(model.recentCompletions.reduce(0, +), 13)
+        model.systemMonitorDidDisappear()
+        backend.savedImages[100] = 9
+        model.systemMonitorDidAppear()
+        await model.refreshForSystemMonitor(date: minute.addingTimeInterval(60))
+        XCTAssertEqual(Array(model.recentCompletions.suffix(3)), [3, 9, 0])
+        XCTAssertEqual(model.recentCompletions.reduce(0, +), 12)
+        model.systemMonitorDidDisappear()
+    }
+
     func testMonitorDrivesPollingAndSamplesOnlyItsOwnTicks() async throws {
         let backend = StubBackend(enabled: true, downloaded: [.text])
         backend.previewCoverage = SemanticCoverage(total: 100)
@@ -507,8 +527,12 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         backend.previewCoverage = SemanticCoverage(total: 100, text: 64)
         await model.refresh()
         XCTAssertEqual(model.recentCompletions.reduce(0, +), 0, "An incidental UI refresh must not add completions")
-        await model.refreshForSystemMonitor(now: now + .seconds(1))
-        XCTAssertEqual(model.recentCompletions.last, 64)
+        let date = Date(timeIntervalSince1970: 6000)
+        await model.refreshForSystemMonitor(now: now + .seconds(1), date: date)
+        XCTAssertEqual(model.recentCompletions.last, 0, "Text saves must not count as image activity")
+        backend.savedImages = [100: 8]
+        await model.refreshForSystemMonitor(now: now + .seconds(2), date: date)
+        XCTAssertEqual(model.recentCompletions.last, 8)
     }
 
     func testMonitorAccumulatesMinuteBucketsAndRollsHistory() async {
@@ -520,15 +544,15 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         let clock = ContinuousClock.now
         let minute = Date(timeIntervalSince1970: 6000)
         await model.refreshForSystemMonitor(now: clock, date: minute)
-        backend.previewCoverage = SemanticCoverage(total: 1000, text: 64)
+        backend.savedImages = [100: 64]
         await model.refreshForSystemMonitor(now: clock + .seconds(1), date: minute.addingTimeInterval(1))
-        backend.previewCoverage = SemanticCoverage(total: 1000, text: 128)
+        backend.savedImages = [100: 128]
         await model.refreshForSystemMonitor(now: clock + .seconds(2), date: minute.addingTimeInterval(59))
         XCTAssertEqual(model.recentCompletions.count, 30)
         XCTAssertEqual(model.completionHistory.map(\.count), model.recentCompletions)
         XCTAssertEqual(model.completionHistory.last?.minute, minute)
         XCTAssertEqual(model.recentCompletions.last, 128, "Updates accumulate in the current minute")
-        backend.previewCoverage = SemanticCoverage(total: 1000, text: 192)
+        backend.savedImages = [100: 128, 101: 64]
         await model.refreshForSystemMonitor(now: clock + .seconds(3), date: minute.addingTimeInterval(60))
         XCTAssertEqual(Array(model.recentCompletions.suffix(2)), [128, 64])
         XCTAssertEqual(model.completionHistory.last?.minute, minute.addingTimeInterval(60))
@@ -765,6 +789,10 @@ private final class StubBackend: SemanticSearchSettingsBackend, @unchecked Senda
     }
     var freeBytes: Int64 = 10_000_000_000
     var previewCoverage: SemanticCoverage?
+    var savedImages: [Int: Int] = [:]
+    func imageEmbeddingHistory(through minute: Int) async throws -> [Int: Int] {
+        savedImages.filter { $0.key <= minute && $0.key > minute - 30 }
+    }
     var failCoverageRead = false
     var storageDetailReads = 0
     var failStorageDetails = false
