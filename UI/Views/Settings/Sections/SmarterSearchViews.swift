@@ -274,7 +274,7 @@ struct SmarterSearchMonitorCard: View {
             }
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Text("Embeddings saved")
+                    Text("Image embeddings saved")
                         .font(.retraceCaption).foregroundColor(.retraceSecondary)
                     Text("·")
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary.opacity(0.5))
@@ -298,11 +298,17 @@ struct SmarterSearchMonitorCard: View {
             .padding(.vertical, 8)
             Divider().background(Color.white.opacity(0.06))
             HStack(spacing: 4) {
-                Text("\(model.recentCompletions.reduce(0, +))")
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
-                    .foregroundColor(.retraceAccent)
-                Text("saved in the last 30 minutes")
-                    .font(.retraceCaption2).foregroundColor(.retraceSecondary.opacity(0.7))
+                if model.imageHistoryUnavailable {
+                    Text("Image history unavailable").font(.retraceCaption2).foregroundColor(.orange)
+                } else if model.completionHistory.isEmpty {
+                    Text("Loading image history…").font(.retraceCaption2).foregroundColor(.retraceSecondary)
+                } else {
+                    Text(model.recentCompletions.reduce(0, +).formatted())
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .foregroundColor(.retraceAccent)
+                    Text("saved in the last 30 minutes")
+                        .font(.retraceCaption2).foregroundColor(.retraceSecondary.opacity(0.7))
+                }
                 Spacer()
             }
             HStack {

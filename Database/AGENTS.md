@@ -43,7 +43,7 @@ Database/
 │   ├── DailyMetricsQueries.swift # Metric events and local-day counts, with optional exact timestamp bounds
 │   ├── DocumentQueries.swift  # Document/FTS operations
 │   ├── Vec1Store.swift       # SQLCipher Vec1 indexes, migration cursor, training and retrieval
-│   └── EmbeddingQueries.swift # Indexer cursors, guarded vector writes, reads and deletes
+│   └── EmbeddingQueries.swift # Indexer cursors, guarded vector writes, image activity, reads and deletes
 └── Tests/                    # Real SQLite production V21 and legacy embedding V20 upgrade coverage
     ├── AsyncQueuePipelineTests.swift
     ├── RetentionVideoDeletionTests.swift # Real migrated SQLite retention guards and injected failure
@@ -667,6 +667,8 @@ Trade-off: Slightly more complex writes (populate junction tables + text regions
 Local text reranking records `semantic_search_rerank` daily metrics with model,
 candidate count, outcome and elapsed milliseconds, and `semantic_search_rerank_toggled`
 with on/off only. Query text, OCR, frame identifiers and paths are not recorded.
+
+The image_embedding_activity table counts successful image vector writes per Unix minute within the same savepoint as the vectors. New writes prune old minutes. The first monitor read after an upgrade can seed earlier minutes from saved image timestamps on a read connection.
 
 EmbeddingQueries.semanticCoverage aggregates current eligible documents and separates vector, skipped and waiting counts for storage estimation and System Monitor. Daily metrics include fixed Smarter Search preparation actions.
 

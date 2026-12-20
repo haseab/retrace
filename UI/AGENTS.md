@@ -785,7 +785,7 @@ Smarter Search monitors refresh on OCRPowerSettingsNotification.didApply, so pow
 
 Native Settings commands route to the dashboard settings page through LaunchMenuRouting. The Settings scene uses NativeSettingsRouteView to close and redirect restored or externally opened native windows; it must never contain an empty placeholder. UI/Tests/Settings/NativeSettingsRoutingTests.swift exercises the real AppKit window close and coalesced navigation behavior.
 
-System Monitor owns the one-second Smarter Search refresh while visible. Shared settings-model reads join one in-flight task, and only monitor ticks update activity counts, accumulated into 30 one-minute bars like OCR; Dashboard/Settings polling resumes when the monitor closes. Coverage cache freshness matches the monitor cadence.
+System Monitor owns the one-second Smarter Search refresh while visible. Dashboard and Settings resume polling when it closes. The image activity chart loads the current minute and 29 previous calendar minutes from the database, including while preparation is paused. Never infer writes from changes in coverage.
 
 Smarter Search renders minute activity with the same ActivityBarChart used by OCR and encoding, including empty bars, time axis, scaling and hover details. Its dated history is provided by the shared settings model.
 

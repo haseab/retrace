@@ -28,6 +28,7 @@ protocol SemanticSearchSettingsBackend: AnyObject, Sendable {
     func smarterSearchStorageEstimate() async throws -> SmarterSearchStorageEstimate
     func smarterSearchStorageDetails() async throws -> SmarterSearchStorageEstimate
     func smarterSearchCoverage() async throws -> SemanticCoverage
+    func imageEmbeddingHistory(through minute: Int) async throws -> [Int: Int]
     func recordSmarterSearchAction(_ action: String)
     func removeSmarterSearchData() async throws
     func removeSemanticIndex() async throws
@@ -116,7 +117,9 @@ final class SemanticSearchSettingsModel: ObservableObject {
     @Published private(set) var coverage: SemanticCoverage?
     @Published private(set) var announcementDismissed: Bool
     @Published private(set) var isPreparationPaused: Bool
-    @Published private(set) var recentCompletions: [Int] = []
+    @Published private(set) var completionHistory: [ProcessingDataPoint] = []
+    @Published private(set) var imageHistoryUnavailable = false
+    var recentCompletions: [Int] { completionHistory.map(\.count) }
     private struct HistoryRate {
         private var samples: [(time: ContinuousClock.Instant, ready: Int)] = []
 
@@ -206,18 +209,6 @@ final class SemanticSearchSettingsModel: ObservableObject {
         return "About \((seconds / 86400).formatted(.number.precision(.fractionLength(0...1)))) d left"
     }
 
-    private var lastCompletionTotal: Int?
-    private var completionMinuteCounts: [Int: Int] = [:]
-    private var latestCompletionMinute: Int?
-    var completionHistory: [ProcessingDataPoint] {
-        let minute = latestCompletionMinute ?? Int(Date().timeIntervalSince1970 / 60)
-        return (0..<30).reversed().map { offset in
-            ProcessingDataPoint(
-                minute: Date(timeIntervalSince1970: Double(minute - offset) * 60),
-                count: completionMinuteCounts[minute - offset] ?? 0
-            )
-        }
-    }
     private var lastSampledRefreshGeneration: Int?
     private var lastMonitorRefresh: ContinuousClock.Instant?
     private var systemMonitorConsumers = 0
@@ -694,12 +685,10 @@ final class SemanticSearchSettingsModel: ObservableObject {
             resetHistoryRates()
             textHistoryEstimate = "Estimating…"
             imageHistoryEstimate = "Estimating…"
-            lastCompletionTotal = nil
             lastSampledRefreshGeneration = nil
             lastMonitorRefresh = nil
-            recentCompletions = []
-            completionMinuteCounts = [:]
-            latestCompletionMinute = nil
+            completionHistory = []
+            imageHistoryUnavailable = false
         }
     }
 
@@ -713,6 +702,22 @@ final class SemanticSearchSettingsModel: ObservableObject {
         let now = suppliedTime ?? .now
         if let lastMonitorRefresh, now - lastMonitorRefresh < SystemMonitorViewModel.refreshInterval { return }
         lastMonitorRefresh = now
+        // Read the save ledger even when preparation is paused or coverage is cached.
+        let minute = Int(date.timeIntervalSince1970 / 60)
+        do {
+            let counts = try await backend.imageEmbeddingHistory(through: minute)
+            guard !Task.isCancelled, systemMonitorConsumers > 0, lastMonitorRefresh == now else { return }
+            let values = (0..<30).reversed().map { counts[minute - $0] ?? 0 }
+            if values != recentCompletions || completionHistory.last?.minute != Date(timeIntervalSince1970: Double(minute * 60)) {
+                completionHistory = values.enumerated().map { index, count in
+                    ProcessingDataPoint(minute: Date(timeIntervalSince1970: Double((minute - 29 + index) * 60)), count: count)
+                }
+            }
+            if imageHistoryUnavailable { imageHistoryUnavailable = false }
+        } catch {
+            guard !Task.isCancelled, systemMonitorConsumers > 0, lastMonitorRefresh == now else { return }
+            imageHistoryUnavailable = true
+        }
         await refresh()
         guard !Task.isCancelled, systemMonitorConsumers > 0,
               lastSampledRefreshGeneration != refreshGeneration, let coverage else { return }
@@ -720,16 +725,6 @@ final class SemanticSearchSettingsModel: ObservableObject {
         // A large coverage query may take much longer than the polling interval.
         updateHistoryEstimates(now: suppliedTime ?? .now, coverage: coverage,
                                fresh: coverageRefreshGeneration == refreshGeneration)
-        let total = coverage.text + coverage.images
-        let minute = Int(date.timeIntervalSince1970 / 60)
-        latestCompletionMinute = minute
-        if let lastCompletionTotal {
-            completionMinuteCounts[minute, default: 0] += max(0, total - lastCompletionTotal)
-        }
-        lastCompletionTotal = total
-        // Like OCR, each bar is one minute; live updates accumulate in the newest bar.
-        completionMinuteCounts = completionMinuteCounts.filter { $0.key > minute - 30 && $0.key <= minute }
-        recentCompletions = (0..<30).reversed().map { completionMinuteCounts[minute - $0] ?? 0 }
     }
 
     /// How long to wait before reading status again: often while a download runs or frames are being indexed
