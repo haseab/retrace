@@ -59,7 +59,7 @@ enum Vec1Store {
     }
 
     private static func table(_ kind: EmbeddingKind) -> String {
-        kind == .text ? "vec1_text" : "vec1_image"
+        kind == .text ? "vec2_text" : "vec2_image"
     }
 
     // Unary + prevents SQLite choosing the kind/model index over the frameId primary key.
@@ -77,54 +77,60 @@ enum Vec1Store {
         try ensureSchema(db)
     }
 
+    // A LEFT JOIN keeps the id visible to Vec1 during AFTER DELETE even after
+    // the source row has gone. Only the bucket number lives in the base table.
     private static func ensureSchema(_ db: OpaquePointer) throws {
         try transaction(db) {
             try execute(db, """
-                CREATE TABLE IF NOT EXISTS vec1_progress(
+                CREATE TABLE IF NOT EXISTS vec2_progress(
                     kind INTEGER PRIMARY KEY, cursor INTEGER NOT NULL, trained INTEGER NOT NULL DEFAULT 0,
-                    members INTEGER NOT NULL DEFAULT 0, model TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS vec1_member(
+                    members INTEGER NOT NULL DEFAULT 0, model TEXT NOT NULL,
+                    legacyChecked INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS vec2_member(
                     kind INTEGER, frameId INTEGER, sample INTEGER NOT NULL DEFAULT (random()),
                     PRIMARY KEY(kind,frameId)) WITHOUT ROWID;
-                CREATE INDEX IF NOT EXISTS vec1_sample ON vec1_member(kind,sample);
+                CREATE INDEX IF NOT EXISTS vec2_sample ON vec2_member(kind,sample);
                 """)
             for kind in EmbeddingKind.allCases {
                 let k = kind.rawValue
                 let name = table(kind)
                 let model = SemanticSearchSettings.modelIdentifier(for: kind).replacingOccurrences(of: "'", with: "''")
-                if try number(db, "SELECT count(*) FROM vec1_progress WHERE kind=\(k) AND model!='\(model)'") != 0 {
+                if try number(db, "SELECT count(*) FROM vec2_progress WHERE kind=\(k) AND model!='\(model)'") != 0 {
                     try resetIndex(db, kind: kind)
                 }
                 try execute(db, """
-                    CREATE VIRTUAL TABLE IF NOT EXISTS \(name) USING vec1(vector);
-                    INSERT OR IGNORE INTO vec1_progress(kind,cursor,model)
+                    CREATE VIRTUAL TABLE IF NOT EXISTS \(name) USING retrace_vec2(vector);
+                    CREATE VIEW IF NOT EXISTS \(name)_source AS
+                        SELECT b.id AS id,retrace_f32(e.vector) AS vector FROM \(name)_base b
+                        LEFT JOIN frame_embedding e ON e.frameId=b.id AND e.kind=\(k);
+                    INSERT OR IGNORE INTO vec2_progress(kind,cursor,model)
                         VALUES(\(k),CASE WHEN EXISTS(SELECT 1 FROM frame_embedding WHERE kind=\(k)) THEN 0 ELSE -1 END,'\(model)');
-                    CREATE TRIGGER IF NOT EXISTS \(name)_add AFTER INSERT ON vec1_member
+                    CREATE TRIGGER IF NOT EXISTS \(name)_add AFTER INSERT ON vec2_member
                     WHEN NEW.kind=\(k) BEGIN
                         INSERT INTO \(name)(rowid,vector)
                             SELECT frameId,retrace_f32(vector) FROM frame_embedding
                             WHERE frameId=NEW.frameId AND kind=\(k);
-                        UPDATE vec1_progress SET members=members+1 WHERE kind=\(k);
+                        UPDATE vec2_progress SET members=members+1 WHERE kind=\(k);
                     END;
-                    CREATE TRIGGER IF NOT EXISTS \(name)_remove AFTER DELETE ON vec1_member
+                    CREATE TRIGGER IF NOT EXISTS \(name)_remove AFTER DELETE ON vec2_member
                     WHEN OLD.kind=\(k) BEGIN
                         DELETE FROM \(name) WHERE rowid=OLD.frameId;
-                        UPDATE vec1_progress SET members=members-1 WHERE kind=\(k);
+                        UPDATE vec2_progress SET members=members-1 WHERE kind=\(k);
                     END;
                     CREATE TRIGGER IF NOT EXISTS \(name)_insert AFTER INSERT ON frame_embedding
                     WHEN \(eligible(kind, "NEW")) BEGIN
-                        INSERT INTO vec1_member(kind,frameId) VALUES(\(k),NEW.frameId);
+                        INSERT INTO vec2_member(kind,frameId) VALUES(\(k),NEW.frameId);
                     END;
                     CREATE TRIGGER IF NOT EXISTS \(name)_update AFTER UPDATE ON frame_embedding
                     WHEN OLD.kind=\(k) BEGIN
-                        DELETE FROM vec1_member WHERE kind=\(k) AND frameId=OLD.frameId;
-                        INSERT INTO vec1_member(kind,frameId) SELECT \(k),NEW.frameId WHERE \(eligible(kind, "NEW"));
+                        DELETE FROM vec2_member WHERE kind=\(k) AND frameId=OLD.frameId;
+                        INSERT INTO vec2_member(kind,frameId) SELECT \(k),NEW.frameId WHERE \(eligible(kind, "NEW"));
                     END;
                     """)
             }
             try execute(db, """
-                CREATE TRIGGER IF NOT EXISTS vec1_delete AFTER DELETE ON frame_embedding BEGIN
-                    DELETE FROM vec1_member WHERE kind=OLD.kind AND frameId=OLD.frameId;
+                CREATE TRIGGER IF NOT EXISTS vec2_delete AFTER DELETE ON frame_embedding BEGIN
+                    DELETE FROM vec2_member WHERE kind=OLD.kind AND frameId=OLD.frameId;
                 END;
                 """)
         }
@@ -142,8 +148,8 @@ enum Vec1Store {
             DROP TRIGGER IF EXISTS \(name)_add;
             INSERT INTO \(name)(cmd,arg) VALUES('rebuild','{index:"none"}');
             DELETE FROM \(name);
-            DELETE FROM vec1_member WHERE kind=\(k);
-            DELETE FROM vec1_progress WHERE kind=\(k);
+            DELETE FROM vec2_member WHERE kind=\(k);
+            DELETE FROM vec2_progress WHERE kind=\(k);
             """)
     }
 
@@ -160,14 +166,16 @@ enum Vec1Store {
 
     static func pending(_ db: OpaquePointer) throws -> Bool {
         try number(db, """
-            SELECT EXISTS(SELECT 1 FROM vec1_progress
+            SELECT EXISTS(SELECT 1 FROM vec2_progress
                 WHERE cursor>=0 OR (trained=0 AND members>=\(trainingRows)))
+                OR EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                          AND name IN ('vec1_text','vec1_image','vec1_progress','vec1_member'))
             """) != 0
     }
 
     static func trainingKind(_ db: OpaquePointer) throws -> EmbeddingKind? {
         for kind in EmbeddingKind.allCases {
-            if try number(db, "SELECT members FROM vec1_progress WHERE kind=\(kind.rawValue) AND trained=0") >= trainingRows {
+            if try number(db, "SELECT members FROM vec2_progress WHERE kind=\(kind.rawValue) AND trained=0") >= trainingRows {
                 return kind
             }
         }
@@ -178,7 +186,7 @@ enum Vec1Store {
         var model: Data?
         try rows(db, """
             SELECT vec1_train(v,'{nbucket:256,quantizer:"pq",codesize:32,distance:"cos"}')
-            FROM (SELECT retrace_f32(e.vector) AS v FROM vec1_member m INDEXED BY vec1_sample
+            FROM (SELECT retrace_f32(e.vector) AS v FROM vec2_member m INDEXED BY vec2_sample
                 CROSS JOIN frame_embedding e ON e.frameId=m.frameId AND e.kind=m.kind
                 WHERE m.kind=\(kind.rawValue) ORDER BY m.sample LIMIT \(trainingRows))
             """) { stmt in
@@ -194,14 +202,92 @@ enum Vec1Store {
         try transaction(db) {
             guard try trainingKind(db) == kind else { return }
             try rows(db, "INSERT INTO \(table(kind))(cmd,arg) VALUES('rebuild',?1)", blob: model) { _ in }
-            try execute(db, "UPDATE vec1_progress SET trained=1 WHERE kind=\(kind.rawValue)")
+            try execute(db, "UPDATE vec2_progress SET trained=1 WHERE kind=\(kind.rawValue)")
+        }
+    }
+
+    // Walk actual legacy ids, including rows beyond a partially built cursor.
+    // An orphan could be the only surviving copy. Fail closed instead of
+    // dropping it just because the new index matches the canonical row count.
+    private static func checkLegacyPage(_ db: OpaquePointer, kind: EmbeddingKind) throws -> Bool {
+        let legacy = kind == .text ? "vec1_text" : "vec1_image"
+        let k = kind.rawValue
+        let cursor = try number(db, "SELECT legacyChecked FROM vec2_progress WHERE kind=\(k)")
+        guard cursor >= 0,
+              try number(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='\(legacy)'") == 1
+        else { return false }
+
+        var last: Int64 = -1
+        var count = 0
+        try rows(db, """
+            SELECT old.id, fresh.id, retrace_f32(e.vector) IS NOT NULL
+            FROM \(legacy)_base old
+            LEFT JOIN \(table(kind))_base fresh ON fresh.id=old.id
+            LEFT JOIN frame_embedding e ON e.frameId=old.id AND e.kind=\(k)
+            WHERE old.id>\(cursor) ORDER BY old.id LIMIT 1024
+            """) { row in
+            guard sqlite3_column_type(row, 1) == SQLITE_INTEGER, sqlite3_column_int(row, 2) == 1 else {
+                throw DatabaseError.queryFailed(query: "Verify legacy index", underlying: "Unmatched saved embedding")
+            }
+            last = sqlite3_column_int64(row, 0)
+            count += 1
+        }
+        try execute(db, "UPDATE vec2_progress SET legacyChecked=\(count == 1024 ? last : -1) WHERE kind=\(k)")
+        return true
+    }
+
+    // Older releases may have indexed only part of either history. Never trust
+    // their cursors. Each new page is checked against the canonical rows below.
+    // Retire just one virtual table per transaction so a restart between drops
+    // is safe. SQLite reuses the released pages without a full database VACUUM.
+    private static func retireLegacy(_ db: OpaquePointer, whileAllowed: () -> Bool) throws -> Bool {
+        guard try pending(db), try trainingKind(db) == nil else { return false }
+        return try transaction(db) {
+            for kind in EmbeddingKind.allCases {
+                if try checkLegacyPage(db, kind: kind) {
+                    try Task.checkCancellation()
+                    guard whileAllowed() else { throw CancellationError() }
+                    return true
+                }
+            }
+            for kind in EmbeddingKind.allCases {
+                let k = kind.rawValue
+                guard try number(db, """
+                    SELECT EXISTS(SELECT 1 FROM vec2_progress WHERE kind=\(k) AND cursor=-1
+                        AND members=(SELECT count(*) FROM \(table(kind))_base)
+                        AND members=(SELECT count(*) FROM vec2_member WHERE kind=\(k)))
+                    """) == 1 else {
+                    throw DatabaseError.queryFailed(query: "Verify compact index", underlying: "Membership mismatch")
+                }
+            }
+            for name in ["vec1_text", "vec1_image"] {
+                guard try number(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='\(name)'") == 1 else { continue }
+                try execute(db, """
+                    DROP TRIGGER IF EXISTS \(name)_insert;
+                    DROP TRIGGER IF EXISTS \(name)_update;
+                    DROP TRIGGER IF EXISTS \(name)_remove;
+                    DROP TRIGGER IF EXISTS \(name)_add;
+                    DROP TABLE \(name);
+                    """)
+                break
+            }
+            if try number(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('vec1_text','vec1_image')") == 0 {
+                try execute(db, """
+                    DROP TRIGGER IF EXISTS vec1_delete;
+                    DROP TABLE IF EXISTS vec1_member;
+                    DROP TABLE IF EXISTS vec1_progress;
+                    """)
+            }
+            try Task.checkCancellation()
+            guard whileAllowed() else { throw CancellationError() }
+            return true
         }
     }
 
     static func advance(_ db: OpaquePointer, whileAllowed: @Sendable () -> Bool) throws -> Bool {
         for kind in EmbeddingKind.allCases {
             let k = kind.rawValue
-            let cursor = try number(db, "SELECT cursor FROM vec1_progress WHERE kind=\(k)")
+            let cursor = try number(db, "SELECT cursor FROM vec2_progress WHERE kind=\(k)")
             guard cursor >= 0 else { continue }
             try transaction(db) {
                 let next = try number(db, """
@@ -210,23 +296,32 @@ enum Vec1Store {
                     """)
                 if next > cursor {
                     try execute(db, """
-                        INSERT OR IGNORE INTO vec1_member(kind,frameId)
+                        INSERT OR IGNORE INTO vec2_member(kind,frameId)
                         SELECT kind,frameId FROM frame_embedding e
                         WHERE frameId>\(cursor) AND frameId<=\(next) AND \(eligible(kind,"e"));
                         """)
+                    guard try number(db, """
+                        SELECT EXISTS(SELECT 1 FROM frame_embedding e
+                            LEFT JOIN vec2_member m ON m.kind=e.kind AND m.frameId=e.frameId
+                            LEFT JOIN \(table(kind))_base b ON b.id=e.frameId
+                            WHERE e.frameId>\(cursor) AND e.frameId<=\(next) AND \(eligible(kind,"e"))
+                            AND (m.frameId IS NULL OR typeof(b.vector)!='integer'))
+                        """) == 0 else {
+                        throw DatabaseError.queryFailed(query: "Verify compact index page", underlying: "Missing vector")
+                    }
                 }
                 try Task.checkCancellation()
                 guard whileAllowed() else { throw CancellationError() }
                 // A live insert is indexed by its trigger, even if it races the final page.
                 try execute(db, """
-                    UPDATE vec1_progress SET cursor=CASE
+                    UPDATE vec2_progress SET cursor=CASE
                         WHEN \(next)>=0 AND EXISTS(SELECT 1 FROM frame_embedding WHERE frameId>\(next))
                         THEN \(next) ELSE -1 END WHERE kind=\(k)
                     """)
             }
             return true
         }
-        return false
+        return try retireLegacy(db, whileAllowed: whileAllowed)
     }
 }
 
@@ -238,7 +333,7 @@ extension Vec1Store {
         let source = building
             ? "frame_embedding e WHERE \(eligible(kind,"e"))"
             : """
-              vec1_member m INDEXED BY vec1_sample CROSS JOIN frame_embedding e ON e.frameId=m.frameId AND e.kind=m.kind
+              vec2_member m INDEXED BY vec2_sample CROSS JOIN frame_embedding e ON e.frameId=m.frameId AND e.kind=m.kind
               WHERE m.kind=\(kind.rawValue) ORDER BY m.sample
               """
         var count = 0.0, mean = 0.0, squares = 0.0
@@ -260,8 +355,8 @@ extension Vec1Store {
             var candidates = scope ?? []
             var stats: [EmbeddingKind: (Double,Double)] = [:]
             for kind in EmbeddingKind.allCases {
-                let building = try number(db, "SELECT cursor FROM vec1_progress WHERE kind=\(kind.rawValue)") >= 0
-                if try !building && (number(db, "SELECT members FROM vec1_progress WHERE kind=\(kind.rawValue)")) == 0 { continue }
+                let building = try number(db, "SELECT cursor FROM vec2_progress WHERE kind=\(kind.rawValue)") >= 0
+                if try !building && (number(db, "SELECT members FROM vec2_progress WHERE kind=\(kind.rawValue)")) == 0 { continue }
                 stats[kind] = try distribution(db, kind: kind, query: blob, building: building)
                 // Scoped ranking must retain every eligible keyword hit, including
                 // weak matches outside a global shortlist.
