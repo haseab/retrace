@@ -15,6 +15,41 @@ final class PinnedDisplayPresentationTests: XCTestCase {
             processingStatus: 2)
     }
 
+    func testDisplayPinExpiresOnlyAfterHiddenStateCacheTimeoutEvenAtNewestFrame() async {
+        let vm = SimpleTimelineViewModel(coordinator: AppCoordinator())
+        let anchor = frame(9_000_000_001, display: 1, timestamp: 100)
+        let secondary = frame(9_000_000_002, display: 2, timestamp: 90)
+        vm.test_setBoundaryPaginationState(hasMoreOlder: false, hasMoreNewer: false)
+        vm.test_foregroundFrameLoadHooks.loadFrameData = { _ in Data() }
+        vm.frames = [TimelineFrame(frameWithVideoInfo: secondary), TimelineFrame(frameWithVideoInfo: anchor)]
+        vm.currentIndex = 1
+        vm.primaryDisplayID = 2
+        vm.isPrimaryDisplayPinned = true
+        vm.test_frameOverlayLoadHooks.getNearestDisplayFrame = { _, _ in secondary }
+        await vm.updateSecondaryDisplayFrames()
+
+        let timeout = TimelineWindowController.hiddenStateCacheExpirationSeconds
+        vm.expireDisplayPinIfNeeded(hiddenElapsedSeconds: timeout)
+        XCTAssertTrue(vm.isPrimaryDisplayPinned)
+        XCTAssertEqual(vm.currentFrame?.id, secondary.frame.id)
+
+        vm.expireDisplayPinIfNeeded(hiddenElapsedSeconds: timeout + 1)
+        XCTAssertFalse(vm.isPrimaryDisplayPinned)
+        XCTAssertEqual(vm.primaryDisplayID, 1)
+        XCTAssertEqual(vm.currentFrame?.id, anchor.frame.id)
+        XCTAssertEqual(vm.displayedPrimaryVideoInfo?.videoPath, anchor.videoInfo?.videoPath)
+        XCTAssertNil(vm.timelineHUDToastMessage)
+
+        // The old tape can include unfocused frames even when no newer frames exist.
+        vm.availableDisplayIDs = [1, 2]
+        vm.test_refreshFrameDataHooks.getMostRecentFramesWithVideoInfo = { _, filters in
+            XCTAssertEqual(filters.focusedOnly, true)
+            return [anchor]
+        }
+        await vm.refreshFrameData(refreshPresentation: false)
+        XCTAssertEqual(vm.frames.map { $0.frame.id }, [anchor.frame.id])
+    }
+
     func testPinnedFrameDrivesVideoMetadataAndOCRWhileTapeKeepsAnchorTimestamp() async throws {
         let vm = SimpleTimelineViewModel(coordinator: AppCoordinator())
         let anchor = frame(9_000_000_001, display: 1, timestamp: 100)
