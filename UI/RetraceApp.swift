@@ -278,7 +278,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isActivationRevealInFlight = false
     private var isInitialized = false
     private var isTerminationFlushInProgress = false
-    private var isTerminationDecisionInProgress = false
+    private var quitAlert: NSAlert?
+    private var isTerminationDecisionInProgress: Bool { quitAlert != nil }
     private var bypassQuitConfirmationPromptOnce = false
     private var singleInstanceLockFileDescriptor: CInt = -1
     private var aboutWindowController: NSWindowController?
@@ -957,22 +958,40 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isActivationRevealInFlight = false
     }
 
+    static func isSystemQuit(_ event: NSAppleEventDescriptor?) -> Bool {
+        guard let event, event.eventClass == kCoreEventClass, event.eventID == kAEQuitApplication,
+              let reason = event.paramDescriptor(forKeyword: kAEQuitReason)?.enumCodeValue else {
+            return false
+        }
+        switch reason {
+        case kAEShutDown, kAERestart, kAEReallyLogOut:
+            return true
+        default:
+            return false
+        }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if isTerminationFlushInProgress {
-            return .terminateNow
-        }
-
-        if isTerminationDecisionInProgress {
             return .terminateLater
         }
 
-        if bypassQuitConfirmationPromptOnce {
+        if bypassQuitConfirmationPromptOnce || Self.isSystemQuit(NSAppleEventManager.shared().currentAppleEvent) {
             bypassQuitConfirmationPromptOnce = false
+            // A system quit can supersede a manual quit waiting for a response.
+            if let alert = quitAlert {
+                quitAlert = nil
+                if let parent = alert.window.sheetParent {
+                    parent.endSheet(alert.window)
+                } else if sender.modalWindow === alert.window {
+                    sender.abortModal()
+                }
+            }
             beginTerminationFlush()
             return .terminateLater
         }
 
-        isTerminationDecisionInProgress = true
+        guard !isTerminationDecisionInProgress else { return .terminateLater }
         presentQuitConfirmationAlert()
 
         return .terminateLater
@@ -1026,6 +1045,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Log.info("[AppDelegate] Presenting standard quit confirmation alert", category: .app)
 
         let alert = Self.makeQuitConfirmationAlert(applicationIcon: NSApp.applicationIconImage)
+        quitAlert = alert
         styleQuitAlertPrimaryButton(alert, context: "initial")
         scheduleQuitButtonStyleEnforcement(for: alert, context: "quit-confirmation")
 
@@ -1057,6 +1077,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handleQuitAlertResponse(_ response: NSApplication.ModalResponse) {
+        guard isTerminationDecisionInProgress else { return }
+        quitAlert = nil
         let result: QuitConfirmationResult
         switch response {
         case .alertFirstButtonReturn:
@@ -1133,8 +1155,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handleQuitConfirmationResult(_ result: QuitConfirmationResult) {
-        isTerminationDecisionInProgress = false
-
         switch result.action {
         case .quit:
             Log.info("[AppDelegate] User confirmed quit", category: .app)

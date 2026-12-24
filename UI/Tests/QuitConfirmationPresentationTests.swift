@@ -5,6 +5,36 @@ import XCTest
 
 @MainActor
 final class QuitConfirmationPresentationTests: XCTestCase {
+    private func quitEvent(reason: OSType? = nil) -> NSAppleEventDescriptor {
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEQuitApplication),
+            targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        if let reason {
+            event.setParam(
+                NSAppleEventDescriptor(enumCode: reason),
+                forKeyword: AEKeyword(kAEQuitReason)
+            )
+        }
+        return event
+    }
+
+    func testSystemQuitSkipsConfirmation() {
+        for reason in [kAEShutDown, kAERestart, kAEReallyLogOut] {
+            XCTAssertTrue(AppDelegate.isSystemQuit(quitEvent(reason: reason)))
+        }
+    }
+
+    func testManualAndUnrecognizedQuitsStillAsk() {
+        XCTAssertFalse(AppDelegate.isSystemQuit(nil))
+        XCTAssertFalse(AppDelegate.isSystemQuit(quitEvent()))
+        XCTAssertFalse(AppDelegate.isSystemQuit(quitEvent(reason: kAEQuitAll)))
+        XCTAssertFalse(AppDelegate.isSystemQuit(quitEvent(reason: 123)))
+    }
+
     func testDashboardCloseSideEffectsRunWhenAppIsNotTerminating() {
         XCTAssertTrue(
             DashboardWindowController.shouldPerformCloseSideEffects(
