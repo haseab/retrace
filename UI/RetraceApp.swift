@@ -960,10 +960,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     static func isSystemQuit(_ event: NSAppleEventDescriptor?) -> Bool {
         guard let event, event.eventClass == kCoreEventClass, event.eventID == kAEQuitApplication,
-              let reason = event.paramDescriptor(forKeyword: kAEQuitReason)?.enumCodeValue else {
+              let reason = event.attributeDescriptor(forKeyword: kAEQuitReason)
+                ?? event.paramDescriptor(forKeyword: kAEQuitReason) else {
             return false
         }
-        switch reason {
+        switch reason.enumCodeValue {
         case kAEShutDown, kAERestart, kAEReallyLogOut:
             return true
         default:

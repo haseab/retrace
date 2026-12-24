@@ -5,7 +5,7 @@ import XCTest
 
 @MainActor
 final class QuitConfirmationPresentationTests: XCTestCase {
-    private func quitEvent(reason: OSType? = nil) -> NSAppleEventDescriptor {
+    private func quitEvent(reason: OSType? = nil, asAttribute: Bool = true) -> NSAppleEventDescriptor {
         let event = NSAppleEventDescriptor(
             eventClass: AEEventClass(kCoreEventClass),
             eventID: AEEventID(kAEQuitApplication),
@@ -14,10 +14,12 @@ final class QuitConfirmationPresentationTests: XCTestCase {
             transactionID: AETransactionID(kAnyTransactionID)
         )
         if let reason {
-            event.setParam(
-                NSAppleEventDescriptor(enumCode: reason),
-                forKeyword: AEKeyword(kAEQuitReason)
-            )
+            let descriptor = NSAppleEventDescriptor(enumCode: reason)
+            if asAttribute {
+                event.setAttribute(descriptor, forKeyword: kAEQuitReason)
+            } else {
+                event.setParam(descriptor, forKeyword: kAEQuitReason)
+            }
         }
         return event
     }
@@ -25,6 +27,7 @@ final class QuitConfirmationPresentationTests: XCTestCase {
     func testSystemQuitSkipsConfirmation() {
         for reason in [kAEShutDown, kAERestart, kAEReallyLogOut] {
             XCTAssertTrue(AppDelegate.isSystemQuit(quitEvent(reason: reason)))
+            XCTAssertTrue(AppDelegate.isSystemQuit(quitEvent(reason: reason, asAttribute: false)))
         }
     }
 
