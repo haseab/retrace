@@ -88,6 +88,7 @@ retrace/
 │   └── validate_darkwake_watchdog.sh # Automated darkwake watchdog regression validation
 │
 ├── Shared/                      # CRITICAL: Shared types and protocols
+│   ├── OCRDiagnostics.swift     # Bounded persistent OCR health, safe error codes, cache/disk context and feedback summaries
 │   ├── Logging.swift            # Privacy-safe bounded background logging, batching, routine summaries and async flush
 │   ├── AppPaths.swift           # Application path configuration
 │   ├── DisplayIdentity.swift    # Shared UUID identity registry with collision-safe persistence
@@ -206,6 +207,7 @@ retrace/
 │       ├── RetentionDeletionJournalTests.swift # Real-file deletion failure and retry coverage
 │       ├── FeedbackRecentMetricSupportTests.swift # Feedback-export metric sanitization coverage
 │       ├── InPageURLCaptureRoutingTests.swift
+│       ├── OCRDiagnosticsTests.swift # Original error-chain privacy, persistence, classification and recovery coverage
 │       ├── DiagnosticLoggingTests.swift # Background log writes, bounded buffering, flush, summaries and release suppression
 │       ├── PrivacyProtectionTests.swift # Logging privacy, permanent pixel removal, and redaction mode defaults
 │       ├── MasterKeyManagerTests.swift
@@ -672,3 +674,18 @@ CLI review fixes coordinate App and UI: result selection carries FrameSource thr
 CLI launcher operations recognize complete current/legacy wrapper contents before replacing or removing a command. Unknown files, symlinks, and unreadable entries are conflicts; administrator commands repeat the ownership check after authorization. Existing launcher-operation metrics cover conflicts.
 
 CLI config writes reject non-finite numeric values and validate excluded-app JSON against the capture/Settings schema before changing defaults. Invalid input preserves existing settings; [] explicitly clears exclusions. The Xcode App framework declares SwiftyChrono directly, and the bundled CLI Release target enables hardened runtime.
+
+### OCR failure diagnostics
+
+`Shared/OCRDiagnostics.swift` captures original Vision errors before Processing wraps them.
+It retains fixed error-domain categories, numeric codes (up to four underlying errors), known
+E5RT classification/code, OCR/processing stage, first/last failure and success timestamps, retry counts,
+and failed-frame counts. Missing recording sources and frame-processing errors are captured too;
+Vision request failures and processing failures have separate counters. Eight error groups and 256 queued updates bound telemetry memory;
+dropped updates are counted. Disk/cache checks and atomic, throttled Application Support writes
+run on a utility queue. Cache directory presence is explicitly unverified, not proof that model
+files are intact. No raw error descriptions, userInfo, paths, window metadata or OCR text persist.
+Feedback prepends reserved OCRHealth/OCRFailure JSON entries to the existing recent-errors
+section, outside the ordinary log tail, and flushes on async collection. Entries remain below
+the existing server size limits and are excluded when users deselect recent errors. No new
+user action or daily metric is introduced by this maintenance instrumentation.

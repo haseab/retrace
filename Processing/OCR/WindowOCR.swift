@@ -223,8 +223,13 @@ extension VisionOCR {
                         request.recognitionLanguages = self.recognitionLanguages
                         request.usesLanguageCorrection = Self.fullFrameRecognitionRequestConfig().usesLanguageCorrection
                         request.preferBackgroundProcessing = config.preferBackgroundProcessing
-                        do { try VNImageRequestHandler(cgImage: crop, options: [:]).perform([request]) }
-                        catch { throw ProcessingError.ocrFailed(underlying: error.localizedDescription) }
+                        do {
+                            try VNImageRequestHandler(cgImage: crop, options: [:]).perform([request])
+                            OCRDiagnostics.shared.recordVisionSuccess()
+                        } catch {
+                            OCRDiagnostics.shared.recordFailure(error, stage: .window)
+                            throw ProcessingError.ocrFailed(underlying: error.localizedDescription)
+                        }
                         try Task.checkCancellation()
                         let recognized = (request.results ?? []).compactMap { observation -> TextRegion? in
                             guard let candidate = observation.topCandidates(1).first,

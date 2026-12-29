@@ -134,7 +134,9 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
 
             do {
                 try handler.perform([textRequest])
+                OCRDiagnostics.shared.recordVisionSuccess()
             } catch {
+                OCRDiagnostics.shared.recordFailure(error, stage: .liveScreenshot)
                 throw ProcessingError.ocrFailed(underlying: error.localizedDescription)
             }
 
@@ -736,7 +738,9 @@ public final class VisionOCR: OCRProtocol, @unchecked Sendable {
 
             do {
                 try handler.perform([request])
+                OCRDiagnostics.shared.recordVisionSuccess()
             } catch {
+                OCRDiagnostics.shared.recordFailure(error, stage: .fullFrame)
                 throw ProcessingError.ocrFailed(underlying: error.localizedDescription)
             }
 
