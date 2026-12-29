@@ -26,6 +26,44 @@ final class ConferencePrivacyMetricStateTests: XCTestCase {
 }
 
 final class InPageURLCaptureRoutingTests: XCTestCase {
+    func testQueuedCaptureRequiresBothShimAndHost() {
+        let host = "com.google.Chrome"
+        let shim = host + ".app.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        for running: Set<String> in [[], [host], [shim], [host, shim]] {
+            XCTAssertEqual(AppCoordinator.inPageURLTargetsRunning(bundleID: shim, isRunning: running.contains),
+                           running.contains(host) && running.contains(shim))
+            XCTAssertEqual(AppCoordinator.inPageURLTargetsRunning(bundleID: host, isRunning: running.contains),
+                           running.contains(host))
+        }
+    }
+
+    func testEveryBrowserTellRechecksRunningStateBeforeSendingEvents() throws {
+        let host = "com.google.Chrome"
+        let shim = host + ".app.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        for browser in [shim, host, "com.apple.Safari", "company.thebrowser.Browser"] {
+            let lines = try AppCoordinator.inPageURLCaptureScriptLines(bundleID: browser, preferredURL: nil)
+            let targets = browser == shim ? [shim, host] : [browser]
+            let tells = lines.indices.filter { lines[$0].hasPrefix("tell application id ") }
+            XCTAssertEqual(tells.count, targets.count)
+            for (index, target) in zip(tells, targets) {
+                XCTAssertEqual(lines[index], "tell application id \"\(target)\"")
+                XCTAssertEqual(lines[index - 1], "if not (application id \"\(target)\" is running) then return \"__NO_WINDOWS__\"")
+            }
+        }
+    }
+
+    @MainActor
+    func testBrowserGuardRunsWithoutSendingWindowEvents() throws {
+        let lines = try AppCoordinator.inPageURLCaptureScriptLines(bundleID: "com.apple.Safari", preferredURL: nil)
+        let stop = try XCTUnwrap(lines.firstIndex { $0.hasPrefix("tell application") })
+        let source = (Array(lines.prefix(stop)) + ["return \"running\""]).joined(separator: "\n")
+        let script = try XCTUnwrap(NSAppleScript(source: source))
+        var error: NSDictionary?
+        let result = script.executeAndReturnError(&error)
+        XCTAssertNil(error)
+        XCTAssertTrue(["__NO_WINDOWS__", "running"].contains(result.stringValue ?? ""))
+    }
+
     func testHostBrowserBundleIDMapsExactChromiumBrowser() {
         XCTAssertEqual(
             AppCoordinator.inPageURLHostBrowserBundleID(for: "com.google.Chrome"),

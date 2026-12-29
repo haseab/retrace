@@ -1314,11 +1314,14 @@ public actor CaptureManager: CaptureProtocol {
     ) async -> CapturedFrame {
         let preferredDisplayID = frame.metadata.displayID == 0 ? nil : frame.metadata.displayID
         let shouldLookupBrowserURL: Bool = {
-            guard frame.metadata.redactionReason == nil else { return false }
             guard let capturedBundleID = frame.metadata.appBundleID else { return true }
             return BrowserURLExtractor.isBrowser(capturedBundleID) || capturedBundleID == "com.apple.finder"
         }()
-        let lookupMetadata = currentConfig.recordAllDisplays && frame.metadata.displayID != focusedDisplayID
+        // Capture has already filtered protected fields. Never fetch replacement
+        // metadata from a later foreground window for a partially masked frame.
+        let useCapturedMetadata = frame.metadata.redactionReason != nil ||
+            (currentConfig.recordAllDisplays && frame.metadata.displayID != focusedDisplayID)
+        let lookupMetadata = useCapturedMetadata
             ? frame.metadata
             : await appInfoProvider.getFrontmostAppInfo(
             includeBrowserURL: shouldLookupBrowserURL,
@@ -1334,34 +1337,18 @@ public actor CaptureManager: CaptureProtocol {
         let preservedDisplayID = frame.metadata.displayID != 0 ? frame.metadata.displayID : frontmostMetadata.displayID
         let captureTrigger = frame.metadata.captureTrigger ?? Self.storedCaptureTrigger(for: trigger)
 
-        let enrichedMetadata: FrameMetadata
-        if redactionReason == nil {
-            enrichedMetadata = FrameMetadata(
-                appBundleID: frame.metadata.appBundleID ?? frontmostMetadata.appBundleID,
-                appName: frame.metadata.appName ?? frontmostMetadata.appName,
-                windowName: frame.metadata.windowName ?? frontmostMetadata.windowName,
-                browserURL: frame.metadata.browserURL ?? frontmostMetadata.browserURL,
-                redactionReason: redactionReason,
-                captureTrigger: captureTrigger,
-                displayID: stableDisplayID(forRuntimeDisplayID: preservedDisplayID),
-                mousePosition: Self.mousePositionWithinCapturedFrame(frame),
-                ocrRegions: frame.metadata.ocrRegions,
-                isFocused: !currentConfig.recordAllDisplays || preservedDisplayID == focusedDisplayID
-            )
-        } else {
-            enrichedMetadata = FrameMetadata(
-                appBundleID: frame.metadata.appBundleID ?? frontmostMetadata.appBundleID,
-                appName: frame.metadata.appName ?? frontmostMetadata.appName,
-                windowName: nil,
-                browserURL: nil,
-                redactionReason: redactionReason,
-                captureTrigger: captureTrigger,
-                displayID: stableDisplayID(forRuntimeDisplayID: preservedDisplayID),
-                mousePosition: Self.mousePositionWithinCapturedFrame(frame),
-                ocrRegions: frame.metadata.ocrRegions,
-                isFocused: !currentConfig.recordAllDisplays || preservedDisplayID == focusedDisplayID
-            )
-        }
+        let enrichedMetadata = FrameMetadata(
+            appBundleID: frame.metadata.appBundleID ?? frontmostMetadata.appBundleID,
+            appName: frame.metadata.appName ?? frontmostMetadata.appName,
+            windowName: frame.metadata.windowName ?? frontmostMetadata.windowName,
+            browserURL: frame.metadata.browserURL ?? frontmostMetadata.browserURL,
+            redactionReason: redactionReason,
+            captureTrigger: captureTrigger,
+            displayID: stableDisplayID(forRuntimeDisplayID: preservedDisplayID),
+            mousePosition: Self.mousePositionWithinCapturedFrame(frame),
+            ocrRegions: frame.metadata.ocrRegions,
+            isFocused: !currentConfig.recordAllDisplays || preservedDisplayID == focusedDisplayID
+        )
 
         return CapturedFrame(
             timestamp: frame.timestamp,

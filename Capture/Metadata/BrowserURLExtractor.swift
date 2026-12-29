@@ -698,6 +698,7 @@ struct BrowserURLExtractor: Sendable {
         let method1Result = await privateModeAppleScriptCoordinator.execute(
             source:
             """
+            if not (application id "\(bundleID)" is running) then return ""
             tell application id "\(bundleID)"
                 get mode of front window as text
             end tell
@@ -727,6 +728,7 @@ struct BrowserURLExtractor: Sendable {
         let method2Result = await privateModeAppleScriptCoordinator.execute(
             source:
             """
+            if not (application id "\(bundleID)" is running) then return ""
             tell application id "\(bundleID)"
                 get mode of window 1 as text
             end tell
@@ -879,6 +881,7 @@ struct BrowserURLExtractor: Sendable {
         let method1Result = await appleScriptCoordinator.execute(
             source:
             """
+            if not (application id "\(vivaldiBundleID)" is running) then return ""
             tell application id "\(vivaldiBundleID)"
                 if (count of windows) > 0 then
                     get URL of active tab of front window
@@ -909,6 +912,7 @@ struct BrowserURLExtractor: Sendable {
         let method2Result = await appleScriptCoordinator.execute(
             source:
             """
+            if not (application id "\(vivaldiBundleID)" is running) then return ""
             tell application id "\(vivaldiBundleID)"
                 if (count of windows) > 0 then
                     get URL of active tab of window 1
@@ -1194,6 +1198,7 @@ struct BrowserURLExtractor: Sendable {
         if matchTitle is "" then return "\(hostMatchNoWindowTitleToken)"
         set candidateTitles to {}
         set candidateURLs to {}
+        if not (application id "\(bundleID)" is running) then return ""
         tell application id "\(bundleID)"
             if (count of windows) = 0 then return "\(hostMatchNoHostWindowsToken)"
             repeat with w in windows
@@ -1335,6 +1340,7 @@ struct BrowserURLExtractor: Sendable {
         let method1Result = await appleScriptCoordinator.execute(
             source:
             """
+            if not (application "Arc" is running) then return ""
             tell application "Arc"
                 if (count of windows) > 0 then
                     get URL of active tab of front window
@@ -1363,6 +1369,7 @@ struct BrowserURLExtractor: Sendable {
             let method2Result = await appleScriptCoordinator.execute(
                 source:
                 """
+                if not (application "Arc" is running) then return ""
                 tell application "Arc"
                     if (count of windows) > 0 then
                         get URL of active tab of window 1
