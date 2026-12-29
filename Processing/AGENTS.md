@@ -457,3 +457,11 @@ Crop telemetry cleanup awaits `MemoryLedger.remove` outside the autorelease pool
 - This changes existing OCR correction and adds no new user action or daily metric. Same-line fragment order is shared with OCR/full-text assembly. Complex column/paragraph reading order is still heuristic, and anchors do not prove that AX and screenshot content are synchronized; capture-time stability remains a separate concern.
 
 `Tests/WindowOCRTests.swift` includes recorded RXCASE024 (the separate `36` node) and RXCASE039 mixed-height fragments. Assert exact node permutations, stable cached ordering, no node loss/duplication, and preservation of saved window order. Replays score final sequence order directly without consulting reference text or rendered ground-truth line rectangles for ordering.
+
+### OCR diagnostic evidence
+
+Capture original Vision failures through `OCRDiagnostics` before converting them to localized
+processing errors, for window, full-frame, tile and live OCR paths. Record Vision successes at
+the request and frame successes only after indexing/status publication completes. Retry and
+terminal-failure counters follow successful database updates. Feedback consumes the bounded,
+persistent privacy-safe summary from Shared; never log raw NSError descriptions or userInfo.

@@ -1,9 +1,48 @@
 import XCTest
 import App
+import Shared
 import zlib
 @testable import Retrace
 
 final class FeedbackExportTests: XCTestCase {
+    func testOCRRootCauseSurvivesCompressedSubmissionAndManualExport() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = OCRDiagnostics(fileURL: directory.appendingPathComponent("health.json"), cacheURL: directory.appendingPathComponent("absent-cache"))
+        let error = NSError(domain: "com.apple.Vision", code: 9, userInfo: [
+            NSUnderlyingErrorKey: NSError(domain: "E5RTErrorDomain", code: 13, userInfo: [
+                NSLocalizedDescriptionKey: "e5rt_execution_stream_operation_create_precompiled_compute_operation_with_options call failed PRIVATE_EXPORT_CANARY"
+            ])
+        ])
+        store.recordFailure(error, stage: .window)
+        store.recordFrameFailure()
+        await store.flush()
+        let errors = FeedbackService.includingOCRHealth(in: (0..<50).map { "old error \($0)" }, snapshot: store.snapshot)
+        let diagnostics = makeSampleDiagnostics(recentErrors: errors)
+        let submission = FeedbackSubmission(type: .bug, email: "user@example.com", description: "OCR failed", diagnostics: diagnostics)
+        let request = try FeedbackService.makeFeedbackRequest(for: submission, endpoint: URL(string: "https://example.com/api/feedback")!)
+        let payload = try gunzip(XCTUnwrap(request.httpBody))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        let exportedDiagnostics = try XCTUnwrap(object["diagnostics"] as? [String: Any])
+        let exportedErrors = try XCTUnwrap(exportedDiagnostics["recentErrors"] as? [String])
+        XCTAssertTrue(exportedErrors.contains { $0.contains("e5rtPrecompiledCompute") && $0.contains("13") })
+        XCTAssertTrue(exportedErrors.contains { $0.contains("failedFrames") })
+        XCTAssertTrue(exportedErrors.allSatisfy { $0.count <= 1_500 })
+        XCTAssertLessThanOrEqual(exportedErrors.count, 50)
+        XCTAssertTrue(exportedErrors.contains("old error 49"))
+        XCTAssertFalse(exportedErrors.contains("old error 0"))
+        XCTAssertFalse(String(decoding: payload, as: UTF8.self).contains("PRIVATE_EXPORT_CANARY"))
+        let manual = submission.exportText()
+        XCTAssertTrue(manual.contains("e5rtPrecompiledCompute"))
+        XCTAssertFalse(manual.contains("PRIVATE_EXPORT_CANARY"))
+
+        let excluded = FeedbackSubmission(type: .bug, email: "user@example.com", description: "OCR failed", diagnostics: diagnostics, includedDiagnosticSections: [.appSystem])
+        let excludedRequest = try FeedbackService.makeFeedbackRequest(for: excluded, endpoint: URL(string: "https://example.com/api/feedback")!)
+        let excludedPayload = try gunzip(XCTUnwrap(excludedRequest.httpBody))
+        XCTAssertFalse(String(decoding: excludedPayload, as: UTF8.self).contains("OCRHealth"))
+        XCTAssertFalse(excluded.exportText().contains("OCRHealth"))
+    }
+
     func testCollectDiagnosticsQuickAsyncBuildsMemorySummaryOffMainThread() async {
         let stats = DiagnosticInfo.DatabaseStats(
             sessionCount: 0,
@@ -883,7 +922,7 @@ final class FeedbackExportTests: XCTestCase {
         }
     }
 
-    private func makeSampleDiagnostics() -> DiagnosticInfo {
+    private func makeSampleDiagnostics(recentErrors: [String] = ["[ERROR] Sample error"]) -> DiagnosticInfo {
         DiagnosticInfo(
             appVersion: "1.2.3",
             buildNumber: "45",
@@ -901,7 +940,7 @@ final class FeedbackExportTests: XCTestCase {
                 "captureIntervalSeconds": "2",
                 "isRecordingEnabled": "true"
             ],
-            recentErrors: ["[ERROR] Sample error"],
+            recentErrors: recentErrors,
             recentLogs: [
                 "2026-03-13T11:57:00Z [FeedbackMemoryProfile] Sampler window: 12.0 h | latest sample age: 1 s",
                 "2026-03-13T11:58:00Z [FeedbackMemoryProfile] Retrace memory hierarchy:",

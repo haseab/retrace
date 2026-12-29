@@ -159,7 +159,7 @@ UI/
     ├── CrashReportSupportTests.swift     # Dashboard crash/WAL report discovery and launch-context coverage
     ├── CumulativeScreenTimeTrackerTests.swift # Persisted screen-time reconciliation coverage for milestone/reminder thresholds
     ├── QuitConfirmationPresentationTests.swift # Quit alert anchor-window selection coverage
-    ├── FeedbackExportTests.swift         # Feedback report export formatting coverage
+    ├── FeedbackExportTests.swift         # Feedback report formatting, gzip OCR error preservation and section-consent coverage
     ├── FeedbackSubmissionProgressTests.swift # Feedback sending-state sequence coverage
     ├── HyperlinkMappingTests.swift       # Stored hyperlink row to OCR-node mapping coverage
     ├── FaviconProviderTests.swift        # Favicon memory-vs-disk cache behavior coverage

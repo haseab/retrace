@@ -49,6 +49,7 @@ public final class TileOCRProcessor: Sendable {
         return try await withCheckedThrowingContinuation { continuation in
             do {
                 try handler.perform([textRequest])
+                OCRDiagnostics.shared.recordVisionSuccess()
 
                 guard let observations = textRequest.results else {
                     continuation.resume(returning: [])
@@ -98,6 +99,7 @@ public final class TileOCRProcessor: Sendable {
 
                 continuation.resume(returning: regions)
             } catch {
+                OCRDiagnostics.shared.recordFailure(error, stage: .tile)
                 continuation.resume(throwing: ProcessingError.ocrFailed(underlying: error.localizedDescription))
             }
         }
