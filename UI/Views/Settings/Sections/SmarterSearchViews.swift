@@ -232,6 +232,10 @@ struct SmarterSearchMonitorCard: View {
                 modelRow("Ettin 68M · text reranker", state: model.rerankerDownloadState,
                     progress: model.rerankerProgress)
             }
+            if model.coverage == nil && model.isEnabled {
+                Text("Counting text and screenshot history…")
+                    .font(.retraceCaption2).foregroundColor(.retraceSecondary)
+            }
             if let coverage = model.coverage {
                 coverageRow("2 · Text history", ready: coverage.historicalText ?? coverage.text, total: coverage.historicalTotal ?? coverage.total, estimate: model.textHistoryEstimate)
                 coverageRow("3 · Screenshot history", ready: coverage.historicalImages ?? coverage.images, total: coverage.historicalTotal ?? coverage.total, estimate: model.imageHistoryEstimate)

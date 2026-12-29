@@ -180,6 +180,16 @@ public actor SemanticIndexer {
         let text = (try? await store.frameEmbeddingCount(kind: .text, model: model(.text))) ?? 0
         let images = (try? await store.frameEmbeddingCount(kind: .image, model: model(.image))) ?? 0
         let indexed = (try? await store.indexedDocumentCount()) ?? 0
+        return status(text: text, images: images, indexed: indexed)
+    }
+
+    /// Reuse the monitor snapshot instead of counting both model indexes on every tick.
+    public func status(coverage: SemanticCoverage) -> SemanticIndexStatus {
+        status(text: coverage.text + coverage.skippedText,
+               images: coverage.images + coverage.skippedImages, indexed: coverage.total)
+    }
+
+    private func status(text: Int, images: Int, indexed: Int) -> SemanticIndexStatus {
         return SemanticIndexStatus(
             state: state,
             embeddedFrames: text,

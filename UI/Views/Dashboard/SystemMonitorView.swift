@@ -1730,6 +1730,7 @@ class SystemMonitorViewModel: ObservableObject {
     private let dataProvider: any SystemMonitorDataProviding
     private let smarterSearchModel: SemanticSearchSettingsModel?
     private var isDrivingSmarterSearch = false
+    private var coverageTask: Task<Void, Never>?
     private var monitoringTask: Task<Void, Never>?
     private var historicalLoadTask: Task<Void, Never>?
     private var pulseAnimationTask: Task<Void, Never>?
@@ -1925,9 +1926,20 @@ class SystemMonitorViewModel: ObservableObject {
         }
         startPulseAnimation()
 
+        coverageTask?.cancel()
         monitoringTask?.cancel()
         historicalLoadTask?.cancel()
 
+        // The first coverage snapshot can take minutes. Keep stats and the
+        // per-minute save ledger running independently during that scan.
+        coverageTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let model = self?.smarterSearchModel else { return }
+                await model.refreshMonitorCoverage()
+                do { try await Task.sleep(for: Self.refreshInterval, clock: .continuous) }
+                catch { return }
+            }
+        }
         monitoringTask = Task {
             while !Task.isCancelled {
                 async let stats: Void = updateStats()
@@ -1948,16 +1960,18 @@ class SystemMonitorViewModel: ObservableObject {
             smarterSearchModel?.systemMonitorDidDisappear()
             isDrivingSmarterSearch = false
         }
+        coverageTask?.cancel()
         monitoringTask?.cancel()
         historicalLoadTask?.cancel()
         pulseAnimationTask?.cancel()
+        coverageTask = nil
         monitoringTask = nil
         historicalLoadTask = nil
         pulseAnimationTask = nil
     }
 
     private func updateSmarterSearch() async {
-        await smarterSearchModel?.refreshForSystemMonitor()
+        await smarterSearchModel?.refreshMonitorActivity()
     }
 
     private func startPulseAnimation() {

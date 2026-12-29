@@ -22,8 +22,8 @@ protocol SemanticSearchSettingsBackend: AnyObject, Sendable {
         _ model: AppCoordinator.SemanticModel,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws
-    /// Counts frames in the database: not something to call more often than needed.
-    func semanticSearchStatus() async -> SemanticIndexStatus
+    func hasStoredSemanticIndex() async throws -> Bool
+    func semanticSearchStatus(coverage: SemanticCoverage?) async -> SemanticIndexStatus
     func prepareSmarterSearchReranker(progress: @escaping @Sendable (Double) -> Void) async throws
     func smarterSearchStorageEstimate() async throws -> SmarterSearchStorageEstimate
     func smarterSearchStorageDetails() async throws -> SmarterSearchStorageEstimate
@@ -210,6 +210,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
     }
 
     private var lastSampledRefreshGeneration: Int?
+    private var lastCoverageTick: ContinuousClock.Instant?
     private var lastMonitorRefresh: ContinuousClock.Instant?
     private var systemMonitorConsumers = 0
     private var refreshTask: Task<Void, Never>?
@@ -687,6 +688,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
             imageHistoryEstimate = "Estimating…"
             lastSampledRefreshGeneration = nil
             lastMonitorRefresh = nil
+            lastCoverageTick = nil
             completionHistory = []
             imageHistoryUnavailable = false
         }
@@ -697,7 +699,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
         if systemMonitorConsumers == 0, visibleCards > 0 { restartPolling() }
     }
 
-    func refreshForSystemMonitor(now suppliedTime: ContinuousClock.Instant? = nil, date: Date = Date()) async {
+    func refreshMonitorActivity(now suppliedTime: ContinuousClock.Instant? = nil, date: Date = Date()) async {
         // Multiple monitor windows still produce one read/sample per shared interval.
         let now = suppliedTime ?? .now
         if let lastMonitorRefresh, now - lastMonitorRefresh < SystemMonitorViewModel.refreshInterval { return }
@@ -718,6 +720,12 @@ final class SemanticSearchSettingsModel: ObservableObject {
             guard !Task.isCancelled, systemMonitorConsumers > 0, lastMonitorRefresh == now else { return }
             imageHistoryUnavailable = true
         }
+    }
+
+    func refreshMonitorCoverage(now suppliedTime: ContinuousClock.Instant? = nil) async {
+        let now = suppliedTime ?? .now
+        if let lastCoverageTick, now - lastCoverageTick < SystemMonitorViewModel.refreshInterval { return }
+        lastCoverageTick = now
         await refresh()
         guard !Task.isCancelled, systemMonitorConsumers > 0,
               lastSampledRefreshGeneration != refreshGeneration, let coverage else { return }
@@ -742,11 +750,11 @@ final class SemanticSearchSettingsModel: ObservableObject {
     /// Reading status counts frames in the database. With semantic search off and nothing indexed, nothing
     /// there can change, so once that is known the counts aren't read again until something is switched.
     var needsStatusRead: Bool {
-        guard let status else { return true }
+        guard status != nil else { return true }
         if settlingReads > 0 || backend.isSemanticSearchEnabled {
             return true
         }
-        return status.embeddedFrames + status.embeddedImages > 0
+        return hasIndex
     }
 
     /// A switch, a download or the index changed: read status again now and for the next few seconds.
@@ -813,8 +821,12 @@ final class SemanticSearchSettingsModel: ObservableObject {
         let imageReady = await backend.isSemanticModelDownloaded(.imageEncoder)
         let readsStatus = needsStatusRead
         settlingReads = max(0, settlingReads - 1)
-        let newStatus = readsStatus ? await backend.semanticSearchStatus() : nil
         let newCoverage = readsStatus ? try? await backend.smarterSearchCoverage() : nil
+        let newStatus = readsStatus ? await backend.semanticSearchStatus(coverage: newCoverage ?? coverage) : nil
+        var retained = false
+        if let newStatus, newStatus.embeddedFrames + newStatus.embeddedImages == 0 {
+            retained = (try? await backend.hasStoredSemanticIndex()) ?? hasIndex
+        }
         // A newer refresh has started since: its answer is the one to show
         guard generation == refreshGeneration else { return }
 
@@ -830,6 +842,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
         coverageRefreshGeneration = newCoverage == nil ? nil : generation
         if let newCoverage { coverage = newCoverage }
         isRerankEnabled = backend.isSemanticRerankEnabled
+        if readsStatus, retained != hasRetainedIndex { hasRetainedIndex = retained }
         if let newStatus, newStatus != status {
             status = newStatus
         }
@@ -848,8 +861,10 @@ final class SemanticSearchSettingsModel: ObservableObject {
 
     // MARK: - Index
 
+    @Published private var hasRetainedIndex = false
+
     var hasIndex: Bool {
-        ((status?.embeddedFrames ?? 0) + (status?.embeddedImages ?? 0)) > 0
+        hasRetainedIndex || ((status?.embeddedFrames ?? 0) + (status?.embeddedImages ?? 0)) > 0
     }
 
     /// What "Remove Index" is about to do, for its confirmation.
@@ -859,6 +874,11 @@ final class SemanticSearchSettingsModel: ObservableObject {
         var text = "This deletes the stored vectors for \(frames.formatted()) \(frames == 1 ? "frame" : "frames")"
         if images > 0 {
             text += " and \(images.formatted()) \(images == 1 ? "screenshot" : "screenshots")"
+        }
+        if hasRetainedIndex {
+            text = "This deletes all stored search vectors, including those for hidden recordings"
+        } else {
+            text += ", plus any vectors for hidden recordings"
         }
         text += ". Your recordings and keyword search are not affected. "
         text += isEnabled
@@ -875,7 +895,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
             do { try await backend.removeSmarterSearchData() }
             catch { self?.errorMessage = "Downloaded search data could not be completely removed. \(error.localizedDescription)" }
             self?.isRemovingIndex = false
-            self?.status = nil; self?.coverage = nil
+            self?.status = nil; self?.coverage = nil; self?.hasRetainedIndex = false
             self?.stateDidChange()
         }
     }

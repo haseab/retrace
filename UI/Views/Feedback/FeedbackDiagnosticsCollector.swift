@@ -78,6 +78,7 @@ extension FeedbackService {
     public func collectDiagnosticsAsync() async -> DiagnosticInfo {
         await Task.detached(priority: .userInitiated) { [self] in
             let baseFields = collectBaseDiagnosticsFields()
+            await OCRDiagnostics.shared.flush()
             await Log.flush()
             let logSnapshot = Self.collectFeedbackLogSnapshotWithErrors(
                 rawLimit: Self.diagnosticsLogLimit,
@@ -101,6 +102,7 @@ extension FeedbackService {
     public func collectDiagnosticsAsync(with stats: DiagnosticInfo.DatabaseStats) async -> DiagnosticInfo {
         await Task.detached(priority: .userInitiated) { [self] in
             let baseFields = collectBaseDiagnosticsFields()
+            await OCRDiagnostics.shared.flush()
             await Log.flush()
             let logSnapshot = Self.collectFeedbackLogSnapshotWithErrors(
                 rawLimit: Self.diagnosticsLogLimit,
@@ -143,6 +145,7 @@ extension FeedbackService {
         )
 
         let rawLogBudget = Self.submissionRawLogBudget(memorySummaryCount: memorySummaryLogs.count)
+        await OCRDiagnostics.shared.flush()
         await Log.flush()
         let logSnapshot = Self.collectFeedbackLogSnapshotWithErrors(
             rawLimit: rawLogBudget,
@@ -162,6 +165,7 @@ extension FeedbackService {
     public func collectDiagnosticsQuickAsync(with stats: DiagnosticInfo.DatabaseStats) async -> DiagnosticInfo {
         await Task.detached(priority: .userInitiated) { [self] in
             let baseFields = collectBaseDiagnosticsFields()
+            await OCRDiagnostics.shared.flush()
             await Log.flush()
             let logSnapshot = Self.collectFeedbackLogSnapshotWithErrors(
                 rawLimit: Self.diagnosticsLogLimit,
@@ -387,6 +391,11 @@ extension FeedbackService {
         )
     }
 
+    static func includingOCRHealth(in recentErrors: [String], snapshot: OCRHealthSnapshot) -> [String] {
+        let health = snapshot.feedbackLogEntries
+        return health + recentErrors.suffix(max(0, 50 - health.count))
+    }
+
     private func makeDiagnostics(
         databaseStats: DiagnosticInfo.DatabaseStats,
         settingsSnapshot: [String: String],
@@ -404,7 +413,7 @@ extension FeedbackService {
             freeDiskSpace: freeDiskSpace,
             databaseStats: databaseStats,
             settingsSnapshot: settingsSnapshot,
-            recentErrors: recentErrors,
+            recentErrors: Self.includingOCRHealth(in: recentErrors, snapshot: OCRDiagnostics.shared.snapshot),
             recentLogs: recentLogs,
             groupedRecentLogs: groupedRecentLogs,
             displayInfo: enhanced.displayInfo,

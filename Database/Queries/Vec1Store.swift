@@ -220,13 +220,16 @@ enum Vec1Store {
         var last: Int64 = -1
         var count = 0
         try rows(db, """
-            SELECT old.id, fresh.id, retrace_f32(e.vector) IS NOT NULL
+            SELECT old.id, e.state=0 AND retrace_f32(e.vector) IS NOT NULL
+                AND (fresh.id IS NOT NULL OR e.model<>(SELECT model FROM vec2_progress WHERE kind=\(k)))
             FROM \(legacy)_base old
             LEFT JOIN \(table(kind))_base fresh ON fresh.id=old.id
             LEFT JOIN frame_embedding e ON e.frameId=old.id AND e.kind=\(k)
             WHERE old.id>\(cursor) ORDER BY old.id LIMIT 1024
             """) { row in
-            guard sqlite3_column_type(row, 1) == SQLITE_INTEGER, sqlite3_column_int(row, 2) == 1 else {
+            // The encoder prunes previous models after migration. Until then their
+            // canonical vectors must survive, but they cannot enter the active index.
+            guard sqlite3_column_int(row, 1) == 1 else {
                 throw DatabaseError.queryFailed(query: "Verify legacy index", underlying: "Unmatched saved embedding")
             }
             last = sqlite3_column_int64(row, 0)
@@ -295,16 +298,17 @@ enum Vec1Store {
                         (SELECT frameId FROM frame_embedding WHERE frameId>\(cursor) ORDER BY frameId LIMIT 1024)
                     """)
                 if next > cursor {
+                    let eligibleRows = eligible(kind, "e")
                     try execute(db, """
                         INSERT OR IGNORE INTO vec2_member(kind,frameId)
                         SELECT kind,frameId FROM frame_embedding e
-                        WHERE frameId>\(cursor) AND frameId<=\(next) AND \(eligible(kind,"e"));
+                        WHERE frameId>\(cursor) AND frameId<=\(next) AND \(eligibleRows);
                         """)
                     guard try number(db, """
                         SELECT EXISTS(SELECT 1 FROM frame_embedding e
                             LEFT JOIN vec2_member m ON m.kind=e.kind AND m.frameId=e.frameId
                             LEFT JOIN \(table(kind))_base b ON b.id=e.frameId
-                            WHERE e.frameId>\(cursor) AND e.frameId<=\(next) AND \(eligible(kind,"e"))
+                            WHERE e.frameId>\(cursor) AND e.frameId<=\(next) AND \(eligibleRows)
                             AND (m.frameId IS NULL OR typeof(b.vector)!='integer'))
                         """) == 0 else {
                         throw DatabaseError.queryFailed(query: "Verify compact index page", underlying: "Missing vector")

@@ -86,6 +86,9 @@ public class TimelineWindowController: NSObject {
 
     /// When the timeline was last hidden (for cache expiry check)
     private var lastHiddenAt: Date?
+    private var elapsedSinceLastHide: TimeInterval {
+        lastHiddenAt.map { Date().timeIntervalSince($0) } ?? .infinity
+    }
 
     /// Whether the timeline overlay is currently visible
     public var isVisible: Bool {
@@ -1419,7 +1422,8 @@ public class TimelineWindowController: NSObject {
 
         if let viewModel = timelineViewModel {
             let framesFromNewestBefore = max(0, viewModel.frames.count - 1 - viewModel.currentIndex)
-            let hiddenElapsedSeconds = lastHiddenAt.map { Date().timeIntervalSince($0) } ?? .infinity
+            let hiddenElapsedSeconds = elapsedSinceLastHide
+            viewModel.expireDisplayPinIfNeeded(hiddenElapsedSeconds: hiddenElapsedSeconds)
             let loadedTapeIsRecent = viewModel.isNewestLoadedFrameRecent()
             let instantEligible = loadedTapeIsRecent &&
                 framesFromNewestBefore < Self.instantLiveReopenFrameThreshold
@@ -2466,6 +2470,7 @@ public class TimelineWindowController: NSObject {
         }
 
         let viewModel = ensurePreparedViewModel(coordinator: coordinator)
+        viewModel.expireDisplayPinIfNeeded(hiddenElapsedSeconds: elapsedSinceLastHide)
 
         mountPresentationIfNeeded(
             on: targetScreen,

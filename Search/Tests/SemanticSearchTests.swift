@@ -1963,7 +1963,15 @@ extension SemanticSearchTests {
             }
             func shutdown() {}
         }
+        let obsolete = try await legacyVector()
         let old = try await legacyVector()
+        guard let db = await database.getConnection() else { throw CancellationError() }
+        XCTAssertEqual(sqlite3_exec(db, """
+            UPDATE frame_embedding SET model='obsolete' WHERE frameId=\(obsolete.frameID) AND kind=0;
+            CREATE VIRTUAL TABLE vec1_text USING vec1(vector);
+            INSERT INTO vec1_text(rowid,vector) SELECT frameId,retrace_f32(vector)
+                FROM frame_embedding WHERE kind=0;
+            """, nil, nil, nil), SQLITE_OK, String(cString: sqlite3_errmsg(db)))
         let engine = SemanticSearchService(store: database, embedder: Encoder(), isEnabled: { true })
         var config = SemanticIndexer.Configuration()
         config.newFrameBatchMinimum = 1
@@ -1985,7 +1993,8 @@ extension SemanticSearchTests {
         let complete = await worker.status()
         XCTAssertEqual(complete.state, .upToDate)
         let result = try await database.vectorScores(query: [1] + [Float](repeating: 0, count: 255), limit: 5, scope: nil)
-        XCTAssertEqual(result.count, 5)
+        XCTAssertEqual(result.count, 6)
+        XCTAssertEqual(result.first { $0.frameID == obsolete.frameID }?.cosine, 0, "Re-encode obsolete history")
         XCTAssertEqual(result.first { $0.frameID == old.frameID }?.cosine, 1)
     }
 }

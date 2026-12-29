@@ -2438,13 +2438,26 @@ public class SimpleTimelineViewModel: ObservableObject {
         swapToDisplay(displayID)
     }
 
+    private func clearPrimaryDisplayPin() {
+        isPrimaryDisplayPinned = false
+        invalidatePinnedPrimaryFrame()
+        syncPrimaryDisplaySelection()
+    }
+
+    func expireDisplayPinIfNeeded(hiddenElapsedSeconds: TimeInterval) {
+        guard isPrimaryDisplayPinned,
+              hiddenElapsedSeconds > TimelineWindowController.hiddenStateCacheExpirationSeconds else { return }
+        clearPrimaryDisplayPin()
+        invalidatePeekCache()
+        // Replace the pinned, all-display tape during the normal reopen refresh.
+        requiresFullReloadOnNextRefresh = true
+    }
+
     /// Remove global pin and return to active display mode.
     public func unpinPrimaryDisplay() {
         recordMultiDisplayAction("unpin")
         guard isPrimaryDisplayPinned else { return }
-        isPrimaryDisplayPinned = false
-        invalidatePinnedPrimaryFrame()
-        syncPrimaryDisplaySelection()
+        clearPrimaryDisplayPin()
         presentTimelineHUDToast(message: "Showing Active Display")
         Log.info("[MultiDisplay] Unpinned primary display; returning to active display mode", category: .ui)
         reloadTimelineForDisplayPolicyChange()

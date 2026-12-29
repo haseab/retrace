@@ -1095,6 +1095,7 @@ public actor FrameProcessingQueue {
             kind: "worker-pool"
         )
 
+        await OCRDiagnostics.shared.flush()
         Log.info("[Queue] Workers stopped", category: .processing)
     }
 
@@ -1181,6 +1182,7 @@ public actor FrameProcessingQueue {
                     }
 
                 } catch {
+                    OCRDiagnostics.shared.recordFailure(error, stage: .frameProcessing)
                     totalFailed += 1
 
                     // Check if this is an unrecoverable error (damaged/missing video file)
@@ -1255,6 +1257,7 @@ public actor FrameProcessingQueue {
         case .deferred:
             return .deferredSourceNotReady
         case .failedPermanently:
+            OCRDiagnostics.shared.recordFrameFailure()
             return .success
         case .ready(let stage):
             ocrStage = stage
@@ -1353,6 +1356,7 @@ public actor FrameProcessingQueue {
             _ = try? await processPendingRewrites(for: frameRef.videoID.value)
         }
 
+        OCRDiagnostics.shared.recordFrameSuccess()
         return .success
     }
 
@@ -1382,6 +1386,7 @@ public actor FrameProcessingQueue {
             let storageRoot = await storage.getStorageDirectory()
             let videoFullPath = storageRoot.appendingPathComponent(videoSegment.relativePath).path
             if !FileManager.default.fileExists(atPath: videoFullPath) {
+                OCRDiagnostics.shared.recordFailure(StorageError.fileNotFound(path: videoFullPath), stage: .sourceRead)
                 Log.error("[Queue] Video file not found for frame \(frameID): \(videoFullPath)", category: .processing)
                 Log.error("[Queue] This suggests database/storage path mismatch. Check AppPaths.storageRoot setting.", category: .processing)
 
@@ -3139,6 +3144,7 @@ public actor FrameProcessingQueue {
             retryCount: queuedFrame.retryCount + 1,
             errorMessage: error.localizedDescription
         )
+        OCRDiagnostics.shared.recordRetry()
         Log.warning("[Queue] Retrying frame \(queuedFrame.frameID), attempt \(queuedFrame.retryCount + 1)", category: .processing)
     }
 
@@ -3162,6 +3168,7 @@ public actor FrameProcessingQueue {
             try await updateFrameProcessingStatus(frameID, status: .failed)
             Log.error("[Queue] Frame \(frameID) marked as failed after max retries: \(error)", category: .processing)
         }
+        OCRDiagnostics.shared.recordFrameFailure()
     }
 
     /// Verify a frame is truly unrecoverable before deletion

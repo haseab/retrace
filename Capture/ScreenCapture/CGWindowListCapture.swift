@@ -391,7 +391,7 @@ public actor CGWindowListCapture {
         }
     }
 
-    private struct RedactionSummary: Sendable {
+    struct RedactionSummary: Sendable {
         let reason: String
         let appBundleID: String?
         let appName: String?
@@ -742,13 +742,6 @@ public actor CGWindowListCapture {
             redactionOrder: exclusionResult.redactionWindowOrder
         )
         let visibleWindowContext = exclusionResult.visibleWindowContext
-        // Frame metadata intentionally follows the visible/redacted primary context.
-        // Conference blur detection may use a fallback overlay context separately.
-        let frameMetadataAppBundleID = redactionSummary?.appBundleID ?? visibleWindowContext?.appBundleID
-        let frameMetadataAppName = redactionSummary?.appName ?? visibleWindowContext?.appName
-        let frameMetadataWindowName = redactionSummary == nil ? visibleWindowContext?.windowName : nil
-        let frameMetadataBrowserURL = redactionSummary == nil ? visibleWindowContext?.browserURL : nil
-
         guard let privacyImage = await applyConferencePrivacy(
             to: cgImage,
             windows: exclusionResult.conferenceWindowContexts,
@@ -771,12 +764,10 @@ public actor CGWindowListCapture {
         let frame = CaptureFrameCandidate(
             image: cgImage,
             timestamp: screenshotTime,
-            metadata: FrameMetadata(
-                appBundleID: frameMetadataAppBundleID,
-                appName: frameMetadataAppName,
-                windowName: frameMetadataWindowName,
-                browserURL: frameMetadataBrowserURL,
-                redactionReason: redactionSummary?.reason,
+            metadata: Self.frameMetadata(
+                primary: visibleWindowContext,
+                excludedWindowIDs: excludedIDs,
+                redaction: redactionSummary,
                 displayID: UInt32(displayID),
                 ocrRegions: ocrRegions
             ),
@@ -1869,6 +1860,27 @@ public actor CGWindowListCapture {
         }
 
         return nil
+    }
+
+    /// Masking describes the entire image. Attribution follows the selected window
+    /// on this display, even when another window from the same app is masked.
+    static func frameMetadata(
+        primary: VisibleWindowContext?,
+        excludedWindowIDs: Set<CGWindowID>,
+        redaction: RedactionSummary?,
+        displayID: UInt32 = 0,
+        ocrRegions: [CGRect]? = nil
+    ) -> FrameMetadata {
+        let protected = primary.map { excludedWindowIDs.contains($0.windowID) } ?? false
+        return FrameMetadata(
+            appBundleID: primary == nil ? redaction?.appBundleID : primary?.appBundleID,
+            appName: primary == nil ? redaction?.appName : primary?.appName,
+            windowName: protected ? nil : primary?.windowName,
+            browserURL: protected ? nil : primary?.browserURL,
+            redactionReason: redaction?.reason ?? (protected ? "Excluded window" : nil),
+            displayID: displayID,
+            ocrRegions: ocrRegions
+        )
     }
 
     private func summarizeRedaction(
