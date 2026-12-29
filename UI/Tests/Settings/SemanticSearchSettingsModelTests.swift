@@ -508,6 +508,32 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
         model.systemMonitorDidDisappear()
     }
 
+    func testActivityAdvancesDuringSlowCoverageRead() async throws {
+        let backend = StubBackend(enabled: true, downloaded: [.text, .imageEncoder])
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
+        model.systemMonitorDidAppear()
+        defer { model.systemMonitorDidDisappear() }
+        let entered = expectation(description: "coverage read started")
+        let gate = AsyncStream<Void>.makeStream()
+        backend.coverageDelay = {
+            entered.fulfill()
+            for await _ in gate.stream { break }
+        }
+        let coverage = Task { await model.refreshMonitorCoverage() }
+        await fulfillment(of: [entered], timeout: 2)
+        let minute = Date(timeIntervalSince1970: 6000)
+        let now = ContinuousClock.now
+        backend.savedImages = [100: 8]
+        await model.refreshMonitorActivity(now: now, date: minute)
+        backend.savedImages = [100: 16]
+        await model.refreshMonitorActivity(now: now + .seconds(1), date: minute)
+        XCTAssertEqual(model.recentCompletions.last, 16)
+        XCTAssertNil(model.coverage)
+        gate.continuation.finish()
+        await coverage.value
+        XCTAssertNotNil(model.coverage)
+    }
+
     func testMonitorDrivesPollingAndSamplesOnlyItsOwnTicks() async throws {
         let backend = StubBackend(enabled: true, downloaded: [.text])
         backend.previewCoverage = SemanticCoverage(total: 100)
@@ -705,6 +731,18 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
 
     // MARK: - Removing the index
 
+    func testHiddenOnlyIndexCanStillBeRemoved() async {
+        let backend = StubBackend()
+        backend.retainedIndex = true
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
+        await model.refresh()
+        XCTAssertTrue(model.hasIndex)
+        XCTAssertTrue(model.removeIndexConfirmation.contains("hidden"))
+        backend.retainedIndex = false
+        await model.refresh()
+        XCTAssertFalse(model.hasIndex)
+    }
+
     func testTheRemovalConfirmationSaysWhatGoesAndThatIndexingStartsOver() async {
         let backend = StubBackend(enabled: true, downloaded: [.text])
         backend.status = SemanticIndexStatus(
@@ -793,6 +831,9 @@ private final class StubBackend: SemanticSearchSettingsBackend, @unchecked Senda
     func imageEmbeddingHistory(through minute: Int) async throws -> [Int: Int] {
         savedImages.filter { $0.key <= minute && $0.key > minute - 30 }
     }
+    var coverageDelay: (@Sendable () async -> Void)?
+    var retainedIndex = false
+    func hasStoredSemanticIndex() async throws -> Bool { retainedIndex }
     var failCoverageRead = false
     var storageDetailReads = 0
     var failStorageDetails = false
@@ -802,6 +843,7 @@ private final class StubBackend: SemanticSearchSettingsBackend, @unchecked Senda
         return try await smarterSearchStorageEstimate()
     }
     func smarterSearchCoverage() async throws -> SemanticCoverage {
+        await coverageDelay?()
         if failCoverageRead { throw CocoaError(.fileReadUnknown) }
         return previewCoverage ?? SemanticCoverage(total: 0)
     }
@@ -955,7 +997,7 @@ private final class StubBackend: SemanticSearchSettingsBackend, @unchecked Senda
         }
     }
 
-    func semanticSearchStatus() async -> SemanticIndexStatus {
+    func semanticSearchStatus(coverage: SemanticCoverage?) async -> SemanticIndexStatus {
         let result = locked { () -> SemanticIndexStatus in
             statusReadCount += 1
             return currentStatus
@@ -973,5 +1015,12 @@ private final class StubBackend: SemanticSearchSettingsBackend, @unchecked Senda
                 indexedFrames: currentStatus.indexedFrames
             )
         }
+    }
+}
+
+private extension SemanticSearchSettingsModel {
+    func refreshForSystemMonitor(now: ContinuousClock.Instant? = nil, date: Date = Date()) async {
+        await refreshMonitorActivity(now: now, date: date)
+        await refreshMonitorCoverage(now: now)
     }
 }

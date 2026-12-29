@@ -713,3 +713,7 @@ V22 creates embeddings after production V20/V21. Its idempotent DDL retains exis
 ### Vec1 search indexes
 
 `Queries/Vec1Store.swift` installs additive per-kind virtual tables after V22. Register the statically linked CVec1 module on each native writer and reader. The canonical Float16 rows and derived Float32 indexes share one database. Triggers keep changes and deletes atomic. The background indexer advances one persisted page per pass and trains a 256-bucket model per kind after 25,600 valid vectors. Use nprobe=256 for all buckets. A migration page and its cursor commit together. Check cancellation and the caller’s resource policy before saving the cursor and after training. A cursor of -1 means copying has finished. Training may still be pending. Keep model changes, retries, scoped ranking and read-only reopen covered in FrameEmbeddingTests.
+
+### Live Smarter Search coverage
+
+The monitor pins an initial read snapshot and records the first pre-change state of each touched frame in a temporary writer table. Keep frame, document, embedding and visibility changes transactional. Reconcile changed IDs and read index migration progress on each tick. A changed cutoff, external commit or journal overflow requires a fresh snapshot. Storage estimates use the full query for their rolling monthly window.

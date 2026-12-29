@@ -45,6 +45,79 @@ final class FrameEmbeddingTests: XCTestCase {
         return sqlite3_column_int64(statement, 0)
     }
 
+    func testLiveCoverageOnDiskJoinsReadersAndTracksNewFrames() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let disk = DatabaseManager(databasePath: dir.appendingPathComponent("coverage.db").path)
+        try await disk.initialize()
+        let connection = await disk.getConnection()
+        let db = try XCTUnwrap(connection)
+        try Vec1Store.execute(db, """
+            PRAGMA foreign_keys=OFF;
+            WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<10000)
+            INSERT INTO frame(createdAt,imageFileName,processingStatus) SELECT n,'',3 FROM ids;
+            """)
+        async let first = disk.liveSemanticCoverage()
+        async let second = disk.liveSemanticCoverage()
+        let (a, b) = try await (first, second)
+        XCTAssertEqual(a, b)
+        // Abort any warm tick that scans the library, without relying on wall-clock timing.
+        sqlite3_progress_handler(db, 5000, { _ in 1 }, nil)
+        try Vec1Store.execute(db, "INSERT INTO frame(createdAt,imageFileName,segmentId) VALUES(1,'',1)")
+        let pending = try await disk.liveSemanticCoverage()
+        XCTAssertEqual(pending.awaitingOCR, 1)
+        try Vec1Store.execute(db, "INSERT INTO doc_segment(docid,segmentId,frameId) VALUES(1,1,last_insert_rowid())")
+        let indexed = try await disk.liveSemanticCoverage()
+        XCTAssertEqual(indexed.awaitingOCR, 0)
+        XCTAssertEqual(indexed.historicalTotal, 1)
+        sqlite3_progress_handler(db, 0, nil, nil)
+        try await disk.close()
+    }
+
+    func testLiveCoverageTracksOnlyChangedFramesAndRollbacks() async throws {
+        let source = try await insertFrame(text: "historical notes", index: 0)
+        try await database.updateFrameProcessingStatus(frameID: source.frameID, status: 2)
+        let ready = try await current(source)
+        guard let db = await database.getConnection() else { return XCTFail("No connection") }
+        func execute(_ sql: String) {
+            XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK, String(cString: sqlite3_errmsg(db)))
+        }
+        execute("UPDATE frame SET createdAt=1")
+        let initial = try await database.liveSemanticCoverage()
+        XCTAssertEqual(initial.historicalImages, 0)
+        let imageModel = SemanticSearchSettings.modelIdentifier(for: .image)
+        _ = try await database.storeFrameEmbeddings([marker(ready, .retryLater)], from: [ready], model: imageModel)
+        let pending = try await database.liveSemanticCoverage()
+        XCTAssertEqual(pending.pendingImages, 1)
+        for _ in 0..<2 {
+            try await store([(ready, Data(repeating: 0, count: 512))], kind: .image, model: imageModel)
+        }
+        execute("SAVEPOINT undo; DELETE FROM frame_embedding; ROLLBACK TO undo; RELEASE undo")
+        XCTAssertEqual(try scalar(db, "SELECT COUNT(*) FROM temp.coverage_before"), 1)
+        let saved = try await database.liveSemanticCoverage()
+        XCTAssertEqual(saved.historicalImages, 1)
+        XCTAssertEqual(saved.pendingImages, 0)
+        XCTAssertEqual(try scalar(db, "SELECT COUNT(*) FROM temp.coverage_before"), 0)
+        execute("INSERT INTO segment_tag(segmentId,tagId) SELECT \(segmentID),id FROM tag WHERE name='hidden'")
+        let hidden = try await database.liveSemanticCoverage()
+        let retained = try await database.hasStoredSemanticIndex()
+        XCTAssertTrue(retained)
+        XCTAssertEqual(hidden.total, 0)
+        XCTAssertEqual(hidden.images, 0)
+        execute("DELETE FROM segment_tag")
+        let visible = try await database.liveSemanticCoverage()
+        XCTAssertEqual(visible.images, 1)
+        execute("INSERT INTO tag(name) VALUES('ordinary')")
+        execute("INSERT INTO segment_tag(segmentId,tagId) SELECT \(segmentID),id FROM tag WHERE name='ordinary'")
+        execute("DELETE FROM tag WHERE name='ordinary'")
+        XCTAssertEqual(try scalar(db, "SELECT COUNT(*) FROM temp.coverage_before"), 0)
+        execute("DELETE FROM doc_segment")
+        let deleted = try await database.liveSemanticCoverage()
+        XCTAssertEqual(deleted.images, 0)
+        XCTAssertEqual(deleted.awaitingOCR, 1)
+    }
+
     func testMonthlySearchGrowthUsesRecentHistoryAndIncludesStoredVectors() async throws {
         let old = try await insertFrame(text: "Earlier project notes", index: 0)
         let recent = try await insertFrame(text: "Recent project notes", index: 1)
@@ -682,11 +755,15 @@ extension FrameEmbeddingTests {
         XCTAssertEqual(sqlite3_exec(db, "DELETE FROM vec1_member; UPDATE vec1_progress SET cursor=0", nil, nil, nil), SQLITE_OK)
         let migrating = try await database.semanticCoverage()
         XCTAssertEqual(migrating.pendingIndexVectors, 1)
+        let livePending = try await database.liveSemanticCoverage()
+        XCTAssertEqual(livePending.pendingIndexVectors, 1)
         let pending = try await database.vectorScores(query: query, limit: 10, scope: nil)
         XCTAssertEqual(pending.map(\.frameID), [a.frameID])
         while try await database.advanceVectorIndex() {}
         let migrated = try await database.semanticCoverage()
         XCTAssertEqual(migrated.pendingIndexVectors, 0)
+        let liveDone = try await database.liveSemanticCoverage()
+        XCTAssertEqual(liveDone.pendingIndexVectors, 0)
         func estimate(_ coverage: SemanticCoverage) -> SmarterSearchStorageEstimate {
             SmarterSearchStorageEstimate(coverage: coverage, missingModelBytes: 0, freeBytes: 0, rerankerReady: true)
         }
