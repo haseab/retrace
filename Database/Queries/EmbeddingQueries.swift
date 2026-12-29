@@ -576,7 +576,7 @@ enum EmbeddingQueries {
 
     // MARK: - Helpers
 
-    private static func exec(db: OpaquePointer, sql: String) throws {
+    fileprivate static func exec(db: OpaquePointer, sql: String) throws {
         var errorPointer: UnsafeMutablePointer<CChar>?
         guard sqlite3_exec(db, sql, nil, nil, &errorPointer) == SQLITE_OK else {
             let message = errorPointer.flatMap { String(cString: $0) } ?? "Unknown error"
@@ -585,7 +585,7 @@ enum EmbeddingQueries {
         }
     }
 
-    private static func singleInt64(
+    fileprivate static func singleInt64(
         db: OpaquePointer,
         sql: String,
         kind: EmbeddingKind? = nil,
@@ -821,5 +821,133 @@ extension DatabaseManager: EmbeddingStoreProtocol {
 
     public func deleteAllFrameEmbeddings(kind: EmbeddingKind?) async throws {
         try Vec1Store.clear(try embeddingConnection(), kind: kind)
+    }
+}
+
+// A connection-local journal keeps the first state of each changed frame. SQLite
+// rolls it back with the write, including changes made by cascading triggers.
+enum MonitorCoverage {
+    static func version(_ db: OpaquePointer) throws -> Int64 {
+        guard let version = try EmbeddingQueries.singleInt64(db: db, sql: "PRAGMA data_version") else {
+            throw DatabaseConnectionError.notConnected
+        }
+        return version
+    }
+
+    static func clear(_ db: OpaquePointer) throws {
+        try EmbeddingQueries.exec(db: db, sql: "DELETE FROM coverage_before; UPDATE coverage_size SET n=0")
+    }
+
+    static func overflowed(_ db: OpaquePointer) throws -> Bool {
+        try EmbeddingQueries.singleInt64(db: db, sql: "SELECT n>=65536 FROM coverage_size") == 1
+    }
+
+    static let rows = """
+        SELECT f.id AS frameId, f.createdAt AS stamp, d.docid AS document,
+               t.state AS txt, i.state AS img, COALESCE(f.processingStatus,0)!=3 AS eligibleOCR
+        FROM frame f
+        LEFT JOIN doc_segment d ON d.frameId=f.id AND d.docid=(
+            SELECT MAX(docid) FROM doc_segment WHERE frameId=f.id)
+        LEFT JOIN frame_embedding t ON t.frameId=f.id AND t.kind=0 AND t.docid=d.docid
+            AND t.model='\(SemanticSearchSettings.modelIdentifier(for: .text))'
+        LEFT JOIN frame_embedding i ON i.frameId=f.id AND i.kind=1 AND i.docid=d.docid
+            AND i.model='\(SemanticSearchSettings.modelIdentifier(for: .image))'
+        WHERE COALESCE(f.rewritePurpose,'')!='deletion'
+          AND NOT EXISTS (SELECT 1 FROM segment_tag st JOIN tag tag ON tag.id=st.tagId
+                          WHERE st.segmentId=f.segmentId AND tag.name='hidden')
+        """
+
+    static func install(_ db: OpaquePointer) throws {
+        try EmbeddingQueries.exec(db: db, sql: """
+            CREATE TEMP TABLE IF NOT EXISTS coverage_before(
+                frameId INTEGER PRIMARY KEY, stamp, document, txt, img, eligibleOCR);
+            CREATE TEMP TABLE IF NOT EXISTS coverage_size(n INTEGER);
+            INSERT INTO coverage_size SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM coverage_size);
+            CREATE TEMP TRIGGER IF NOT EXISTS coverage_limit AFTER INSERT ON coverage_before BEGIN
+                UPDATE coverage_size SET n=n+1;
+            END;
+            CREATE TEMP VIEW IF NOT EXISTS coverage_current AS \(rows);
+            """)
+        let sources = [
+            ("frame", "id", "UPDATE OF createdAt,processingStatus,rewritePurpose,segmentId"),
+            ("frame_embedding", "frameId", "UPDATE OF state,model,docid,kind,frameId"),
+            ("doc_segment", "frameId", "UPDATE OF docid,frameId"),
+            ("segment_tag", "segmentId", "UPDATE OF segmentId,tagId"),
+            ("tag", "id", "UPDATE OF name")
+        ]
+        for (table, key, update) in sources {
+            for (event, references) in [("INSERT", ["NEW"]), ("DELETE", ["OLD"]), (update, ["OLD","NEW"])] {
+                let operation = event.prefix(6)
+                let ids = references.map { "\($0).\(key)" }.joined(separator: ",")
+                let select: String
+                switch table {
+                case "segment_tag":
+                    select = "SELECT id FROM frame WHERE segmentId IN (\(ids))"
+                case "tag":
+                    select = "SELECT id FROM frame WHERE segmentId IN (SELECT segmentId FROM segment_tag WHERE tagId IN (\(ids)))"
+                default:
+                    select = references.map { "SELECT \($0).\(key) AS id" }.joined(separator: " UNION ")
+                }
+                // An auto-assigned frame ID is only known after insertion.
+                let insertingFrame = table == "frame" && event == "INSERT"
+                // Keep the indexed frame lookup on the left of the joins. A
+                // LEFT JOIN onto the whole view can materialize the library.
+                let existing = insertingFrame ? "" : """
+                    INSERT INTO coverage_before SELECT * FROM coverage_current
+                    WHERE frameId IN (\(select)) AND frameId NOT IN (SELECT frameId FROM coverage_before);
+                    """
+                let capture = """
+                    \(existing)
+                    INSERT INTO coverage_before(frameId) SELECT id FROM (\(select))
+                    WHERE id IS NOT NULL AND id NOT IN (SELECT frameId FROM coverage_before);
+                    """
+                try EmbeddingQueries.exec(db: db, sql: """
+                    CREATE TEMP TRIGGER IF NOT EXISTS coverage_\(table)_\(operation)
+                    \(insertingFrame ? "AFTER" : "BEFORE") \(event) ON main.\(table) WHEN (SELECT n FROM coverage_size)<65536 BEGIN
+                        \(capture)
+                    END;
+                    """)
+            }
+        }
+    }
+
+    static func counts(_ db: OpaquePointer, from source: String, cutoff: Double) throws -> SemanticCoverage {
+        let sql = """
+            SELECT COUNT(document),SUM(txt=0),SUM(img=0),SUM(txt=1),SUM(img=1),SUM(img=2),
+                   SUM(document IS NULL AND eligibleOCR),SUM(document IS NOT NULL AND stamp<=?1),
+                   SUM(txt=0 AND stamp<=?1),SUM(img=0 AND stamp<=?1)
+            FROM \(source)
+            """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+              sqlite3_bind_double(stmt, 1, cutoff) == SQLITE_OK, sqlite3_step(stmt) == SQLITE_ROW else {
+            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+        func n(_ column: Int32) -> Int { Int(sqlite3_column_int64(stmt, column)) }
+        return SemanticCoverage(total: n(0), text: n(1), images: n(2), skippedText: n(3),
+            skippedImages: n(4), pendingImages: n(5), awaitingOCR: n(6),
+            historicalTotal: n(7), historicalText: n(8), historicalImages: n(9))
+    }
+
+    static func reconcile(_ db: OpaquePointer, base: SemanticCoverage, cutoff: Double) throws -> SemanticCoverage {
+        let before = try counts(db, from: "coverage_before", cutoff: cutoff)
+        let after = try counts(db, from: "coverage_current WHERE frameId IN (SELECT frameId FROM coverage_before)", cutoff: cutoff)
+        var result = base
+        for key in [\SemanticCoverage.total, \.text, \.images, \.skippedText, \.skippedImages, \.pendingImages, \.awaitingOCR] {
+            result[keyPath: key] += after[keyPath: key] - before[keyPath: key]
+        }
+        for key in [\SemanticCoverage.historicalTotal, \.historicalText, \.historicalImages] {
+            result[keyPath: key] = (base[keyPath: key] ?? 0) + (after[keyPath: key] ?? 0) - (before[keyPath: key] ?? 0)
+        }
+        result.pendingIndexVectors = 0
+        for (kind, total) in [(0, result.text), (1, result.images)] {
+            if let indexed = try EmbeddingQueries.singleInt64(db: db, sql:
+                "SELECT members FROM vec1_progress WHERE kind=\(kind) AND cursor>=0") {
+                result.pendingIndexVectors += max(0, total - Int(indexed))
+            }
+        }
+        try clear(db)
+        return result
     }
 }

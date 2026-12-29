@@ -4269,7 +4269,7 @@ public actor AppCoordinator {
         if let coverageSnapshot, Date().timeIntervalSince(coverageSnapshot.at) < 1 { return coverageSnapshot.value }
         if let coverageReadTask { return try await coverageReadTask.value }
         let revision = coverageRevision
-        let task = Task(priority: .utility) { try await self.services.database.semanticCoverage() }
+        let task = Task(priority: .utility) { try await self.services.database.liveSemanticCoverage() }
         coverageReadTask = task
         defer { if revision == coverageRevision { coverageReadTask = nil } }
         let value = try await task.value
@@ -4318,7 +4318,7 @@ public actor AppCoordinator {
         }
         let coverage: SemanticCoverage
         if detailed {
-            coverage = try await smarterSearchCoverage()
+            coverage = try await services.database.semanticCoverage()
         } else {
             // Budget both vectors for every frame, including pending OCR, hidden
             // frames and existing vectors. COUNT(*) avoids per-document joins.
@@ -4369,11 +4369,13 @@ public actor AppCoordinator {
     }
 
     /// Indexing progress, or `.off` before services are up.
-    public nonisolated func semanticSearchStatus() async -> SemanticIndexStatus {
+    public nonisolated func semanticSearchStatus(coverage: SemanticCoverage?) async -> SemanticIndexStatus {
         guard let indexer = await services.semanticIndexer else {
             return SemanticIndexStatus(state: .off, embeddedFrames: 0, indexedFrames: 0)
         }
-        let status = await indexer.status()
+        let status: SemanticIndexStatus
+        if let coverage { status = await indexer.status(coverage: coverage) }
+        else { status = await indexer.status() }
         await noteCoverageIndexState(status.state)
         return status
     }

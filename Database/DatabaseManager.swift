@@ -487,7 +487,76 @@ public actor DatabaseManager: DatabaseProtocol {
         Log.info("[DatabaseManager] Database initialized at: \(expandedPath)", category: .database)
     }
 
+    // The monitor needs current history counts. Storage estimates still use semanticCoverage()
+    // for their separate rolling 30-day window.
+    private var monitorSnapshot: (cutoff: Double, version: Int64, counts: SemanticCoverage)?
+    private var monitorSeed: Task<SemanticCoverage, Error>?
+    private var monitorGeneration = 0
+
+    public func liveSemanticCoverage() async throws -> SemanticCoverage {
+        if let monitorSeed { return try await monitorSeed.value }
+        let generation = monitorGeneration
+        let task = Task { try await self.readMonitorCoverage(generation: generation) }
+        monitorSeed = task
+        defer { if generation == monitorGeneration { monitorSeed = nil } }
+        return try await task.value
+    }
+
+    private func readMonitorCoverage(generation: Int) async throws -> SemanticCoverage {
+        guard monitorGeneration == generation else { throw CancellationError() }
+        guard let db = getConnection(), sqlite3_get_autocommit(db) != 0 else {
+            throw DatabaseError.connectionFailed(underlying: "Coverage requires a committed snapshot")
+        }
+        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let cutoff = ((defaults.object(forKey: SmarterSearchSettings.historyCutoffKey) as? Date)
+                      ?? Date.distantFuture).timeIntervalSince1970 * 1000
+        let version = try MonitorCoverage.version(db)
+        let base: SemanticCoverage
+        if let snapshot = monitorSnapshot, snapshot.cutoff == cutoff, snapshot.version == version,
+           try !MonitorCoverage.overflowed(db) {
+            base = snapshot.counts
+        } else {
+            monitorSnapshot = nil
+            try MonitorCoverage.install(db)
+            try MonitorCoverage.clear(db)
+            if inMemorySharedConnection != nil {
+                base = try MonitorCoverage.counts(db, from: "coverage_current", cutoff: cutoff)
+            } else {
+                // Pin a WAL snapshot before yielding the writer. Every subsequent
+                // change is captured in coverage_before, even during a long scan.
+                let reader = try SQLiteReadOnlyConnectionFactory.makeRetraceConnection(databasePath: databasePath)
+                do {
+                    try reader.beginTransaction()
+                    try reader.execute(sql: "SELECT count(*) FROM sqlite_master")
+                } catch {
+                    sqlite3_close_v2(reader.getConnection())
+                    throw error
+                }
+                let seed = Task.detached(priority: .utility) {
+                    guard let handle = reader.getConnection() else { throw DatabaseConnectionError.notConnected }
+                    defer { sqlite3_close_v2(handle) }
+                    return try MonitorCoverage.counts(handle, from: "(\(MonitorCoverage.rows))", cutoff: cutoff)
+                }
+                base = try await seed.value
+                guard generation == monitorGeneration, getConnection() == db,
+                      try MonitorCoverage.version(db) == version else {
+                    throw CancellationError()
+                }
+            }
+        }
+        guard try !MonitorCoverage.overflowed(db), sqlite3_get_autocommit(db) != 0 else {
+            monitorSnapshot = nil
+            throw CancellationError()
+        }
+        let counts = try MonitorCoverage.reconcile(db, base: base, cutoff: cutoff)
+        monitorSnapshot = (cutoff, version, counts)
+        return counts
+    }
+
     public func close() async throws {
+        monitorGeneration += 1
+        monitorSeed = nil
+        monitorSnapshot = nil
         guard let db = db else { return }
 
         await readConnectionPool.close()

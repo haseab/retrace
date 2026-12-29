@@ -23,7 +23,7 @@ protocol SemanticSearchSettingsBackend: AnyObject, Sendable {
         progress: @escaping @Sendable (Double) -> Void
     ) async throws
     /// Counts frames in the database: not something to call more often than needed.
-    func semanticSearchStatus() async -> SemanticIndexStatus
+    func semanticSearchStatus(coverage: SemanticCoverage?) async -> SemanticIndexStatus
     func prepareSmarterSearchReranker(progress: @escaping @Sendable (Double) -> Void) async throws
     func smarterSearchStorageEstimate() async throws -> SmarterSearchStorageEstimate
     func smarterSearchStorageDetails() async throws -> SmarterSearchStorageEstimate
@@ -210,6 +210,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
     }
 
     private var lastSampledRefreshGeneration: Int?
+    private var lastCoverageTick: ContinuousClock.Instant?
     private var lastMonitorRefresh: ContinuousClock.Instant?
     private var systemMonitorConsumers = 0
     private var refreshTask: Task<Void, Never>?
@@ -687,6 +688,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
             imageHistoryEstimate = "Estimating…"
             lastSampledRefreshGeneration = nil
             lastMonitorRefresh = nil
+            lastCoverageTick = nil
             completionHistory = []
             imageHistoryUnavailable = false
         }
@@ -697,7 +699,7 @@ final class SemanticSearchSettingsModel: ObservableObject {
         if systemMonitorConsumers == 0, visibleCards > 0 { restartPolling() }
     }
 
-    func refreshForSystemMonitor(now suppliedTime: ContinuousClock.Instant? = nil, date: Date = Date()) async {
+    func refreshMonitorActivity(now suppliedTime: ContinuousClock.Instant? = nil, date: Date = Date()) async {
         // Multiple monitor windows still produce one read/sample per shared interval.
         let now = suppliedTime ?? .now
         if let lastMonitorRefresh, now - lastMonitorRefresh < SystemMonitorViewModel.refreshInterval { return }
@@ -718,6 +720,12 @@ final class SemanticSearchSettingsModel: ObservableObject {
             guard !Task.isCancelled, systemMonitorConsumers > 0, lastMonitorRefresh == now else { return }
             imageHistoryUnavailable = true
         }
+    }
+
+    func refreshMonitorCoverage(now suppliedTime: ContinuousClock.Instant? = nil) async {
+        let now = suppliedTime ?? .now
+        if let lastCoverageTick, now - lastCoverageTick < SystemMonitorViewModel.refreshInterval { return }
+        lastCoverageTick = now
         await refresh()
         guard !Task.isCancelled, systemMonitorConsumers > 0,
               lastSampledRefreshGeneration != refreshGeneration, let coverage else { return }
@@ -813,8 +821,8 @@ final class SemanticSearchSettingsModel: ObservableObject {
         let imageReady = await backend.isSemanticModelDownloaded(.imageEncoder)
         let readsStatus = needsStatusRead
         settlingReads = max(0, settlingReads - 1)
-        let newStatus = readsStatus ? await backend.semanticSearchStatus() : nil
         let newCoverage = readsStatus ? try? await backend.smarterSearchCoverage() : nil
+        let newStatus = readsStatus ? await backend.semanticSearchStatus(coverage: newCoverage ?? coverage) : nil
         // A newer refresh has started since: its answer is the one to show
         guard generation == refreshGeneration else { return }
 
