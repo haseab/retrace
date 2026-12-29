@@ -731,6 +731,18 @@ final class SemanticSearchSettingsModelTests: XCTestCase {
 
     // MARK: - Removing the index
 
+    func testHiddenOnlyIndexCanStillBeRemoved() async {
+        let backend = StubBackend()
+        backend.retainedIndex = true
+        let model = SemanticSearchSettingsModel(backend: backend, defaults: isolatedDefaults)
+        await model.refresh()
+        XCTAssertTrue(model.hasIndex)
+        XCTAssertTrue(model.removeIndexConfirmation.contains("hidden"))
+        backend.retainedIndex = false
+        await model.refresh()
+        XCTAssertFalse(model.hasIndex)
+    }
+
     func testTheRemovalConfirmationSaysWhatGoesAndThatIndexingStartsOver() async {
         let backend = StubBackend(enabled: true, downloaded: [.text])
         backend.status = SemanticIndexStatus(
@@ -820,6 +832,8 @@ private final class StubBackend: SemanticSearchSettingsBackend, @unchecked Senda
         savedImages.filter { $0.key <= minute && $0.key > minute - 30 }
     }
     var coverageDelay: (@Sendable () async -> Void)?
+    var retainedIndex = false
+    func hasStoredSemanticIndex() async throws -> Bool { retainedIndex }
     var failCoverageRead = false
     var storageDetailReads = 0
     var failStorageDetails = false

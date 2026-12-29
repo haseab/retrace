@@ -507,7 +507,7 @@ public actor DatabaseManager: DatabaseProtocol {
         guard let db = getConnection(), sqlite3_get_autocommit(db) != 0 else {
             throw DatabaseError.connectionFailed(underlying: "Coverage requires a committed snapshot")
         }
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let cutoff = ((defaults.object(forKey: SmarterSearchSettings.historyCutoffKey) as? Date)
                       ?? Date.distantFuture).timeIntervalSince1970 * 1000
         let version = try MonitorCoverage.version(db)
@@ -535,7 +535,7 @@ public actor DatabaseManager: DatabaseProtocol {
                 let seed = Task.detached(priority: .utility) {
                     guard let handle = reader.getConnection() else { throw DatabaseConnectionError.notConnected }
                     defer { sqlite3_close_v2(handle) }
-                    return try MonitorCoverage.counts(handle, from: "(\(MonitorCoverage.rows))", cutoff: cutoff)
+                    return try MonitorCoverage.counts(handle, from: "(\(MonitorCoverage.rows))", cutoff: cutoff, seed: true)
                 }
                 base = try await seed.value
                 guard generation == monitorGeneration, getConnection() == db,

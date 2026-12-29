@@ -765,7 +765,7 @@ extension DatabaseManager: EmbeddingStoreProtocol {
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         sqlite3_bind_text(statement, 1, SemanticSearchSettings.modelIdentifier(for: .text), -1, transient)
         sqlite3_bind_text(statement, 2, SemanticSearchSettings.modelIdentifier(for: .image), -1, transient)
-        let defaults = UserDefaults(suiteName: "io.retrace.app") ?? .standard
+        let defaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
         let cutoff = (defaults.object(forKey: SmarterSearchSettings.historyCutoffKey) as? Date) ?? Date.distantFuture
         sqlite3_bind_double(statement, 3, cutoff.timeIntervalSince1970 * 1000)
         guard sqlite3_step(statement) == SQLITE_ROW else {
@@ -805,6 +805,11 @@ extension DatabaseManager: EmbeddingStoreProtocol {
         }
         return coverage
         }
+    }
+
+    public func hasStoredSemanticIndex() async throws -> Bool {
+        try EmbeddingQueries.singleInt64(db: embeddingConnection(),
+            sql: "SELECT EXISTS(SELECT 1 FROM frame_embedding)") == 1
     }
 
     public func frameEmbeddingCount(kind: EmbeddingKind, model: String) async throws -> Int {
@@ -849,16 +854,26 @@ enum MonitorCoverage {
         LEFT JOIN doc_segment d ON d.frameId=f.id AND d.docid=(
             SELECT MAX(docid) FROM doc_segment WHERE frameId=f.id)
         LEFT JOIN frame_embedding t ON t.frameId=f.id AND t.kind=0 AND t.docid=d.docid
-            AND t.model='\(SemanticSearchSettings.modelIdentifier(for: .text))'
+            AND t.model=(SELECT textModel FROM coverage_models)
         LEFT JOIN frame_embedding i ON i.frameId=f.id AND i.kind=1 AND i.docid=d.docid
-            AND i.model='\(SemanticSearchSettings.modelIdentifier(for: .image))'
+            AND i.model=(SELECT imageModel FROM coverage_models)
         WHERE COALESCE(f.rewritePurpose,'')!='deletion'
           AND NOT EXISTS (SELECT 1 FROM segment_tag st JOIN tag tag ON tag.id=st.tagId
                           WHERE st.segmentId=f.segmentId AND tag.name='hidden')
         """
 
+    private static func bindModels(_ statement: OpaquePointer?, startingAt index: Int32) throws {
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard sqlite3_bind_text(statement, index, SemanticSearchSettings.modelIdentifier(for: .text), -1, transient) == SQLITE_OK,
+              sqlite3_bind_text(statement, index + 1, SemanticSearchSettings.modelIdentifier(for: .image), -1, transient) == SQLITE_OK else {
+            throw DatabaseConnectionError.statementPreparationFailed(sql: "Coverage models", error: "Binding failed")
+        }
+    }
+
     static func install(_ db: OpaquePointer) throws {
         try EmbeddingQueries.exec(db: db, sql: """
+            CREATE TEMP TABLE IF NOT EXISTS coverage_models(textModel TEXT, imageModel TEXT);
+            DELETE FROM coverage_models;
             CREATE TEMP TABLE IF NOT EXISTS coverage_before(
                 frameId INTEGER PRIMARY KEY, stamp, document, txt, img, eligibleOCR);
             CREATE TEMP TABLE IF NOT EXISTS coverage_size(n INTEGER);
@@ -868,6 +883,16 @@ enum MonitorCoverage {
             END;
             CREATE TEMP VIEW IF NOT EXISTS coverage_current AS \(rows);
             """)
+        let insert = "INSERT INTO coverage_models VALUES(?1,?2)"
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, insert, -1, &statement, nil) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: insert, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+        try bindModels(statement, startingAt: 1)
+        guard sqlite3_step(statement) == SQLITE_DONE else {
+            throw DatabaseError.queryFailed(query: insert, underlying: String(cString: sqlite3_errmsg(db)))
+        }
         let sources = [
             ("frame", "id", "UPDATE OF createdAt,processingStatus,rewritePurpose,segmentId"),
             ("frame_embedding", "frameId", "UPDATE OF state,model,docid,kind,frameId"),
@@ -880,12 +905,17 @@ enum MonitorCoverage {
                 let operation = event.prefix(6)
                 let ids = references.map { "\($0).\(key)" }.joined(separator: ",")
                 let select: String
+                let visibility: String
                 switch table {
                 case "segment_tag":
+                    let tagIDs = references.map { "\($0).tagId" }.joined(separator: ",")
+                    visibility = "EXISTS(SELECT 1 FROM tag WHERE name='hidden' AND id IN (\(tagIDs)))"
                     select = "SELECT id FROM frame WHERE segmentId IN (\(ids))"
                 case "tag":
+                    visibility = references.map { "\($0).name='hidden'" }.joined(separator: " OR ")
                     select = "SELECT id FROM frame WHERE segmentId IN (SELECT segmentId FROM segment_tag WHERE tagId IN (\(ids)))"
                 default:
+                    visibility = "1"
                     select = references.map { "SELECT \($0).\(key) AS id" }.joined(separator: " UNION ")
                 }
                 // An auto-assigned frame ID is only known after insertion.
@@ -894,16 +924,19 @@ enum MonitorCoverage {
                 // LEFT JOIN onto the whole view can materialize the library.
                 let existing = insertingFrame ? "" : """
                     INSERT INTO coverage_before SELECT * FROM coverage_current
-                    WHERE frameId IN (\(select)) AND frameId NOT IN (SELECT frameId FROM coverage_before);
+                    WHERE frameId IN (\(select)) AND frameId NOT IN (SELECT frameId FROM coverage_before)
+                    LIMIT (SELECT 65536-n FROM coverage_size);
                     """
                 let capture = """
                     \(existing)
                     INSERT INTO coverage_before(frameId) SELECT id FROM (\(select))
-                    WHERE id IS NOT NULL AND id NOT IN (SELECT frameId FROM coverage_before);
+                    WHERE id IS NOT NULL AND id NOT IN (SELECT frameId FROM coverage_before)
+                    LIMIT (SELECT 65536-n FROM coverage_size);
                     """
                 try EmbeddingQueries.exec(db: db, sql: """
                     CREATE TEMP TRIGGER IF NOT EXISTS coverage_\(table)_\(operation)
-                    \(insertingFrame ? "AFTER" : "BEFORE") \(event) ON main.\(table) WHEN (SELECT n FROM coverage_size)<65536 BEGIN
+                    \(insertingFrame ? "AFTER" : "BEFORE") \(event) ON main.\(table)
+                    WHEN (SELECT n FROM coverage_size)<65536 AND (\(visibility)) BEGIN
                         \(capture)
                     END;
                     """)
@@ -911,8 +944,10 @@ enum MonitorCoverage {
         }
     }
 
-    static func counts(_ db: OpaquePointer, from source: String, cutoff: Double) throws -> SemanticCoverage {
+    static func counts(_ db: OpaquePointer, from source: String, cutoff: Double, seed: Bool = false) throws -> SemanticCoverage {
+        let models = seed ? "WITH coverage_models(textModel,imageModel) AS (VALUES(?2,?3))" : ""
         let sql = """
+            \(models)
             SELECT COUNT(document),SUM(txt=0),SUM(img=0),SUM(txt=1),SUM(img=1),SUM(img=2),
                    SUM(document IS NULL AND eligibleOCR),SUM(document IS NOT NULL AND stamp<=?1),
                    SUM(txt=0 AND stamp<=?1),SUM(img=0 AND stamp<=?1)
@@ -921,7 +956,11 @@ enum MonitorCoverage {
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
-              sqlite3_bind_double(stmt, 1, cutoff) == SQLITE_OK, sqlite3_step(stmt) == SQLITE_ROW else {
+              sqlite3_bind_double(stmt, 1, cutoff) == SQLITE_OK else {
+            throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
+        }
+        if seed { try bindModels(stmt, startingAt: 2) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
             throw DatabaseError.queryFailed(query: sql, underlying: String(cString: sqlite3_errmsg(db)))
         }
         func n(_ column: Int32) -> Int { Int(sqlite3_column_int64(stmt, column)) }

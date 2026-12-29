@@ -4368,6 +4368,10 @@ public actor AppCoordinator {
         Task { try? await self.recordMetricEvent(metricType: .smarterSearchPreparation, metadata: action) }
     }
 
+    public nonisolated func hasStoredSemanticIndex() async throws -> Bool {
+        try await services.database.hasStoredSemanticIndex()
+    }
+
     /// Indexing progress, or `.off` before services are up.
     public nonisolated func semanticSearchStatus(coverage: SemanticCoverage?) async -> SemanticIndexStatus {
         guard let indexer = await services.semanticIndexer else {
