@@ -5826,6 +5826,7 @@ struct Vec1Writer {
 /* Virtual table object */
 struct Vec1Tab {
   sqlite3_vtab base;
+  int bExternal;                  /* Retrace: %_source supplies full vectors */
   sqlite3 *db;                    /* Database handle */
   char *zDb;                      /* Database containing vtab */
   char *zName;                    /* Name of vtab */
@@ -6049,7 +6050,8 @@ static int vec1GetSql(Vec1Tab *pTab, int eSql, sqlite3_stmt **ppStmt){
   const char *azSql[] = {
 #define VEC1_SQL_INSERT_BASE   0
     "INSERT INTO %Q.'%q_base' VALUES(?, ?%s)",
-    "SELECT * FROM %Q.'%q_base' ORDER BY 1",
+    pTab->bExternal ? "SELECT * FROM %Q.'%q_source' ORDER BY 1"
+                    : "SELECT * FROM %Q.'%q_base' ORDER BY 1",
     "INSERT INTO %Q.'%q_idx'(id, bucket, first, last, val)VALUES(?,?,?,?,?)",
 
     "SELECT val, bucket, rowid FROM %Q.'%q_idx'",
@@ -6062,7 +6064,8 @@ static int vec1GetSql(Vec1Tab *pTab, int eSql, sqlite3_stmt **ppStmt){
     "SELECT id, val FROM %Q.'%q_config'",
 
 #define VEC1_SQL_LOOKUP_BASE   8
-    "SELECT * FROM %Q.'%q_base' WHERE id=?",
+    pTab->bExternal ? "SELECT * FROM %Q.'%q_source' WHERE id=?"
+                    : "SELECT * FROM %Q.'%q_base' WHERE id=?",
 
 #define VEC1_SQL_EDIT_IDX      9
     "SELECT id, min( length(val) ) FROM %Q.'%q_idx' WHERE bucket=?",
@@ -6350,6 +6353,7 @@ static int vec1CreateConnect(
   }
   memset(pTab, 0, sizeof(*pTab));
   pTab->zDb = vec1Strdup(&rc, argv[1]);
+  pTab->bExternal = sqlite3_stricmp(argv[0], "retrace_vec2")==0;
   pTab->zName = vec1Strdup(&rc, argv[2]);
   pTab->zTrainTbl = vec1MPrintf(&rc, "%s_model", argv[2]);
   pTab->zIdxTbl = vec1MPrintf(&rc, "%s_idx", argv[2]);
@@ -9294,10 +9298,10 @@ static int vec1QueryToSql(Vec1Csr *pCsr){
     }
 
     rc = vec1PrepareSql(pTab, &pCsr->pStmt,
-        "SELECT *, %s(?%d, vector) AS d FROM %Q.'%q_base'%s%s "
+        "SELECT *, %s(?%d, vector) AS d FROM %Q.'%q_%s'%s%s "
         "ORDER BY d LIMIT %lld",
         zDistance, iNextVar,
-        pTab->zDb, pTab->zName, 
+        pTab->zDb, pTab->zName, pTab->bExternal ? "source" : "base",
         zWhere ? " WHERE " : "", zWhere,
         (pQuery->bStreaming ? (i64)-1 : pQuery->K)
     );
@@ -11194,7 +11198,7 @@ static int vec1QuantizeJobFinish(void *pCtx, int rcin){
       aStore = (const u8*)&p->aVec[ii * nElem];
     }
     rc = vec1WriterQuantized(p->pWriter, p->aRowid[ii], iBucket, aStore);
-    if( bBucketBase && rc==SQLITE_OK ){
+    if( (bBucketBase || p->pWriter->pTab->bExternal) && rc==SQLITE_OK ){
       rc = vec1UpdateBase(p->pWriter->pTab, p->aRowid[ii], iBucket);
     }
     if( rc==SQLITE_OK ){
@@ -11553,13 +11557,14 @@ static int vec1FilterMethod(
   if( idxNum==0 || idxNum==1 ){
     /* Full-table scan. */
     rc = vec1PrepareSql(pTab, &pCsr->pStmt,
-        "SELECT * FROM %Q.'%q_base'", pTab->zDb, pTab->zName
+        "SELECT * FROM %Q.'%q_%s'",
+        pTab->zDb, pTab->zName, pTab->bExternal ? "source" : "base"
     );
   }else if( idxNum==2 || idxNum==3 ){
     /* Lookup by rowid */
     rc = vec1PrepareSql(pTab, &pCsr->pStmt,
-        "SELECT * FROM %Q.'%q_base' WHERE rowid=?", 
-        pTab->zDb, pTab->zName
+        "SELECT * FROM %Q.'%q_%s' WHERE id=?",
+        pTab->zDb, pTab->zName, pTab->bExternal ? "source" : "base"
     );
     if( rc==SQLITE_OK ){
       sqlite3_bind_value(pCsr->pStmt, 1, argv[0]);
@@ -11595,8 +11600,8 @@ static int vec1FilterMethod(
         assert( pCsr->bSqlNNQuery );
       }else{
         rc = vec1PrepareSql(pTab, &pCsr->pStmt,
-            "SELECT * FROM %Q.'%q_base' WHERE id=?", 
-            pTab->zDb, pTab->zName
+            "SELECT * FROM %Q.'%q_%s' WHERE id=?",
+            pTab->zDb, pTab->zName, pTab->bExternal ? "source" : "base"
         );
         if( rc==SQLITE_OK ){
           rc = vec1DoKANNQuery(pCsr);
@@ -11859,7 +11864,7 @@ static int vec1DeleteByRowid(Vec1Tab *pTab, i64 iRowid){
       int iBucket = 0;
       Vec1RowidLocation loc;
 
-      if( pTab->mod.hdr.nCodebook==0 ){
+      if( pTab->bExternal || pTab->mod.hdr.nCodebook==0 ){
         iBucket = sqlite3_column_int(pDelete, 0);
         rc = vec1FindByRowid(pTab, iBucket, 1, iRowid, &loc);
       }else{
@@ -12055,7 +12060,7 @@ static int vec1UpdateMethod(
         if( rc==SQLITE_OK ){
           int ii;
           sqlite3_bind_value(pInsert, 1, argv[1]);
-          if( vec1ModelIsFlat(&pTab->mod) ){
+          if( pTab->bExternal || vec1ModelIsFlat(&pTab->mod) ){
             sqlite3_bind_int(pInsert, 2, iBucket);
           }else{
             sqlite3_bind_blob(pInsert, 2, aVec, nVec, SQLITE_STATIC);
@@ -13185,6 +13190,13 @@ static int initExtension(
     rc = sqlite3_create_module_v2(db, "vec1", &vec1Module, pList, vec1ListFree);
   }
 
+  /* Retrace keeps PQ codes and bucket ids here. Its source view expands
+  ** canonical Float16 rows on demand. Legacy vec1 is unchanged. */
+  if( rc==SQLITE_OK ){
+    pList->nRef++;
+    rc = sqlite3_create_module_v2(db, "retrace_vec2", &vec1Module, pList, vec1ListFree);
+  }
+
   /* Create the other vtab module - vec1cat */
   if( rc==SQLITE_OK ){
     pList->nRef++;
@@ -13213,6 +13225,7 @@ static int initExtension(
   /* If an error occurred, unregister everything */
   if( rc!=SQLITE_OK ){
     sqlite3_create_module(db, "vec1", 0, 0);
+    sqlite3_create_module(db, "retrace_vec2", 0, 0);
     sqlite3_create_module(db, "vec1cat", 0, 0);
 
     for(ii=0; ii<size_of_array(aFunc); ii++){
