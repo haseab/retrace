@@ -103,6 +103,39 @@ final class WindowLookupReuseTests: XCTestCase {
                        try BGRAImageUtilities.makeData(from: image))
     }
 
+    func testBackgroundRedactionKeepsOnlySafePrimaryMetadata() async throws {
+        let image = try makeImage()
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        let foreground = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width - 1, height: bounds.height)
+        let result = await CGWindowListCapture().captureWithFiltering(
+            displayID: CGMainDisplayID(), excludedWindowIDs: [99], includedWindowIDs: [10], forceMasking: true,
+            copyOnScreenWindows: { [self.window(10, bounds: foreground), self.window(99, bounds: bounds)] },
+            captureDisplay: { _ in image }
+        )
+        let masked = try XCTUnwrap(result)
+        XCTAssertEqual(masked.visibleExcludedWindowIDs, [99])
+        let primary = CGWindowListCapture.VisibleWindowContext(
+            windowID: 10, ownerPID: nil, appBundleID: "org.example.browser", appName: "Browser",
+            windowName: "Planning", browserURL: "https://example.org", windowLayer: 0, windowBounds: foreground)
+        let summary = CGWindowListCapture.RedactionSummary(
+            reason: "Excluded", appBundleID: "org.example.private", appName: "Private")
+        let safe = CGWindowListCapture.frameMetadata(primary: primary,
+            excludedWindowIDs: masked.visibleExcludedWindowIDs, redaction: summary)
+        XCTAssertEqual(safe.appBundleID, primary.appBundleID)
+        XCTAssertEqual(safe.windowName, primary.windowName)
+        XCTAssertEqual(safe.browserURL, primary.browserURL)
+        XCTAssertEqual(safe.redactionReason, summary.reason)
+        let protected = CGWindowListCapture.frameMetadata(primary: primary,
+            excludedWindowIDs: [10, 99], redaction: summary)
+        XCTAssertNil(protected.windowName)
+        XCTAssertNil(protected.browserURL)
+        let unknown = CGWindowListCapture.frameMetadata(primary: nil,
+            excludedWindowIDs: [99], redaction: summary)
+        XCTAssertEqual(unknown.appBundleID, summary.appBundleID)
+        XCTAssertNil(unknown.windowName)
+        XCTAssertNil(unknown.browserURL)
+    }
+
     func testPartiallyCoveredExcludedWindowMasksOnlyExposedPixels() async throws {
         let image = try makeImage()
         let bounds = CGDisplayBounds(CGMainDisplayID())

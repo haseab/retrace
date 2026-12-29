@@ -6358,6 +6358,7 @@ public actor AppCoordinator {
         frameMetadata: FrameMetadata
     ) {
         guard Self.isInPageURLCollectionEnabled(),
+              frameMetadata.redactionReason == nil || frameMetadata.browserURL != nil,
               let bundleID = frameMetadata.appBundleID,
               Self.isInPageURLCaptureSupported(bundleID: bundleID) else {
             return
@@ -6484,10 +6485,21 @@ public actor AppCoordinator {
         return hostBrowserBundleID != bundleID
     }
 
+    static func inPageURLTargetsRunning(bundleID: String, isRunning: (String) -> Bool) -> Bool {
+        guard isRunning(bundleID) else { return false }
+        guard let host = inPageURLHostBrowserBundleID(for: bundleID), host != bundleID else { return true }
+        return isRunning(host)
+    }
+
     private static func capturePendingInPageURLMetadataJSON(
         bundleID: String,
         preferredURL: String?
     ) async throws -> String? {
+        // Check after the capture queue drains, then recheck each target in
+        // osascript in case it exits while the script starts or queries the shim.
+        guard inPageURLTargetsRunning(bundleID: bundleID, isRunning: { id in
+            NSRunningApplication.runningApplications(withBundleIdentifier: id).contains { !$0.isTerminated }
+        }) else { return nil }
         let scriptLines = try inPageURLCaptureScriptLines(
             bundleID: bundleID,
             preferredURL: preferredURL
@@ -6590,7 +6602,11 @@ public actor AppCoordinator {
         }
     }
 
-    private static func inPageURLCaptureScriptLines(
+    private static func skipStoppedBrowser(_ bundleID: String) -> String {
+        "if not (application id \"\(bundleID)\" is running) then return \"__NO_WINDOWS__\""
+    }
+
+    static func inPageURLCaptureScriptLines(
         bundleID: String,
         preferredURL: String?
     ) throws -> [String] {
@@ -6600,6 +6616,7 @@ public actor AppCoordinator {
         if bundleID == "com.apple.Safari" {
             return [
                 "set __retraceNeedle to \"\(preferredNeedle)\"",
+                skipStoppedBrowser(bundleID),
                 "tell application id \"com.apple.Safari\"",
                 "if (count of windows) = 0 then return \"__NO_WINDOWS__\"",
                 "set t to missing value",
@@ -6644,6 +6661,7 @@ public actor AppCoordinator {
             // intermediate tab variables; resolve through tab id within front window.
             return [
                 "set __retraceNeedle to \"\(preferredNeedle)\"",
+                skipStoppedBrowser(bundleID),
                 "tell application id \"\(bundleID)\"",
                 "if (count of windows) = 0 then return \"__NO_WINDOWS__\"",
                 "set targetTabID to id of active tab of front window",
@@ -6679,6 +6697,7 @@ public actor AppCoordinator {
     ) -> [String] {
         [
             "set __retraceNeedle to \"\(preferredNeedle)\"",
+            skipStoppedBrowser(bundleID),
             "tell application id \"\(bundleID)\"",
             "if (count of windows) = 0 then return \"__NO_WINDOWS__\"",
             "set t to active tab of front window",
@@ -6721,12 +6740,14 @@ public actor AppCoordinator {
         [
             "set __retraceNeedle to \"\(preferredNeedle)\"",
             "set __retraceWindowTitle to \"\"",
+            skipStoppedBrowser(appShimBundleID),
             "tell application id \"\(appShimBundleID)\"",
             "if (count of windows) = 0 then return \"__NO_WINDOWS__\"",
             "try",
             "set __retraceWindowTitle to name of front window",
             "end try",
             "end tell",
+            skipStoppedBrowser(hostBrowserBundleID),
             "tell application id \"\(hostBrowserBundleID)\"",
             "if (count of windows) = 0 then return \"__NO_WINDOWS__\"",
             "set targetWindowIndex to -1",

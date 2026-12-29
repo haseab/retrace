@@ -962,12 +962,29 @@ final class CaptureTriggerSchedulingTests: XCTestCase {
         XCTAssertEqual(frame.metadata.windowName, "Example document")
     }
 
-    private func captureWithMetadataFallback(capturedBundleID: String?, lookupBundleID: String) async throws -> CapturedFrame {
+    func testMetadataEnrichmentPreservesOnlyCapturedDetailsOnMaskedFrames() async throws {
+        let bundle = "org.example.browser"
+        let mixed = try await captureWithMetadataFallback(capturedBundleID: bundle, lookupBundleID: bundle,
+            windowName: "Planning", browserURL: "https://example.org", redactionReason: "Excluded")
+        XCTAssertEqual(mixed.metadata.windowName, "Planning")
+        XCTAssertEqual(mixed.metadata.browserURL, "https://example.org")
+        XCTAssertEqual(mixed.metadata.redactionReason, "Excluded")
+        let masked = try await captureWithMetadataFallback(capturedBundleID: bundle, lookupBundleID: bundle,
+            redactionReason: "Excluded")
+        XCTAssertNil(masked.metadata.windowName)
+        XCTAssertNil(masked.metadata.browserURL)
+    }
+
+    private func captureWithMetadataFallback(
+        capturedBundleID: String?, lookupBundleID: String, windowName: String? = nil,
+        browserURL: String? = nil, redactionReason: String? = nil
+    ) async throws -> CapturedFrame {
         let mouse = FakeMouseClickMonitor(startResult: true)
         let collector = FrameCollector()
         let manager = makeManager(
             backend: FakeScreenCaptureBackend(frames: [makeFrame(displayID: 1, pixelValue: 20,
-                                                                appBundleID: capturedBundleID)]),
+                                                                appBundleID: capturedBundleID, windowName: windowName,
+                                                                browserURL: browserURL, redactionReason: redactionReason)]),
             displayMonitor: FakeDisplayMonitor(activeDisplayID: 1, hasPermission: true),
             displaySwitchMonitor: FakeDisplaySwitchMonitor(), mouseClickMonitor: mouse,
             appInfoProvider: FakeAppInfoProvider(metadata: FrameMetadata(
@@ -1043,6 +1060,8 @@ final class CaptureTriggerSchedulingTests: XCTestCase {
         appBundleID: String? = nil,
         appName: String? = nil,
         windowName: String? = nil,
+        browserURL: String? = nil,
+        redactionReason: String? = nil,
         timestamp: Date = Date()
     ) -> CapturedFrame {
         let width = 4
@@ -1059,6 +1078,8 @@ final class CaptureTriggerSchedulingTests: XCTestCase {
                 appBundleID: appBundleID,
                 appName: appName,
                 windowName: windowName,
+                browserURL: browserURL,
+                redactionReason: redactionReason,
                 displayID: displayID
             )
         )
