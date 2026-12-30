@@ -122,6 +122,7 @@ private struct CommentContextPreviewShell<ExpandedContent: View, CollapsedConten
 }
 
 struct CommentContextPreviewCard<TagsContent: View, FooterContent: View>: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let title: String
     let subtitle: String?
     let timestamp: Date
@@ -208,7 +209,7 @@ struct CommentContextPreviewCard<TagsContent: View, FooterContent: View>: View {
     private var expandedContent: some View {
         HStack(alignment: .top, spacing: CommentContextPreviewStyle.sectionSpacing) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Context Preview")
+                Text(L10n(.uiContextPreview))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.retracePrimary.opacity(0.96))
                     .lineLimit(2)
@@ -240,7 +241,7 @@ struct CommentContextPreviewCard<TagsContent: View, FooterContent: View>: View {
     private var collapsedContent: some View {
         HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Context Preview")
+                Text(L10n(.uiContextPreview))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.retracePrimary.opacity(0.96))
                     .lineLimit(1)
@@ -404,6 +405,7 @@ struct CommentContextPreviewCard<TagsContent: View, FooterContent: View>: View {
 }
 
 struct CommentContextPreviewLoadingCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let title: String
     let detail: String
     let isCollapsed: Bool
@@ -476,7 +478,7 @@ struct CommentContextPreviewLoadingCard: View {
                     VStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Loading preview")
+                        Text(L10n(.uiLoadingPreview))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundColor(.retraceSecondary.opacity(0.88))
                     }
@@ -488,7 +490,7 @@ struct CommentContextPreviewLoadingCard: View {
     private var collapsedContent: some View {
         HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Context Preview")
+                Text(L10n(.uiContextPreview))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.retracePrimary.opacity(0.96))
                     .lineLimit(1)

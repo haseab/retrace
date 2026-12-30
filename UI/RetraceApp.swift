@@ -299,6 +299,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     nonisolated private static let watchdogWakeGracePeriodSeconds: TimeInterval = 60
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Task { @MainActor in await LanguageSettings.shared.refresh() }
         // Check if another instance is already running. Relaunches still need to
         // reacquire the lock during handoff, but fresh launches should decide immediately.
         let isRelaunch = UserDefaults.standard.bool(forKey: "isRelaunching")

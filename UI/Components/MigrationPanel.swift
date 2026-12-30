@@ -22,6 +22,7 @@ public struct MigrationSource: Identifiable {
 
 /// Migration panel for importing data from other apps
 public struct MigrationPanel: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     // MARK: - Properties
 
@@ -42,18 +43,18 @@ public struct MigrationPanel: View {
             // Header
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Import from Third-Party Apps")
+                    Text(L10n(.uiImportFromThirdPartyApps))
                         .font(.retraceTitle3)
                         .foregroundColor(.retracePrimary)
 
-                    Text("Import your screen history from other apps")
+                    Text(L10n(.uiImportYourScreenHistoryFromOtherApps))
                         .font(.retraceBody)
                         .foregroundColor(.retraceSecondary)
                 }
 
                 Spacer()
 
-                Button("Scan for Data") {
+                Button(L10n(.uiScanForData)) {
                     onScanSources()
                 }
                 .buttonStyle(RetraceSecondaryButtonStyle())
@@ -63,7 +64,7 @@ public struct MigrationPanel: View {
 
             // Available sources
             VStack(alignment: .leading, spacing: .spacingM) {
-                Text("Available Sources")
+                Text(L10n(.uiAvailableSources))
                     .font(.retraceHeadline)
                     .foregroundColor(.retracePrimary)
 
@@ -104,7 +105,7 @@ public struct MigrationPanel: View {
                         .font(.retraceCaption)
                         .foregroundColor(.retraceSecondary)
                 } else {
-                    Text("Not installed")
+                    Text(L10n(.uiNotInstalled))
                         .font(.retraceCaption)
                         .foregroundColor(.retraceSecondary)
                 }
@@ -183,12 +184,12 @@ public struct MigrationPanel: View {
 
             // Actions
             HStack(spacing: .spacingM) {
-                Button("Pause Import") {
+                Button(L10n(.uiPauseImport)) {
                     onPauseImport()
                 }
                 .buttonStyle(RetraceSecondaryButtonStyle())
 
-                Button("Cancel") {
+                Button(L10n(.uiCancel)) {
                     onCancelImport()
                 }
                 .buttonStyle(RetraceDangerButtonStyle())

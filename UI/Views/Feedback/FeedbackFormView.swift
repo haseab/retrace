@@ -4,6 +4,7 @@ import Dispatch
 // MARK: - Feedback Form View
 
 public struct FeedbackFormView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     // MARK: - Properties
 
@@ -585,11 +586,11 @@ public struct FeedbackFormView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Share Feedback")
+                    Text(L10n(.uiShareFeedback))
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(.retracePrimary)
 
-                    Text("Help us improve Retrace")
+                    Text(L10n(.uiHelpUsImproveRetrace))
                         .font(.system(size: 11))
                         .foregroundColor(.retraceSecondary)
                 }
@@ -613,7 +614,7 @@ public struct FeedbackFormView: View {
 
     private var feedbackTypeSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Type")
+            Text(L10n(.uiType))
                 .font(.retraceCaptionBold)
                 .foregroundColor(.retracePrimary)
 
@@ -654,7 +655,7 @@ public struct FeedbackFormView: View {
 
     private var emailSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Email")
+            Text(L10n(.uiEmail))
                 .font(.retraceCaptionBold)
                 .foregroundColor(.retracePrimary)
 
@@ -680,7 +681,7 @@ public struct FeedbackFormView: View {
                 )
 
             if viewModel.showEmailError {
-                Text("Please enter a valid email address")
+                Text(L10n(.uiPleaseEnterAValidEmailAddress))
                     .font(.system(size: 10))
                     .foregroundColor(.retraceDanger)
             }
@@ -691,7 +692,7 @@ public struct FeedbackFormView: View {
 
     private var descriptionSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Description")
+            Text(L10n(.uiDescription))
                 .font(.retraceCaptionBold)
                 .foregroundColor(.retracePrimary)
 
@@ -738,7 +739,7 @@ public struct FeedbackFormView: View {
                     Image(systemName: "doc.text.magnifyingglass")
                         .font(.retraceCaption2Medium)
                         .foregroundColor(.retraceSecondary)
-                    Text("What's Included")
+                    Text(L10n(.uiWhatSIncluded))
                         .font(.retraceCaptionBold)
                         .foregroundColor(.retracePrimary)
                 }
@@ -790,7 +791,7 @@ public struct FeedbackFormView: View {
             }
 
             if viewModel.includesLogsInDiagnostics {
-                Text("Bug reports include recent logs plus a hierarchical Retrace memory summary from the system monitor sampler.")
+                Text(L10n(.uiBugReportsIncludeRecentLogsPlusA))
                     .font(.system(size: 10))
                     .foregroundColor(.retraceSecondary.opacity(0.72))
             } else if viewModel.hasSelectedDiagnosticSections {
@@ -798,7 +799,7 @@ public struct FeedbackFormView: View {
                     .font(.system(size: 10))
                     .foregroundColor(.retraceSecondary.opacity(0.72))
             } else {
-                Text("Feature requests and questions send only your written message and any screenshot by default. Expand details to opt in to diagnostics.")
+                Text(L10n(.uiFeatureRequestsAndQuestionsSendOnlyYour))
                     .font(.system(size: 10))
                     .foregroundColor(.retraceSecondary.opacity(0.72))
             }
@@ -810,7 +811,7 @@ public struct FeedbackFormView: View {
 
                 if viewModel.diagnostics != nil {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Uncheck any section you don't want included with this report.")
+                        Text(L10n(.uiUncheckAnySectionYouDonTWant))
                             .font(.system(size: 10))
                             .foregroundColor(.retraceSecondary.opacity(0.72))
 
@@ -839,7 +840,7 @@ public struct FeedbackFormView: View {
                         }
 
                         if !viewModel.hasSelectedDiagnosticSections {
-                            Text("No diagnostics will be attached beyond your written description and any screenshot you add.")
+                            Text(L10n(.uiNoDiagnosticsWillBeAttachedBeyondYour))
                                 .font(.retraceCaption2)
                                 .foregroundColor(.retraceSecondary.opacity(0.58))
                         }
@@ -847,7 +848,7 @@ public struct FeedbackFormView: View {
                 } else {
                     HStack {
                         SpinnerView(size: 16, lineWidth: 2)
-                        Text("Loading diagnostics...")
+                        Text(L10n(.uiLoadingDiagnostics))
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary)
                     }
@@ -989,7 +990,7 @@ public struct FeedbackFormView: View {
                         )
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Image attached")
+                        Text(L10n(.uiImageAttached))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundColor(.retracePrimary)
                         if let data = viewModel.attachedImageData {
@@ -1025,11 +1026,11 @@ public struct FeedbackFormView: View {
                         Image(systemName: "photo.badge.plus")
                             .font(.system(size: 12))
                             .foregroundColor(.retraceSecondary)
-                        Text("Attach image")
+                        Text(L10n(.uiAttachImage))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundColor(.retraceSecondary)
                         Spacer()
-                        Text("Drop or click")
+                        Text(L10n(.uiDropOrClick))
                             .font(.system(size: 10))
                             .foregroundColor(.retraceSecondary.opacity(0.6))
                     }
@@ -1118,7 +1119,7 @@ public struct FeedbackFormView: View {
     private var actionButtons: some View {
         HStack(spacing: 12) {
             Button(action: { dismiss() }) {
-                Text("Cancel")
+                Text(L10n(.uiCancel))
                     .font(.retraceCalloutMedium)
                     .foregroundColor(.retraceSecondary)
                     .frame(maxWidth: .infinity)
@@ -1137,7 +1138,7 @@ public struct FeedbackFormView: View {
                 keyboardFocusTarget = .submit
                 Task { await viewModel.submit() }
             }) {
-                Text("Send Feedback")
+                Text(L10n(.uiSendFeedback))
                     .font(.retraceCalloutBold)
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity)
@@ -1170,7 +1171,7 @@ public struct FeedbackFormView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
 
             VStack(alignment: .leading, spacing: 3) {
-                Text("Need to send it manually?")
+                Text(L10n(.uiNeedToSendItManually))
                     .font(.retraceCaptionBold)
                     .foregroundColor(.retracePrimary)
 
@@ -1229,7 +1230,7 @@ public struct FeedbackFormView: View {
             submissionProgressOrb
 
             VStack(spacing: 8) {
-                Text("Sending feedback")
+                Text(L10n(.uiSendingFeedback))
                     .font(.retraceMediumNumber)
                     .foregroundColor(.retracePrimary)
                     .multilineTextAlignment(.center)
@@ -1249,7 +1250,7 @@ public struct FeedbackFormView: View {
 
             Spacer()
 
-            Text("Please keep this window open while we finish the upload.")
+            Text(L10n(.uiPleaseKeepThisWindowOpenWhileWe))
                 .font(.retraceCaptionMedium)
                 .foregroundColor(.retraceSecondary.opacity(0.78))
         }
@@ -1309,7 +1310,7 @@ public struct FeedbackFormView: View {
             }
 
             Button(action: { viewModel.clearSubmissionFailure() }) {
-                Text("Back")
+                Text(L10n(.uiBack))
                     .font(.retraceCalloutMedium)
                     .foregroundColor(.retraceSecondary)
                     .frame(maxWidth: 220)
@@ -1418,7 +1419,7 @@ public struct FeedbackFormView: View {
 
             // Close button
             Button(action: { dismiss() }) {
-                Text("Done")
+                Text(L10n(.uiDone))
                     .font(.retraceCalloutBold)
                     .foregroundColor(.white)
                     .frame(maxWidth: 200)

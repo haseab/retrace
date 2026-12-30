@@ -5,6 +5,7 @@ import Processing
 
 /// System monitor view showing background task status
 public struct SystemMonitorView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @StateObject private var viewModel: SystemMonitorViewModel
     @StateObject private var smarterSearchModel: SemanticSearchSettingsModel
     private let coordinator: AppCoordinator
@@ -153,7 +154,7 @@ public struct SystemMonitorView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 12, weight: .semibold))
-                    Text("Dashboard")
+                    Text(L10n(.uiDashboard))
                         .font(.retraceCaptionMedium)
                 }
                 .foregroundColor(.retraceSecondary)
@@ -180,7 +181,7 @@ public struct SystemMonitorView: View {
                     .font(.retraceTitle3)
                     .foregroundColor(.white)
 
-                Text("System Monitor")
+                Text(L10n(.uiSystemMonitor))
                     .font(.retraceTitle3)
                     .foregroundColor(.retracePrimary)
             }
@@ -201,7 +202,7 @@ public struct SystemMonitorView: View {
                                 .opacity(viewModel.pulseOpacity)
                         )
 
-                    Text("Live")
+                    Text(L10n(.uiLive))
                         .font(.retraceCaption2Medium)
                         .foregroundColor(.retraceSecondary)
                 }
@@ -227,7 +228,7 @@ public struct SystemMonitorView: View {
                 .buttonStyle(.plain)
                 .contentShape(Rectangle())
                 .keyboardShortcut("h", modifiers: [.command, .shift])
-                .help("Help")
+                .help(L10n(.uiHelp))
                 .scaleEffect(isHoveringHelp ? 1.03 : 1.0)
                 .animation(.easeOut(duration: 0.12), value: isHoveringHelp)
                 .onHover { hovering in
@@ -265,7 +266,7 @@ public struct SystemMonitorView: View {
                 }
                 .buttonStyle(.plain)
                 .contentShape(Rectangle())
-                .help("Settings")
+                .help(L10n(.uiSettings))
                 .onHover { hovering in
                     isHoveringSettings = hovering
                     if hovering {
@@ -293,10 +294,10 @@ public struct SystemMonitorView: View {
                     Image(systemName: "bolt.slash.fill")
                         .font(.retraceCaption)
                         .foregroundColor(.orange)
-                    Text("Processing paused by power settings — adjust them in ")
+                    Text(L10n(.uiProcessingPausedByPowerSettingsAdjustThem))
                         .font(.retraceCaption2)
                         .foregroundColor(.retraceSecondary)
-                    + Text("Settings")
+                    + Text(L10n(.uiSettings))
                         .font(.retraceCaption2)
                         .foregroundColor(.retraceAccent)
                     Spacer()
@@ -328,10 +329,10 @@ public struct SystemMonitorView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("OCR is paused")
+                        Text(L10n(.uiOCRIsPaused))
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(.white.opacity(0.95))
-                        Text("New frames are still captured, but text won’t be searchable until OCR resumes.")
+                        Text(L10n(.uiNewFramesAreStillCapturedButText))
                             .font(.retraceCaption2)
                             .foregroundColor(.white.opacity(0.78))
                     }
@@ -339,7 +340,7 @@ public struct SystemMonitorView: View {
                     Spacer()
 
                     HStack(spacing: 4) {
-                        Text("Open Power Settings")
+                        Text(L10n(.uiOpenPowerSettings))
                         Image(systemName: "arrow.up.right")
                             .font(.system(size: 9, weight: .semibold))
                     }
@@ -399,10 +400,10 @@ public struct SystemMonitorView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Large OCR Backlog Detected")
+                        Text(L10n(.uiLargeOCRBacklogDetected))
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(.white.opacity(0.96))
-                        Text("\(viewModel.ocrQueueDepth) frames queued. Go to System Settings to increase your OCR Priority.")
+                        Text(L10n(.ui0FramesQueuedGoToSystemSettings, "\(viewModel.ocrQueueDepth)"))
                             .font(.retraceCaption2)
                             .foregroundColor(.white.opacity(0.82))
                     }
@@ -410,7 +411,7 @@ public struct SystemMonitorView: View {
                     Spacer()
 
                     HStack(spacing: 4) {
-                        Text("Go to System Settings")
+                        Text(L10n(.uiGoToSystemSettings))
                         Image(systemName: "arrow.up.right")
                             .font(.system(size: 9, weight: .semibold))
                     }
@@ -478,7 +479,7 @@ public struct SystemMonitorView: View {
     private var ocrMonitorCardModel: ActivityMonitorCardModel {
         ActivityMonitorCardModel(
             icon: "text.viewfinder",
-            title: "OCR Processing (Extracting Screenshot Text)",
+            title: L10n(.uiOCRProcessingExtractingScreenshotText),
             statusText: viewModel.ocrStatusBadgeText,
             statusColor: viewModel.ocrStatusColor,
             metricTitle: "Frames processed",
@@ -501,7 +502,7 @@ public struct SystemMonitorView: View {
     private var encodingCardModel: ActivityMonitorCardModel {
         ActivityMonitorCardModel(
             icon: "video",
-            title: "Frame Encoding (Compression)",
+            title: L10n(.uiFrameEncodingCompression),
             statusText: viewModel.encodingBufferStatusBadgeText,
             statusColor: viewModel.encodingBufferStatusColor,
             metricTitle: "Frames encoded",
@@ -524,7 +525,7 @@ public struct SystemMonitorView: View {
     private var videoRewritingCardModel: ActivityMonitorCardModel {
         ActivityMonitorCardModel(
             icon: "film.stack",
-            title: "Video Rewriting (Redaction)",
+            title: L10n(.uiVideoRewritingRedaction),
             statusText: viewModel.rewriteStatusBadgeText,
             statusColor: viewModel.rewriteStatusColor,
             metricTitle: "Frames rewritten",
@@ -575,7 +576,7 @@ public struct SystemMonitorView: View {
                     Text("·")
                         .font(.retraceCaption2)
                         .foregroundColor(.retraceSecondary.opacity(0.5))
-                    Text("Last \(model.historyWindowMinutes) min")
+                    Text(L10n(.uiLast0Min, "\(model.historyWindowMinutes)"))
                         .font(.retraceCaption2)
                         .foregroundColor(.retraceSecondary.opacity(0.7))
                     Spacer()
@@ -606,7 +607,7 @@ public struct SystemMonitorView: View {
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .foregroundColor(model.completedTint)
                     if model.isIdle {
-                        Text("\(model.completedLabel) in the last \(model.historyWindowMinutes) minutes")
+                        Text(L10n(.ui0InTheLast1Minutes, "\(model.completedLabel)", "\(model.historyWindowMinutes)"))
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary.opacity(0.7))
                     } else {
@@ -694,13 +695,13 @@ public struct SystemMonitorView: View {
                     .font(.retraceHeadline)
                     .foregroundColor(.retraceSecondary)
 
-                Text("Process Resource Logs (last 12h)")
+                Text(L10n(.uiProcessResourceLogsLast12h))
                     .font(.retraceHeadline)
                     .foregroundColor(.retracePrimary)
 
                 Spacer()
 
-                Button("Restart Baseline") {
+                Button(L10n(.uiRestartBaseline)) {
                     ProcessCPUMonitor.shared.resetSampler()
                 }
                 .buttonStyle(.plain)
@@ -710,7 +711,7 @@ public struct SystemMonitorView: View {
                 .padding(.vertical, 5)
                 .background(Color.white.opacity(0.06))
                 .cornerRadius(6)
-                .help("Clear CPU/memory sampler history and restart baseline collection")
+                .help(L10n(.uiClearCPUMemorySamplerHistoryAndRestart))
             }
             .padding(.horizontal, 12)
             .padding(.top, 12)
@@ -753,7 +754,7 @@ public struct SystemMonitorView: View {
                     .font(.retraceHeadline)
                     .foregroundColor(.retraceSecondary)
 
-                Text("Processing Pipelines")
+                Text(L10n(.uiProcessingPipelines))
                     .font(.retraceHeadline)
                     .foregroundColor(.retracePrimary)
 
@@ -906,6 +907,7 @@ private struct ActivityMonitorCardModel {
 // MARK: - Processing Bar Chart
 
 struct ActivityBarChart: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     struct LayoutMetrics {
         let chartHeight: CGFloat
         let chartWidth: CGFloat
@@ -1127,7 +1129,7 @@ struct ActivityBarChart: View {
                     HStack {
                         Text("-\(max(dataPoints.count, 1))m")
                         Spacer()
-                        Text("now")
+                        Text(L10n(.uiNow2))
                     }
                     .frame(width: chartWidth)
 

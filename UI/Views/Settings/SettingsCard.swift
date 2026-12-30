@@ -215,6 +215,7 @@ struct ModernShortcutRow: View {
 }
 
 struct ModernPermissionRow: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let label: String
     let status: PermissionStatus
     var enableAction: (() -> Void)? = nil
@@ -250,7 +251,7 @@ struct ModernPermissionRow: View {
 
                     if let openSettingsAction {
                         Button(action: openSettingsAction) {
-                            Text("Change")
+                            Text(L10n(.uiChange))
                                 .font(.retraceCaption2Bold)
                                 .foregroundColor(.white)
                                 .padding(.vertical, 6)
@@ -276,7 +277,7 @@ struct ModernPermissionRow: View {
                             .fill(Color.retraceWarning)
                             .frame(width: 8, height: 8)
 
-                        Text("Not Enabled")
+                        Text(L10n(.uiNotEnabled))
                             .font(.retraceCaptionMedium)
                             .foregroundColor(.retraceWarning)
                     }
@@ -287,7 +288,7 @@ struct ModernPermissionRow: View {
 
                     if let action = enableAction {
                         Button(action: action) {
-                            Text("Enable")
+                            Text(L10n(.uiEnable))
                                 .font(.retraceCaption2Bold)
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 14)
@@ -308,7 +309,7 @@ struct ModernPermissionRow: View {
                                 .cornerRadius(6)
                         }
                         .buttonStyle(.plain)
-                        .help("Open System Settings")
+                        .help(L10n(.uiOpenSystemSettings))
                     }
                 }
             }
@@ -502,6 +503,7 @@ struct ModernButton: View {
 }
 
 struct FontStylePicker: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @Binding var selection: RetraceFontStyle
 
     var body: some View {
@@ -511,7 +513,7 @@ struct FontStylePicker: View {
                     selection = style
                 }) {
                     VStack(spacing: 8) {
-                        Text("Aa")
+                        Text(L10n(.uiAa))
                             .font(.system(size: 24, weight: .semibold, design: style.design))
                             .foregroundColor(selection == style ? .retracePrimary : .retraceSecondary)
 

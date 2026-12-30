@@ -4,6 +4,7 @@ import Shared
 /// Visual indicator for an app segment in the timeline
 /// Shows app icon, name, and duration with consistent color coding
 public struct SessionIndicator: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     // MARK: - Properties
 
@@ -111,14 +112,14 @@ public struct SessionIndicator: View {
             Divider()
 
             // Session details
-            DetailRow(label: "Start", value: formatTime(segment.startDate))
-            DetailRow(label: "End", value: formatTime(segment.endDate))
-            DetailRow(label: "Duration", value: formatDuration(segment.duration))
+            DetailRow(label: L10n(.uiStart), value: formatTime(segment.startDate))
+            DetailRow(label: L10n(.uiEnd), value: formatTime(segment.endDate))
+            DetailRow(label: L10n(.uiDuration), value: formatDuration(segment.duration))
 
             // Window title (if available)
             if let windowName = segment.windowName, !windowName.isEmpty {
                 Divider()
-                DetailRow(label: "Window", value: windowName)
+                DetailRow(label: L10n(.uiWindow), value: windowName)
             }
 
             // URL (if browser)

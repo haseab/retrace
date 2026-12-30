@@ -40,6 +40,7 @@ private enum SpotlightSearchLayoutMetrics {
 /// Spotlight-style search overlay that appears center-screen
 /// Triggered by Cmd+K or search icon click
 public struct SpotlightSearchOverlay: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     // MARK: - Properties
 
@@ -732,7 +733,7 @@ public struct SpotlightSearchOverlay: View {
                 Image(systemName: "clock.arrow.circlepath")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(RetraceMenuStyle.textColorMuted)
-                Text("Recent Entries")
+                Text(L10n(.uiRecentEntries))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(RetraceMenuStyle.textColorMuted)
                 Spacer(minLength: 8)
@@ -749,7 +750,7 @@ public struct SpotlightSearchOverlay: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help("Hide recent entries")
+                .help(L10n(.uiHideRecentEntries))
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -799,7 +800,7 @@ public struct SpotlightSearchOverlay: View {
                             .opacity(isRowHovered ? 1 : 0)
                             .allowsHitTesting(isRowHovered)
                             .accessibilityHidden(!isRowHovered)
-                            .help("Remove recent search")
+                            .help(L10n(.uiRemoveRecentSearch))
                         }
                         .frame(maxWidth: .infinity, minHeight: recentEntryRowHeight, maxHeight: recentEntryRowHeight, alignment: .leading)
                         .padding(.horizontal, 10)
@@ -1200,7 +1201,7 @@ public struct SpotlightSearchOverlay: View {
                     HStack {
                         Spacer()
                         SpinnerView(size: 16, lineWidth: 2, color: .white)
-                        Text("Loading more...")
+                        Text(L10n(.uiLoadingMore))
                             .font(.retraceCaption2)
                             .foregroundColor(.white.opacity(0.5))
                         Spacer()
@@ -1253,7 +1254,7 @@ public struct SpotlightSearchOverlay: View {
         VStack(spacing: 12) {
             SpinnerView(size: 28, lineWidth: 3, color: .white)
 
-            Text("Searching...")
+            Text(L10n(.uiSearching))
                 .font(.retraceCallout)
                 .foregroundColor(.white.opacity(0.5))
 
@@ -1293,7 +1294,7 @@ public struct SpotlightSearchOverlay: View {
                 .foregroundColor(.white.opacity(0.4))
 
             if viewModel.hasActiveFilters {
-                noResultsActionButton(title: "Clear Filters") {
+                noResultsActionButton(title: L10n(.uiClearFilters)) {
                     viewModel.clearAllFilters()
                     viewModel.rerunSearchImmediately(trigger: "no-results.clear-filters")
                 }
@@ -1948,6 +1949,7 @@ public struct SpotlightSearchOverlay: View {
 // MARK: - Gallery Result Card
 
 private struct GalleryResultCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let result: SearchResult
     let thumbnailKey: String
     let thumbnailSize: CGSize
@@ -2014,14 +2016,14 @@ private struct GalleryResultCard: View {
 
                             // Found by semantic search: the query's words weren't on screen
                             if result.isSemanticOnly {
-                                Text("Meaning")
+                                Text(L10n(.uiMeaning))
                                     .font(.retraceTinyBold)
                                     .foregroundColor(.orange)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 2)
                                     .background(Color.orange.opacity(0.2))
                                     .cornerRadius(3)
-                                    .help("Matched by meaning: the words you typed weren't on screen")
+                                    .help(L10n(.uiMatchedByMeaningTheWordsYouTyped))
                             }
                         }
 

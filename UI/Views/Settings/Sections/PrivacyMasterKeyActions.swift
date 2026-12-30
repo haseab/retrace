@@ -66,17 +66,17 @@ extension SettingsView {
             }
 
             VStack(spacing: 8) {
-                Text("Master Key Created")
+                Text(L10n(.uiMasterKeyCreated))
                     .font(.retraceMediumNumber)
                     .foregroundColor(.retracePrimary)
 
-                Text("Stored in Keychain on this Mac")
+                Text(L10n(.uiStoredInKeychainOnThisMac))
                     .font(.retraceCaption)
                     .foregroundColor(.retraceSecondary)
                     .multilineTextAlignment(.center)
             }
 
-            Button("Continue") {
+            Button(L10n(.uiContinue)) {
                 advanceMasterKeySetupToRecovery()
             }
             .buttonStyle(.borderedProminent)
@@ -103,23 +103,23 @@ extension SettingsView {
 
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Save Your Recovery Phrase")
+                Text(L10n(.uiSaveYourRecoveryPhrase))
                     .font(.retraceMediumNumber)
                     .foregroundColor(.retracePrimary)
 
-                Text("This is the only recovery path if the Keychain copy on this Mac is lost.")
+                Text(L10n(.uiThisIsTheOnlyRecoveryPathIf))
                     .font(.retraceCaption)
                     .foregroundColor(.retraceSecondary)
             }
 
             alertBanner(
                 icon: "exclamationmark.triangle.fill",
-                title: "Store this offline and keep it private",
-                message: "Anyone with this phrase can recover your protected data. If you lose both this phrase and the Keychain entry on this Mac, that data is gone."
+                title: L10n(.uiStoreThisOfflineAndKeepItPrivate),
+                message: L10n(.uiAnyoneWithThisPhraseCanRecoverYour)
             )
 
             VStack(alignment: .leading, spacing: 10) {
-                Text("Recovery phrase")
+                Text(L10n(.uiRecoveryPhrase))
                     .font(.retraceCaptionBold)
                     .foregroundColor(.retraceSecondary)
 
@@ -183,13 +183,13 @@ extension SettingsView {
             }
 
             HStack {
-                ModernButton(title: "Download TXT", icon: "arrow.down.doc", style: .secondary) {
+                ModernButton(title: L10n(.uiDownloadTXT), icon: "arrow.down.doc", style: .secondary) {
                     saveMasterKeyRecoveryPhrase(session.recoveryPhrase)
                 }
 
                 Spacer()
 
-                Button("I Saved It") {
+                Button(L10n(.uiISavedIt)) {
                     dismissMasterKeySetup()
                 }
                 .buttonStyle(.borderedProminent)

@@ -64,14 +64,14 @@ extension SettingsView {
 
     @ViewBuilder
     var appLevelRedactionCard: some View {
-        ModernSettingsCard(title: "App Level Redaction", icon: "app.badge.checkmark") {
+        ModernSettingsCard(title: L10n(.uiAppLevelRedaction), icon: "app.badge.checkmark") {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Exclude entire apps from capture.")
+                Text(L10n(.uiExcludeEntireAppsFromCapture))
                     .font(.retraceCaption)
                     .foregroundColor(.retraceSecondary)
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Excluded Apps")
+                    Text(L10n(.uiExcludedApps))
                         .font(.retraceCalloutMedium)
                         .foregroundColor(.retracePrimary)
 
@@ -147,15 +147,15 @@ extension SettingsView {
 
     @ViewBuilder
     var quickDeleteCard: some View {
-        ModernSettingsCard(title: "Quick Delete", icon: "clock.arrow.circlepath") {
+        ModernSettingsCard(title: L10n(.uiQuickDelete), icon: "clock.arrow.circlepath") {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Permanently delete recent recordings")
+                Text(L10n(.uiPermanentlyDeleteRecentRecordings))
                     .font(.retraceCaption)
                     .foregroundColor(.retraceSecondary)
 
                 HStack(spacing: 12) {
                     QuickDeleteButton(
-                        title: "Last 5 min",
+                        title: L10n(.uiLast5Min),
                         option: .fiveMinutes,
                         isDeleting: isDeleting,
                         currentOption: deletingOption
@@ -164,7 +164,7 @@ extension SettingsView {
                     }
 
                     QuickDeleteButton(
-                        title: "Last hour",
+                        title: L10n(.uiLastHour),
                         option: .oneHour,
                         isDeleting: isDeleting,
                         currentOption: deletingOption
@@ -173,7 +173,7 @@ extension SettingsView {
                     }
 
                     QuickDeleteButton(
-                        title: "Last 24h",
+                        title: L10n(.uiLast24h),
                         option: .oneDay,
                         isDeleting: isDeleting,
                         currentOption: deletingOption
@@ -185,9 +185,9 @@ extension SettingsView {
         }
         .alert(item: $quickDeleteConfirmation) { option in
             Alert(
-                title: Text("Delete \(option.displayName)?"),
+                title: Text(L10n(.uiDelete0, "\(option.displayName)")),
                 message: Text("This will permanently delete all recordings from the \(option.displayName.lowercased()). This action cannot be undone."),
-                primaryButton: .destructive(Text("Delete")) {
+                primaryButton: .destructive(Text(L10n(.uiDelete))) {
                     performQuickDelete(option: option)
                 },
                 secondaryButton: .cancel()
@@ -197,16 +197,16 @@ extension SettingsView {
 
     @ViewBuilder
     var windowLevelRedactionCard: some View {
-        ModernSettingsCard(title: "Window Level Redaction", icon: "eye.slash") {
+        ModernSettingsCard(title: L10n(.uiWindowLevelRedaction), icon: "eye.slash") {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Mask matching window regions in captured frames (case-insensitive substring).")
+                Text(L10n(.uiMaskMatchingWindowRegionsInCapturedFrames))
                     .font(.retraceCaption)
                     .foregroundColor(.retraceSecondary)
 
                 VStack(alignment: .leading, spacing: 12) {
                     ModernToggleRow(
-                        title: "Automatic Private / Incognito Mode Redaction",
-                        subtitle: "Redact private/incognito windows automatically",
+                        title: L10n(.uiAutomaticPrivateIncognitoModeRedaction),
+                        subtitle: L10n(.uiRedactPrivateIncognitoWindowsAutomatically),
                         isOn: privateWindowRedactionBinding
                     )
                     if excludePrivateWindows {
@@ -231,8 +231,8 @@ extension SettingsView {
 
                 VStack(alignment: .leading, spacing: 12) {
                     ModernToggleRow(
-                        title: "Redact on Browser URL or Window Name",
-                        subtitle: "Use custom window-name and browser-URL pattern rules",
+                        title: L10n(.uiRedactOnBrowserURLOrWindowName),
+                        subtitle: L10n(.uiUseCustomWindowNameAndBrowserURL),
                         isOn: $enableCustomPatternWindowRedaction
                     )
                     .onChange(of: enableCustomPatternWindowRedaction) { _ in
@@ -244,7 +244,7 @@ extension SettingsView {
                             .background(Color.white.opacity(0.08))
 
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Custom window title patterns (one per line)")
+                            Text(L10n(.uiCustomWindowTitlePatternsOnePerLine))
                                 .font(.retraceCaptionBold)
                                 .foregroundColor(.retraceSecondary)
                             redactionRuleEditor(
@@ -254,7 +254,7 @@ extension SettingsView {
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Custom browser URL patterns (one per line)")
+                            Text(L10n(.uiCustomBrowserURLPatternsOnePerLine))
                                 .font(.retraceCaptionBold)
                                 .foregroundColor(.retraceSecondary)
                             redactionRuleEditor(
@@ -263,7 +263,7 @@ extension SettingsView {
                             )
                         }
 
-                        Text("Note: Firefox Browser URL Redaction will not work because it is not possible to read the URL")
+                        Text(L10n(.uiNoteFirefoxBrowserURLRedactionWillNot))
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary.opacity(0.85))
                     }
@@ -293,23 +293,23 @@ extension SettingsView {
 
     @ViewBuilder
     var permissionsCard: some View {
-        ModernSettingsCard(title: "Permissions", icon: "hand.raised") {
+        ModernSettingsCard(title: L10n(.uiPermissions), icon: "hand.raised") {
             ModernPermissionRow(
-                label: "Screen Recording",
+                label: L10n(.uiScreenRecording),
                 status: hasScreenRecordingPermission ? .granted : .notDetermined,
                 enableAction: hasScreenRecordingPermission ? nil : { requestScreenRecordingPermission() },
                 openSettingsAction: { openScreenRecordingSettings() }
             )
 
             ModernPermissionRow(
-                label: "Accessibility",
+                label: L10n(.uiAccessibility),
                 status: hasAccessibilityPermission ? .granted : .notDetermined,
                 enableAction: hasAccessibilityPermission ? nil : { requestAccessibilityPermission() },
                 openSettingsAction: { openAccessibilitySettings() }
             )
 
             ModernPermissionRow(
-                label: "Input Monitoring",
+                label: L10n(.uiInputMonitoring),
                 status: hasListenEventAccess ? .granted : .notDetermined,
                 enableAction: hasListenEventAccess ? nil : {
                     Task {
@@ -320,7 +320,7 @@ extension SettingsView {
             )
 
             ModernPermissionRow(
-                label: "Browser URL Extraction Permissions",
+                label: L10n(.uiBrowserURLExtractionPermissions),
                 status: browserExtractionPermissionStatus,
                 enableAction: { openAutomationSettings() },
                 openSettingsAction: { openAutomationSettings() }

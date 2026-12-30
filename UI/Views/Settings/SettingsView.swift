@@ -12,6 +12,7 @@ import Carbon
 import UniformTypeIdentifiers
 
 public struct SettingsView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     enum ManagedShortcutKind: Hashable {
         case timeline
         case dashboard
@@ -434,6 +435,11 @@ public struct SettingsView: View {
         }
         .frame(minWidth: settingsMinWidth, minHeight: 650)
         .background(settingsBackground)
+        .background {
+            if #available(macOS 15, *) {
+                LanguageTranslationHost(record: recordLanguageAction)
+            }
+        }
     }
 
     var settingsBodyBase: some View {

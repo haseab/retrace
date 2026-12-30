@@ -6,6 +6,7 @@ import Shared
 /// Features a personal message from the creator with profile picture
 /// Animation: Title/icon appears centered in dialog, does effects, then moves up while content fades in
 struct MilestoneCelebrationView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let milestone: MilestoneCelebrationManager.Milestone
     let onDismiss: () -> Void
     let onMaybeLater: () -> Void
@@ -215,7 +216,7 @@ struct MilestoneCelebrationView: View {
                     .font(.retraceHeadline)
                     .foregroundColor(.retracePrimary)
 
-                Text("Creator of Retrace")
+                Text(L10n(.uiCreatorOfRetrace))
                     .font(.retraceCaption)
                     .foregroundColor(.retraceSecondary)
             }
@@ -233,7 +234,7 @@ struct MilestoneCelebrationView: View {
                 Button(action: onDismiss) {
                     HStack(spacing: 8) {
                         Text("🐐")
-                        Text("I Accept My Crown")
+                        Text(L10n(.uiIAcceptMyCrown))
                             .font(.retraceCalloutMedium)
                             .foregroundColor(.white)
                         Text("🐐")
@@ -264,7 +265,7 @@ struct MilestoneCelebrationView: View {
                         onMaybeLater()
                     }
                 }) {
-                    Text("Continue")
+                    Text(L10n(.uiContinue))
                         .font(.retraceCalloutMedium)
                         .foregroundColor(.white)
                         .frame(maxWidth: .infinity)
@@ -284,7 +285,7 @@ struct MilestoneCelebrationView: View {
                 HStack(spacing: 16) {
                     // Dismiss button
                     Button(action: onMaybeLater) {
-                        Text("Maybe Later")
+                        Text(L10n(.uiMaybeLater))
                             .font(.retraceCalloutMedium)
                             .foregroundColor(.retraceSecondary)
                             .frame(maxWidth: .infinity)
@@ -306,7 +307,7 @@ struct MilestoneCelebrationView: View {
                         HStack(spacing: 8) {
                             Image(systemName: "heart.fill")
                                 .foregroundColor(.white)
-                            Text("Support Retrace")
+                            Text(L10n(.uiSupportRetrace))
                                 .font(.retraceCalloutMedium)
                                 .foregroundColor(.white)
                         }
@@ -561,6 +562,7 @@ struct MilestoneCelebrationView: View {
 }
 
 struct DiscordFollowupView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let onJoin: () -> Void
     let onMaybeLater: () -> Void
 
@@ -625,11 +627,11 @@ struct DiscordFollowupView: View {
                     RetraceBrandMark(size: 56)
                 }
 
-                Text("Join the Retrace Discord")
+                Text(L10n(.uiJoinTheRetraceDiscord))
                     .font(.retraceTitle3)
                     .foregroundColor(.white)
 
-                Text("All the power users are hanging out here!")
+                Text(L10n(.uiAllThePowerUsersAreHangingOut))
                     .font(.retraceCaption)
                     .foregroundColor(.white.opacity(0.9))
                     .multilineTextAlignment(.center)
@@ -644,7 +646,7 @@ struct DiscordFollowupView: View {
     private var actionButtons: some View {
         HStack(spacing: 14) {
             Button(action: onMaybeLater) {
-                Text("Maybe Later")
+                Text(L10n(.uiMaybeLater))
                     .font(.retraceCalloutMedium)
                     .foregroundColor(.white.opacity(0.82))
                     .frame(maxWidth: .infinity)
@@ -661,7 +663,7 @@ struct DiscordFollowupView: View {
             Button(action: onJoin) {
                 HStack(spacing: 8) {
                     DiscordBrandMark(size: 18, showsBackground: false)
-                    Text("Join Discord")
+                    Text(L10n(.uiJoinDiscord))
                         .font(.retraceCalloutMedium)
                         .foregroundColor(.white)
 

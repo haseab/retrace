@@ -22,8 +22,8 @@ extension SettingsView {
                 .id(Self.powerOCRCardAnchorID)
             ocrProcessingCard
             if showsEmbeddingControls {
-                ModernSettingsCard(title: "Smarter Search preparation", icon: "sparkle.magnifyingglass") {
-                    Text("Smarter Search can prepare recordings that already have text while OCR is paused. New recordings wait for OCR. Efficiency and Light processing levels add pauses between embedding batches.")
+                ModernSettingsCard(title: L10n(.uiSmarterSearchPreparation), icon: "sparkle.magnifyingglass") {
+                    Text(L10n(.uiSmarterSearchCanPrepareRecordingsThatAlready))
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                 }
             }
@@ -64,10 +64,10 @@ extension SettingsView {
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("OCR is the main source of energy usage")
+                    Text(L10n(.uiOCRIsTheMainSourceOfEnergy))
                         .font(.retraceCalloutBold)
                         .foregroundColor(.retracePrimary)
-                    Text("Screen recording uses minimal power. Text extraction (OCR) uses most CPU. Adjust settings below to reduce energy consumption.")
+                    Text(L10n(.uiScreenRecordingUsesMinimalPowerTextExtraction))
                         .font(.retraceCaption2)
                         .foregroundColor(.retraceSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -90,8 +90,8 @@ extension SettingsView {
         ModernSettingsCard(title: showsEmbeddingControls ? "Background Processing" : "OCR Processing", icon: "text.viewfinder") {
                 VStack(spacing: 16) {
                     ModernToggleRow(
-                        title: "Pause OCR",
-                        subtitle: "Keep recording and queue text extraction until you resume.",
+                        title: L10n(.uiPauseOCR),
+                        subtitle: L10n(.uiKeepRecordingAndQueueTextExtractionUntil),
                         isOn: Binding(
                             get: { !ocrEnabled },
                             set: { shouldPause in
@@ -110,11 +110,11 @@ extension SettingsView {
                                 .font(.system(size: 13))
 
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("OCR is paused. New frames are still captured and queued, then processed later when you resume.")
+                                Text(L10n(.uiOCRIsPausedNewFramesAreStill))
                                     .font(.retraceCaption2)
                                     .foregroundColor(.retraceSecondary)
 
-                                Button("Open System Monitor") {
+                                Button(L10n(.uiOpenSystemMonitor)) {
                                     NotificationCenter.default.post(name: .openSystemMonitor, object: nil)
                                 }
                                 .font(.retraceCaption2Medium)
@@ -137,7 +137,7 @@ extension SettingsView {
                             .background(Color.retraceBorder)
 
                         ModernToggleRow(
-                            title: "Process only when plugged in",
+                            title: L10n(.uiProcessOnlyWhenPluggedIn),
                             subtitle: showsEmbeddingControls ? "Queue OCR and embeddings on battery; prepare when connected to power" : "Queue OCR on battery, process when connected to power",
                             isOn: $ocrOnlyWhenPluggedIn
                         )
@@ -146,7 +146,7 @@ extension SettingsView {
                         }
 
                         ModernToggleRow(
-                            title: "Pause in Low Power Mode",
+                            title: L10n(.uiPauseInLowPowerMode),
                             subtitle: showsEmbeddingControls ? "Delay OCR and embeddings while macOS Low Power Mode is enabled" : "Queue OCR while macOS Low Power Mode is enabled",
                             isOn: $ocrPauseInLowPowerMode
                         )
@@ -203,7 +203,7 @@ extension SettingsView {
 
     @ViewBuilder
     var powerEfficiencyCard: some View {
-        ModernSettingsCard(title: "Processing Speed", icon: "gauge.with.dots.needle.33percent") {
+        ModernSettingsCard(title: L10n(.uiProcessingSpeed), icon: "gauge.with.dots.needle.33percent") {
                     VStack(alignment: .leading, spacing: 16) {
                         if autoMaxOCR {
                             pluggedInMaxPriorityStatusCard
@@ -211,7 +211,7 @@ extension SettingsView {
 
                         VStack(alignment: .leading, spacing: 14) {
                             HStack {
-                                Text("OCR Priority")
+                                Text(L10n(.uiOCRPriority))
                                     .font(.retraceCalloutMedium)
                                     .foregroundColor(.retracePrimary)
                                 Spacer()
@@ -270,7 +270,7 @@ extension SettingsView {
                         // CPU profile visualization
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 0) {
-                                Text("CPU over time")
+                                Text(L10n(.uiCPUOverTime))
                                     .font(.system(size: 9, weight: .medium))
                                     .foregroundColor(.retraceSecondary.opacity(0.5))
                                 Spacer()
@@ -306,7 +306,7 @@ extension SettingsView {
                                     HStack(spacing: 4) {
                                         Image(systemName: "arrow.counterclockwise")
                                             .font(.system(size: 10))
-                                        Text("Reset to default")
+                                        Text(L10n(.uiResetToDefault2))
                                             .font(.retraceCaption2)
                                     }
                                     .foregroundColor(.white.opacity(0.7))
@@ -319,8 +319,8 @@ extension SettingsView {
                             .background(Color.retraceBorder)
 
                         ModernToggleRow(
-                            title: "Set to Max Priority when Plugged In",
-                            subtitle: "Temporarily overrides your OCR processing level to Max whenever your Mac is connected to power",
+                            title: L10n(.uiSetToMaxPriorityWhenPluggedIn),
+                            subtitle: L10n(.uiTemporarilyOverridesYourOCRProcessingLevelTo),
                             isOn: $autoMaxOCR
                         )
                         .onChange(of: autoMaxOCR) { _ in
@@ -333,9 +333,9 @@ extension SettingsView {
 
     @ViewBuilder
     var appFilterCard: some View {
-        ModernSettingsCard(title: "App Filter", icon: "app.badge") {
+        ModernSettingsCard(title: L10n(.uiAppFilter), icon: "app.badge") {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("Skip OCR for specific apps to save power")
+                        Text(L10n(.uiSkipOCRForSpecificAppsToSave))
                             .font(.retraceCaption)
                             .foregroundColor(.retraceSecondary)
 
@@ -441,7 +441,7 @@ extension SettingsView {
                 .font(.system(size: 16))
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Tips for reducing energy usage")
+                Text(L10n(.uiTipsForReducingEnergyUsage))
                     .font(.retraceCaption2Medium)
                     .foregroundColor(.retracePrimary)
                 Text("• Lower the OCR rate to reduce fan noise\n• Use \"Process only when plugged in\" for laptops\n• Exclude apps where text search isn't needed")
@@ -784,12 +784,13 @@ extension SettingsView {
 }
 
 private struct EmbeddingPauseRow: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var model: SemanticSearchSettingsModel
 
     var body: some View {
         ModernToggleRow(
-            title: "Pause embeddings",
-            subtitle: "Pause Smarter Search preparation. You can still search indexed recordings.",
+            title: L10n(.uiPauseEmbeddings),
+            subtitle: L10n(.uiPauseSmarterSearchPreparationYouCanStill),
             isOn: Binding(
                 get: { model.isPreparationPaused },
                 set: { model.setPreparationPaused($0) }

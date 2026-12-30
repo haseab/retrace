@@ -2,6 +2,7 @@ import SwiftUI
 import Shared
 
 struct ProcessCPUSummaryCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     private static let cpuRowsPageSize = 10
     private static let cpuRowsContainerHeight: CGFloat = 268
     private static let tableLeadingPadding: CGFloat = 6
@@ -54,7 +55,7 @@ struct ProcessCPUSummaryCard: View {
                     .font(.retraceCallout)
                     .foregroundColor(.retraceSecondary)
 
-                Text("CPU Log")
+                Text(L10n(.uiCPULog))
                     .font(.retraceCalloutBold)
                     .foregroundColor(.retracePrimary)
 
@@ -91,23 +92,23 @@ struct ProcessCPUSummaryCard: View {
 
                 VStack(spacing: 0) {
                     HStack {
-                        Text("Top processes")
+                        Text(L10n(.uiTopProcesses))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(.retraceSecondary.opacity(0.7))
                         Spacer()
-                        Text("Now %")
+                        Text(L10n(.uiNowPercent))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(.retraceSecondary.opacity(0.7))
                             .frame(width: 50, alignment: .trailing)
-                        Text("Energy (J)")
+                        Text(L10n(.uiEnergyJ))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(.retraceSecondary.opacity(0.7))
                             .frame(width: 62, alignment: .trailing)
-                        Text("Avg %")
+                        Text(L10n(.uiAveragePercent))
                             .font(.system(size: 10, weight: .bold))
                             .foregroundColor(.retraceAccent.opacity(0.95))
                             .frame(width: 46, alignment: .trailing)
-                        Text("Peak %")
+                        Text(L10n(.uiPeakPercent))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(.retraceSecondary.opacity(0.7))
                             .frame(width: 50, alignment: .trailing)
@@ -140,7 +141,7 @@ struct ProcessCPUSummaryCard: View {
                                             .lineLimit(1)
 
                                         if displayedRow.isPinnedRetrace && showsOCRBacklogAttribution {
-                                            Text("OCR running")
+                                            Text(L10n(.uiOCRRunning))
                                                 .font(.system(size: 9, weight: .semibold))
                                                 .foregroundColor(.retraceAccent.opacity(0.98))
                                                 .padding(.horizontal, 6)
@@ -221,7 +222,7 @@ struct ProcessCPUSummaryCard: View {
                     if hasMoreRows {
                         HStack {
                             Spacer()
-                            Button("Load 10 more") {
+                            Button(L10n(.uiLoad10More)) {
                                 let nextStartRow = visibleRows + 1
                                 guard nextStartRow <= totalRows else { return }
                                 cpuProcessRowsVisible = min(totalRows, visibleRows + Self.cpuRowsPageSize)
@@ -250,7 +251,7 @@ struct ProcessCPUSummaryCard: View {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("No recent process CPU history yet. Sampling now...")
+                    Text(L10n(.uiNoRecentProcessCPUHistoryYetSampling))
                         .font(.retraceCaption2)
                         .foregroundColor(.retraceSecondary)
                 }
@@ -305,7 +306,7 @@ struct ProcessCPUSummaryCard: View {
 
     private var cpuUsageGuidePanel: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Avg CPU Usage Guide")
+            Text(L10n(.uiAvgCPUUsageGuide))
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.retracePrimary)
 
@@ -313,7 +314,7 @@ struct ProcessCPUSummaryCard: View {
                 .padding(.top, 4)
             cpuBoundaryValueRow
 
-            Text("Note: Retrace will likely consume more Avg. CPU than other apps")
+            Text(L10n(.uiNoteRetraceWillLikelyConsumeMoreAvg))
                 .font(.system(size: 10))
                 .foregroundColor(.retraceSecondary.opacity(0.85))
                 .lineLimit(nil)
@@ -321,7 +322,7 @@ struct ProcessCPUSummaryCard: View {
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 4)
-            Text("That is fine so long as it is within the green range. Pause OCR to reduce CPU usage.")
+            Text(L10n(.uiThatIsFineSoLongAsIt))
                 .font(.system(size: 10))
                 .foregroundColor(.retraceSecondary.opacity(0.85))
                 .lineLimit(nil)
@@ -375,7 +376,7 @@ struct ProcessCPUSummaryCard: View {
                 }
                 .allowsHitTesting(false)
             }
-            .accessibilityLabel("CPU usage guide scale")
+            .accessibilityLabel(L10n(.uiCPUUsageGuideScale))
             .accessibilityValue("Thresholds at 5 and 10 percent, with lower usage better")
     }
 
@@ -384,10 +385,10 @@ struct ProcessCPUSummaryCard: View {
             let width = geometry.size.width
             ZStack(alignment: .leading) {
                 HStack {
-                    Text("Good")
+                    Text(L10n(.uiGood))
                         .font(.system(size: 10, weight: .semibold))
                     Spacer()
-                    Text("Bad")
+                    Text(L10n(.uiBad))
                         .font(.system(size: 10, weight: .semibold))
                 }
 

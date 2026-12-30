@@ -353,6 +353,7 @@ public struct FilterSearchField: View {
 /// Supports showing installed apps first, then "Other Apps" section for uninstalled apps
 /// Supports include/exclude mode for flexible filtering
 public struct AppsFilterPopover: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let apps: [(bundleID: String, name: String)]
     let otherApps: [(bundleID: String, name: String)]
     let selectedApps: Set<String>?
@@ -538,7 +539,7 @@ public struct AppsFilterPopover: View {
     public var body: some View {
         FilterPopoverContainer(width: 220) {
             // Search field
-            FilterSearchField(text: $searchText, placeholder: "Search apps...", isFocused: $isSearchFieldFocused)
+            FilterSearchField(text: $searchText, placeholder: L10n(.uiSearchApps), isFocused: $isSearchFieldFocused)
                 .padding(.top, 8)
                 .padding(.bottom, 4)
 
@@ -548,7 +549,7 @@ public struct AppsFilterPopover: View {
 
                 HStack(spacing: 0) {
                     FilterModeButton(
-                        title: "Include",
+                        title: L10n(.uiInclude),
                         icon: "checkmark.circle",
                         isSelected: filterMode == .include
                     ) {
@@ -556,7 +557,7 @@ public struct AppsFilterPopover: View {
                     }
 
                     FilterModeButton(
-                        title: "Exclude",
+                        title: L10n(.uiExclude),
                         icon: "minus.circle",
                         isSelected: filterMode == .exclude
                     ) {
@@ -577,7 +578,7 @@ public struct AppsFilterPopover: View {
                             VStack(spacing: 10) {
                                 ProgressView()
                                     .controlSize(.small)
-                                Text("Loading apps…")
+                                Text(L10n(.uiLoadingApps))
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundColor(.secondary)
                             }
@@ -590,7 +591,7 @@ public struct AppsFilterPopover: View {
                             showAllOption && filterMode == .include && searchText.isEmpty {
                             FilterRow(
                                 systemIcon: "square.grid.2x2.fill",
-                                title: "All Apps",
+                                title: L10n(.uiAllApps),
                                 isSelected: isAllAppsSelected,
                                 isKeyboardHighlighted: isAllAppsHighlighted
                             ) {
@@ -605,7 +606,7 @@ public struct AppsFilterPopover: View {
                                 .padding(.vertical, 4)
                         } else if filterMode == .exclude {
                             // In exclude mode, show a hint
-                            Text("Select apps to hide")
+                            Text(L10n(.uiSelectAppsToHide))
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundColor(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -636,7 +637,7 @@ public struct AppsFilterPopover: View {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .controlSize(.small)
-                                Text("Refreshing Rewind history…")
+                                Text(L10n(.uiRefreshingRewindHistory))
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundColor(.secondary)
                                 Spacer(minLength: 0)
@@ -650,7 +651,7 @@ public struct AppsFilterPopover: View {
                             Divider()
                                 .padding(.vertical, 8)
 
-                            Text("Other Apps")
+                            Text(L10n(.uiOtherApps))
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundColor(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -775,6 +776,7 @@ private struct FilterModeButton: View {
 
 /// Reusable tags filter popover
 public struct TagsFilterPopover: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let tags: [Tag]
     let selectedTags: Set<Int64>?
     let filterMode: TagFilterMode
@@ -927,7 +929,7 @@ public struct TagsFilterPopover: View {
     public var body: some View {
         FilterPopoverContainer(width: 220) {
             // Search field
-            FilterSearchField(text: $searchText, placeholder: "Search tags...", isFocused: $isSearchFieldFocused)
+            FilterSearchField(text: $searchText, placeholder: L10n(.uiSearchTags), isFocused: $isSearchFieldFocused)
                 .padding(.top, 8)
                 .padding(.bottom, 4)
 
@@ -937,7 +939,7 @@ public struct TagsFilterPopover: View {
 
                 HStack(spacing: 0) {
                     FilterModeButton(
-                        title: "Include",
+                        title: L10n(.uiInclude),
                         icon: "checkmark.circle",
                         isSelected: filterMode == .include
                     ) {
@@ -945,7 +947,7 @@ public struct TagsFilterPopover: View {
                     }
 
                     FilterModeButton(
-                        title: "Exclude",
+                        title: L10n(.uiExclude),
                         icon: "minus.circle",
                         isSelected: filterMode == .exclude
                     ) {
@@ -963,7 +965,7 @@ public struct TagsFilterPopover: View {
                     Image(systemName: "tag.slash")
                         .font(.system(size: 24))
                         .foregroundColor(.secondary)
-                    Text("No tags created")
+                    Text(L10n(.uiNoTagsCreated))
                         .font(.retraceCaption)
                         .foregroundColor(.secondary)
                 }
@@ -974,7 +976,7 @@ public struct TagsFilterPopover: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 24))
                         .foregroundColor(.secondary)
-                    Text("No matching tags")
+                    Text(L10n(.uiNoMatchingTags))
                         .font(.retraceCaption)
                         .foregroundColor(.secondary)
                 }
@@ -988,7 +990,7 @@ public struct TagsFilterPopover: View {
                             if showAllOption && filterMode == .include && searchText.isEmpty {
                                 FilterRow(
                                     systemIcon: "tag",
-                                    title: "All Tags",
+                                    title: L10n(.uiAllTags),
                                     isSelected: isAllTagsSelected,
                                     isKeyboardHighlighted: isAllTagsHighlighted
                                 ) {
@@ -1003,7 +1005,7 @@ public struct TagsFilterPopover: View {
                                     .padding(.vertical, 4)
                             } else if filterMode == .exclude && searchText.isEmpty {
                                 // In exclude mode, show a hint
-                                Text("Select tags to hide")
+                                Text(L10n(.uiSelectTagsToHide))
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundColor(.secondary)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1085,6 +1087,7 @@ public struct TagsFilterPopover: View {
 
 /// Popover for advanced search filters (query exclusions + metadata)
 public struct AdvancedSearchFilterPopover: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @Binding var windowNameIncludeTerms: [String]
     @Binding var windowNameExcludeTerms: [String]
     @Binding var windowNameFilterMode: AppFilterMode
@@ -1365,14 +1368,14 @@ public struct AdvancedSearchFilterPopover: View {
     public var body: some View {
         FilterPopoverContainer(width: 340) {
             HStack {
-                Text("Advanced Filters")
+                Text(L10n(.uiAdvancedFilters))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.white)
 
                 Spacer()
 
                 if hasActiveFilters {
-                    Button("Clear") {
+                    Button(L10n(.uiClear)) {
                         excludedSearchTerms = []
                         windowNameIncludeTerms = []
                         windowNameExcludeTerms = []
@@ -1397,13 +1400,13 @@ public struct AdvancedSearchFilterPopover: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Exclude Frames With Words")
+                    Text(L10n(.uiExcludeFramesWithWords))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.white.opacity(0.65))
 
                     FocusableTextInput(
                         text: $excludedInputText,
-                        placeholder: "Type a word or phrase, then press Return",
+                        placeholder: L10n(.uiTypeAWordOrPhraseThenPress),
                         onSubmit: addExcludedTermFromInput,
                         isFocused: { focusedField == .excludeTerms },
                         setFocused: { isFocused in
@@ -1454,14 +1457,14 @@ public struct AdvancedSearchFilterPopover: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Window Name")
+                    Text(L10n(.uiWindowName))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.white.opacity(0.65))
 
                     HStack(spacing: 10) {
                         FocusableTextInput(
                             text: $windowInputText,
-                            placeholder: "Search titles...",
+                            placeholder: L10n(.uiSearchTitles),
                             onSubmit: addWindowNameTermFromInput,
                             isFocused: { focusedField == .windowNameInput },
                             setFocused: { isFocused in
@@ -1516,14 +1519,14 @@ public struct AdvancedSearchFilterPopover: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Browser URL")
+                    Text(L10n(.uiBrowserURL))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.white.opacity(0.65))
 
                     HStack(spacing: 10) {
                         FocusableTextInput(
                             text: $browserInputText,
-                            placeholder: "Search URLs...",
+                            placeholder: L10n(.uiSearchURLs),
                             onSubmit: addBrowserUrlTermFromInput,
                             isFocused: { focusedField == .browserUrlInput },
                             setFocused: { isFocused in
@@ -1605,12 +1608,13 @@ public struct AdvancedSearchFilterPopover: View {
 }
 
 struct IncludeExcludeModeToggle: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @Binding var mode: AppFilterMode
 
     var body: some View {
         HStack(spacing: 6) {
             TogglePillButton(
-                title: "Include",
+                title: L10n(.uiInclude),
                 isSelected: mode == .include,
                 selectedTint: RetraceMenuStyle.actionBlue
             ) {
@@ -1618,7 +1622,7 @@ struct IncludeExcludeModeToggle: View {
             }
 
             TogglePillButton(
-                title: "Exclude",
+                title: L10n(.uiExclude),
                 isSelected: mode == .exclude,
                 selectedTint: .orange.opacity(0.9)
             ) {
@@ -1723,6 +1727,7 @@ private struct MetadataTermChip: View {
 
 /// Popover for selecting visibility filter (visible only, hidden only, all)
 public struct VisibilityFilterPopover: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let currentFilter: HiddenFilter
     let onSelect: (HiddenFilter) -> Void
     var onDismiss: (() -> Void)?
@@ -1767,8 +1772,8 @@ public struct VisibilityFilterPopover: View {
                     // Visible Only option (default)
                     FilterRow(
                         systemIcon: "eye",
-                        title: "Visible Only",
-                        subtitle: "Show segments that aren't hidden",
+                        title: L10n(.uiVisibleOnly),
+                        subtitle: L10n(.uiShowSegmentsThatArenTHidden),
                         isSelected: currentFilter == .hide,
                         isKeyboardHighlighted: highlightedIndex == 0
                     ) {
@@ -1783,8 +1788,8 @@ public struct VisibilityFilterPopover: View {
                     // Hidden Only option
                     FilterRow(
                         systemIcon: "eye.slash",
-                        title: "Hidden Only",
-                        subtitle: "Show only hidden segments",
+                        title: L10n(.uiHiddenOnly),
+                        subtitle: L10n(.uiShowOnlyHiddenSegments),
                         isSelected: currentFilter == .onlyHidden,
                         isKeyboardHighlighted: highlightedIndex == 1
                     ) {
@@ -1796,8 +1801,8 @@ public struct VisibilityFilterPopover: View {
                     // All Segments option
                     FilterRow(
                         systemIcon: "eye.circle",
-                        title: "All Segments",
-                        subtitle: "Show both visible and hidden",
+                        title: L10n(.uiAllSegments),
+                        subtitle: L10n(.uiShowBothVisibleAndHidden),
                         isSelected: currentFilter == .showAll,
                         isKeyboardHighlighted: highlightedIndex == 2
                     ) {
@@ -1840,6 +1845,7 @@ public struct VisibilityFilterPopover: View {
 
 /// Popover for selecting comment-presence filter
 public struct CommentFilterPopover: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let currentFilter: CommentFilter
     let onSelect: (CommentFilter) -> Void
     var onDismiss: (() -> Void)?
@@ -1882,8 +1888,8 @@ public struct CommentFilterPopover: View {
                 LazyVStack(spacing: 0) {
                     FilterRow(
                         systemIcon: "text.bubble",
-                        title: "All Frames",
-                        subtitle: "Show frames regardless of comments",
+                        title: L10n(.uiAllFrames),
+                        subtitle: L10n(.uiShowFramesRegardlessOfComments),
                         isSelected: currentFilter == .allFrames,
                         isKeyboardHighlighted: highlightedIndex == 0
                     ) {
@@ -1897,8 +1903,8 @@ public struct CommentFilterPopover: View {
 
                     FilterRow(
                         systemIcon: "text.bubble.fill",
-                        title: "Comments Only",
-                        subtitle: "Show frames from commented segments",
+                        title: L10n(.uiCommentsOnly),
+                        subtitle: L10n(.uiShowFramesFromCommentedSegments),
                         isSelected: currentFilter == .commentsOnly,
                         isKeyboardHighlighted: highlightedIndex == 1
                     ) {
@@ -1909,8 +1915,8 @@ public struct CommentFilterPopover: View {
 
                     FilterRow(
                         systemIcon: "text.bubble.slash",
-                        title: "No Comments",
-                        subtitle: "Show frames from segments without comments",
+                        title: L10n(.uiNoComments),
+                        subtitle: L10n(.uiShowFramesFromSegmentsWithoutComments),
                         isSelected: currentFilter == .noComments,
                         isKeyboardHighlighted: highlightedIndex == 2
                     ) {
@@ -2918,6 +2924,7 @@ public enum DateRangeQuickPreset: String, CaseIterable {
 
 /// Popover for selecting one or more date ranges with natural-language input and calendar support.
 public struct DateRangeFilterPopover: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let dateRanges: [DateRangeCriterion]
     let onApply: ([DateRangeCriterion]) -> Void
     let onClear: () -> Void
@@ -3094,14 +3101,14 @@ public struct DateRangeFilterPopover: View {
         FilterPopoverContainer(width: width) {
             // Header
             HStack {
-                Text("Date Range")
+                Text(L10n(.uiDateRange))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.white)
 
                 Spacer()
 
                 if activeRangeCount > 0 {
-                    Button("Reset") {
+                    Button(L10n(.uiReset)) {
                         guard isResetEnabled else { return }
                         clearAllRangesAndDismiss()
                     }
@@ -3283,7 +3290,7 @@ public struct DateRangeFilterPopover: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "plus.circle")
                                     .font(.system(size: 11, weight: .semibold))
-                                Text("Add another date range")
+                                Text(L10n(.uiAddAnotherDateRange))
                                     .font(.system(size: 11, weight: .semibold))
                             }
                             .foregroundColor(.white.opacity(0.78))

@@ -7,5 +7,10 @@ struct SettingsSearchEntry: Identifiable {
     let cardIcon: String
     let searchableText: [String]
 
-    var breadcrumb: String { "\(tab.rawValue) > \(cardTitle)" }
+    var displayTitle: String {
+        guard let key = InterfaceCopy(rawValue: cardTitle) else { return cardTitle }
+        return L10n(key)
+    }
+
+    var breadcrumb: String { "\(tab.displayName) > \(displayTitle)" }
 }

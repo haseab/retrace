@@ -8,6 +8,7 @@ import App
 /// (the Advanced tab, settings search) observes the same `SemanticSearchSettingsModel`, which goes on
 /// downloading and turns the setting on when the card is no longer on screen.
 struct SemanticSearchSettingsCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject private var model: SemanticSearchSettingsModel
     @State private var isConfirmingIndexRemoval = false
     @State private var isConfirmingDataRemoval = false
@@ -22,15 +23,15 @@ struct SemanticSearchSettingsCard: View {
     }
 
     var body: some View {
-        ModernSettingsCard(title: "Smarter Search", icon: "sparkle.magnifyingglass") {
+        ModernSettingsCard(title: L10n(.uiSmarterSearch), icon: "sparkle.magnifyingglass") {
             VStack(alignment: .leading, spacing: 12) {
                 SmarterSearchModelDetails()
                 if !model.isEnabled {
-                    Button("Turn on Smarter Search…") { model.requestActivation() }.disabled(model.isRemovingIndex)
+                    Button(L10n(.uiTurnOnSmarterSearch)) { model.requestActivation() }.disabled(model.isRemovingIndex)
                 }
                 if model.isEnabled || model.downloading != nil {
                     HStack {
-                        Button("View progress in System Monitor") {
+                        Button(L10n(.uiViewProgressInSystemMonitor)) {
                             NotificationCenter.default.post(name: .openSystemMonitor, object: nil)
                         }
                         Spacer()
@@ -40,8 +41,8 @@ struct SemanticSearchSettingsCard: View {
                     }.font(.retraceCaption)
                 }
                 ModernToggleRow(
-                    title: "Search by meaning",
-                    subtitle: "Find a moment by describing it, even when the exact words weren't on screen. "
+                    title: L10n(.uiSearchByMeaning),
+                    subtitle: L10n(.uiFindAMomentByDescribingItEven)
                         + "Runs entirely on this Mac and makes Relevance the default search order. "
                         + "Downloads a \(model.textModelSizeMB) MB model once.",
                     isOn: Binding(get: { model.isEnabled }, set: { if $0 { model.requestActivation() } else { model.setEnabled(false) } }),
@@ -50,8 +51,8 @@ struct SemanticSearchSettingsCard: View {
                 )
 
                 ModernToggleRow(
-                    title: "Also index what screens look like",
-                    subtitle: "Finds a screen by what it showed (a chart, a photo, a video call) as well as by its "
+                    title: L10n(.uiAlsoIndexWhatScreensLookLike),
+                    subtitle: L10n(.uiFindsAScreenByWhatItShowed)
                         + "text. Screens with no readable text at all aren't indexed yet. "
                         + "Downloads a \(model.imageModelSizeMB) MB image encoder once. Screenshots are indexed "
                         + "only while on power, about ten times more slowly than text.",
@@ -60,7 +61,7 @@ struct SemanticSearchSettingsCard: View {
                 )
 
                 ModernToggleRow(
-                    title: "Improve relevance with a local reranker",
+                    title: L10n(.uiImproveRelevanceWithALocalReranker),
                     subtitle: model.isRerankAvailable
                         ? "Ettin 68M reads the text and title of up to 20 results and refines their order after the first results appear. Runs entirely on this Mac."
                         : "Prepared automatically when you turn on Smarter Search. No additional history index is needed.",
@@ -82,7 +83,7 @@ struct SemanticSearchSettingsCard: View {
                 }
 
                 if let errorMessage = model.errorMessage {
-                    Button("Retry preparation") { model.retryPreparation() }
+                    Button(L10n(.uiRetryPreparation)) { model.retryPreparation() }
                         .font(.retraceCaption)
                     Text(errorMessage)
                         .font(.retraceCaption2)
@@ -91,13 +92,13 @@ struct SemanticSearchSettingsCard: View {
                 }
 
                 if model.downloading == nil {
-                    Button("Remove downloaded search data…", role: .destructive) { isConfirmingDataRemoval = true }
+                    Button(L10n(.uiRemoveDownloadedSearchData), role: .destructive) { isConfirmingDataRemoval = true }
                         .font(.retraceCaption).disabled(model.isRemovingIndex)
                 }
                 if model.hasIndex && model.downloading == nil {
                     HStack {
                         Spacer()
-                        ModernButton(title: "Remove Index", icon: "trash", style: .secondary) {
+                        ModernButton(title: L10n(.uiRemoveIndex), icon: "trash", style: .secondary) {
                             isConfirmingIndexRemoval = true
                         }
                         .disabled(model.isRemovingIndex)
@@ -106,14 +107,14 @@ struct SemanticSearchSettingsCard: View {
             }
         }
         .sheet(isPresented: $model.isConfirmingActivation) { SmarterSearchConfirmation(model: model) }
-        .confirmationDialog("Remove downloaded search data?", isPresented: $isConfirmingDataRemoval) {
-            Button("Remove search data", role: .destructive) { model.removeDownloadedData() }
+        .confirmationDialog(L10n(.uiRemoveDownloadedSearchData2), isPresented: $isConfirmingDataRemoval) {
+            Button(L10n(.uiRemoveSearchData), role: .destructive) { model.removeDownloadedData() }
         } message: {
-            Text("This turns off Smarter Search, removes its downloaded models and clears its embedding index. Recordings and OCR remain. Cleared database pages become reusable; the database file may not immediately shrink.")
+            Text(L10n(.uiThisTurnsOffSmarterSearchRemovesIts))
         }
-        .alert("Remove Semantic Search Index?", isPresented: $isConfirmingIndexRemoval) {
-            Button("Cancel", role: .cancel) {}
-            Button("Remove Index", role: .destructive) {
+        .alert(L10n(.uiRemoveSemanticSearchIndex), isPresented: $isConfirmingIndexRemoval) {
+            Button(L10n(.uiCancel), role: .cancel) {}
+            Button(L10n(.uiRemoveIndex), role: .destructive) {
                 model.removeIndex()
             }
         } message: {

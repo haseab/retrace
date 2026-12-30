@@ -5,6 +5,7 @@ import Shared
 private let quickCommentSettingsStore: UserDefaults = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
 struct StandaloneQuickCommentView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: QuickCommentComposerViewModel
     let onContextPreviewCollapsedChange: (Bool) -> Void
     let onClose: () -> Void
@@ -104,7 +105,7 @@ struct StandaloneQuickCommentView: View {
 
     private var header: some View {
         CommentChromeHeader(
-            title: "Quick Comment",
+            title: L10n(.uiQuickComment),
             onClose: onClose,
             spacing: 10,
             iconContainerSize: 30,
@@ -128,7 +129,7 @@ struct StandaloneQuickCommentView: View {
             sessionAddedTagRow
         } footerContent: {
             if viewModel.isReadOnlyTarget {
-                Text("Rewind segments are read-only. Choose a live Retrace segment to comment or tag.")
+                Text(L10n(.uiRewindSegmentsAreReadOnlyChooseA))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.orange.opacity(0.92))
                     .fixedSize(horizontal: false, vertical: true)
@@ -138,8 +139,8 @@ struct StandaloneQuickCommentView: View {
 
     private var loadingTargetSection: some View {
         CommentContextPreviewLoadingCard(
-            title: "Resolving current moment...",
-            detail: "Finding the latest captured frame and segment before this quick-comment window.",
+            title: L10n(.uiResolvingCurrentMoment),
+            detail: L10n(.uiFindingTheLatestCapturedFrameAndSegment),
             isCollapsed: isContextPreviewCollapsed,
             onToggleCollapsed: toggleContextPreviewCollapsed
         )
@@ -150,7 +151,7 @@ struct StandaloneQuickCommentView: View {
             CommentChromeEditorSurface(
                 isFocused: isCommentFocused,
                 textIsEmpty: viewModel.newCommentText.isEmpty,
-                placeholder: "Write a comment about what you're seeing right now..."
+                placeholder: L10n(.uiWriteACommentAboutWhatYouRe)
             ) {
                 CommentMarkdownEditor(
                     text: $viewModel.newCommentText,
@@ -316,11 +317,11 @@ struct StandaloneQuickCommentView: View {
                 )
 
             VStack(spacing: 6) {
-                Text("Comment added")
+                Text(L10n(.uiCommentAdded))
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundColor(.retracePrimary.opacity(0.98))
 
-                Text("Closing quick comment...")
+                Text(L10n(.uiClosingQuickComment))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(.retraceSecondary.opacity(0.84))
             }

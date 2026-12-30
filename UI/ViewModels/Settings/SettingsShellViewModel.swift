@@ -167,6 +167,8 @@ final class SettingsShellViewModel: ObservableObject {
                 entry.searchableText.contains { $0.lowercased().contains(word) }
                     || entry.tab.rawValue.lowercased().contains(word)
                     || entry.cardTitle.lowercased().contains(word)
+                    || entry.displayTitle.lowercased().contains(word)
+                    || entry.tab.displayName.lowercased().contains(word)
             }
         }
     }
@@ -178,6 +180,8 @@ final class SettingsShellViewModel: ObservableObject {
             searchableText: ["updates", "automatic updates", "check for updates", "check now"]),
         SettingsSearchEntry(id: "general.startup", tab: .general, cardTitle: "Startup", cardIcon: "power",
             searchableText: ["startup", "launch at login", "start automatically", "dock icon", "show dock icon", "menu bar icon", "show menu bar"]),
+        SettingsSearchEntry(id: "general.language", tab: .general, cardTitle: "Language", cardIcon: "globe",
+            searchableText: ["language", "translation", "community", "localization", "import", "export"]),
         SettingsSearchEntry(id: "general.appearance", tab: .general, cardTitle: "Appearance", cardIcon: "paintbrush",
             searchableText: ["appearance", "font style", "accent color", "color theme", "timeline colored borders", "scrubbing animation", "scroll sensitivity", "scroll orientation", "horizontal scroll", "vertical scroll", "dark mode", "light mode", "theme"]),
         SettingsSearchEntry(id: "capture.rate", tab: .capture, cardTitle: "Capture Rate", cardIcon: "gauge.with.dots.needle.50percent",

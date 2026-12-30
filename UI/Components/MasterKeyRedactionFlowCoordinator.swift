@@ -257,7 +257,7 @@ enum MasterKeyPromptUI {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.icon = icon ?? NSApp.applicationIconImage
-        alert.messageText = "Master Key Missing"
+        alert.messageText = L10n(.uiMasterKeyMissing)
         alert.informativeText = message
         alert.addButton(withTitle: recoverButtonTitle)
         alert.addButton(withTitle: createButtonTitle)
@@ -283,12 +283,12 @@ enum MasterKeyPromptUI {
             let alert = NSAlert()
             alert.alertStyle = .informational
             alert.icon = icon ?? NSApp.applicationIconImage
-            alert.messageText = "Recover Master Key"
-            alert.informativeText = "Paste the 22-word recovery phrase below, or import the TXT recovery file you previously saved."
+            alert.messageText = L10n(.uiRecoverMasterKey)
+            alert.informativeText = L10n(.uiPasteThe22WordRecoveryPhraseBelow)
             alert.accessoryView = accessoryView
-            alert.addButton(withTitle: "Recover")
-            alert.addButton(withTitle: "Import TXT")
-            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: L10n(.uiRecover))
+            alert.addButton(withTitle: L10n(.uiImportTXT))
+            alert.addButton(withTitle: L10n(.uiCancel))
 
             switch alert.runModal() {
             case .alertFirstButtonReturn:
@@ -314,10 +314,10 @@ enum MasterKeyPromptUI {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.icon = icon ?? NSApp.applicationIconImage
-        alert.messageText = "Create New Master Key?"
+        alert.messageText = L10n(.uiCreateNewMasterKey)
         alert.informativeText = message
-        alert.addButton(withTitle: "Create New Master Key")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: L10n(.uiCreateNewMasterKey2))
+        alert.addButton(withTitle: L10n(.uiCancel))
         return alert.runModal() == .alertFirstButtonReturn
     }
 
@@ -345,11 +345,11 @@ enum MasterKeyPromptUI {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.icon = icon ?? NSApp.applicationIconImage
-        alert.messageText = "Master Key Recovered"
+        alert.messageText = L10n(.uiMasterKeyRecovered)
         alert.informativeText = hasPendingRewrites
             ? "The master key was restored. Pending phrase-redaction rewrites will resume in the background."
             : "The master key was restored successfully."
-        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: L10n(.uiOK))
         alert.runModal()
     }
 
@@ -357,9 +357,9 @@ enum MasterKeyPromptUI {
         let alert = NSAlert()
         alert.alertStyle = .critical
         alert.icon = icon ?? NSApp.applicationIconImage
-        alert.messageText = "Master Key Recovery Failed"
+        alert.messageText = L10n(.uiMasterKeyRecoveryFailed)
         alert.informativeText = message
-        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: L10n(.uiOK))
         alert.runModal()
     }
 

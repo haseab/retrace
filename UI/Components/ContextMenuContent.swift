@@ -8,6 +8,7 @@ import App
 
 /// Shared context menu content used by both the right-click floating menu and the three-dot menu
 struct ContextMenuContent: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
     @Binding var showMenu: Bool
     var highlightControlsVisibilityRow: Bool = false
@@ -16,7 +17,7 @@ struct ContextMenuContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             ContextMenuRow(
-                title: "Copy Moment Link",
+                title: L10n(.uiCopyMomentLink),
                 icon: "link",
                 shortcut: "⌥⇧L",
                 isDisabled: viewModel.isInLiveMode
@@ -26,7 +27,7 @@ struct ContextMenuContent: View {
             }
 
             ContextMenuRow(
-                title: "Copy URL Link",
+                title: L10n(.uiCopyURLLink),
                 icon: "link",
                 shortcut: "⌘L",
                 isDisabled: viewModel.isInLiveMode || !hasCurrentBrowserURL
@@ -35,12 +36,12 @@ struct ContextMenuContent: View {
                 copyURLLink()
             }
 
-            ContextMenuRow(title: "Copy Image", icon: "doc.on.doc", shortcut: "⌘C") {
+            ContextMenuRow(title: L10n(.uiCopyImage), icon: "doc.on.doc", shortcut: "⌘C") {
                 showMenu = false
                 copyImageToClipboard()
             }
 
-            ContextMenuRow(title: "Save Image", icon: "square.and.arrow.down", shortcut: "⌘S") {
+            ContextMenuRow(title: L10n(.uiSaveImage), icon: "square.and.arrow.down", shortcut: "⌘S") {
                 showMenu = false
                 saveImage()
             }
@@ -59,22 +60,22 @@ struct ContextMenuContent: View {
                 viewModel.toggleControlsVisibility()
             }
 
-            ContextMenuRow(title: "Dashboard", icon: "square.grid.2x2", shortcut: "⌘⇧D") {
+            ContextMenuRow(title: L10n(.uiDashboard), icon: "square.grid.2x2", shortcut: "⌘⇧D") {
                 showMenu = false
                 openDashboard()
             }
 
-            ContextMenuRow(title: "System Monitor", icon: "waveform.path.ecg", shortcut: "⌘⇧M") {
+            ContextMenuRow(title: L10n(.uiSystemMonitor), icon: "waveform.path.ecg", shortcut: "⌘⇧M") {
                 showMenu = false
                 openSystemMonitor()
             }
 
-            ContextMenuRow(title: "Get Help", icon: "exclamationmark.bubble", shortcut: "⌘⇧H") {
+            ContextMenuRow(title: L10n(.uiGetHelp), icon: "exclamationmark.bubble", shortcut: "⌘⇧H") {
                 showMenu = false
                 openFeedback()
             }
 
-            ContextMenuRow(title: "Settings", icon: "gear", shortcut: "⌘,") {
+            ContextMenuRow(title: L10n(.uiSettings), icon: "gear", shortcut: "⌘,") {
                 showMenu = false
                 openSettings()
             }

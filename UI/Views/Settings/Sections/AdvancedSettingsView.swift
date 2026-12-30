@@ -31,10 +31,10 @@ extension SettingsView {
     }
 
     var multiMonitorRecordingCard: some View {
-        ModernSettingsCard(title: "Multi-Monitor Recording", icon: "display.2") {
+        ModernSettingsCard(title: L10n(.uiMultiMonitorRecording), icon: "display.2") {
             ModernToggleRow(
-                title: "Record multiple monitors simultaneously",
-                subtitle: "Capture every connected monitor at the same time. This increases power and storage use.",
+                title: L10n(.uiRecordMultipleMonitorsSimultaneously),
+                subtitle: L10n(.uiCaptureEveryConnectedMonitorAtTheSame),
                 isOn: $recordAllDisplays
             )
             .onChange(of: recordAllDisplays) { enabled in
@@ -76,22 +76,22 @@ extension SettingsView {
 //                }
 //            }
 
-        ModernSettingsCard(title: "Cache", icon: "externaldrive") {
+        ModernSettingsCard(title: L10n(.uiCache), icon: "externaldrive") {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Clear App Name Cache")
+                        Text(L10n(.uiClearAppNameCache))
                             .font(.retraceCalloutMedium)
                             .foregroundColor(.retracePrimary)
 
-                        Text("Refresh cached app names if they appear incorrect or outdated")
+                        Text(L10n(.uiRefreshCachedAppNamesIfTheyAppear))
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary)
                     }
 
                     Spacer()
 
-                    ModernButton(title: "Clear Cache", icon: "arrow.clockwise", style: .secondary) {
+                    ModernButton(title: L10n(.uiClearCache), icon: "arrow.clockwise", style: .secondary) {
                         clearAppNameCache()
                     }
                 }
@@ -102,10 +102,10 @@ extension SettingsView {
 
     @ViewBuilder
     var timelineCard: some View {
-        ModernSettingsCard(title: "Timeline", icon: "play.rectangle") {
+        ModernSettingsCard(title: L10n(.uiTimeline), icon: "play.rectangle") {
             ModernToggleRow(
-                title: "Show video controls",
-                subtitle: "Display play/pause button in the timeline to auto-advance frames",
+                title: L10n(.uiShowVideoControls),
+                subtitle: L10n(.uiDisplayPlayPauseButtonInTheTimeline),
                 isOn: $showVideoControls
             )
         }
@@ -113,36 +113,36 @@ extension SettingsView {
 
     @ViewBuilder
     var developerCard: some View {
-        ModernSettingsCard(title: "Developer", icon: "hammer") {
+        ModernSettingsCard(title: L10n(.uiDeveloper), icon: "hammer") {
             // Build info section
             VStack(alignment: .leading, spacing: 6) {
-                Text("Build Info")
+                Text(L10n(.uiBuildInfo))
                     .font(.retraceCaption2Medium)
                     .foregroundColor(.retraceSecondary)
 
-                buildInfoRow(label: "Version", value: BuildInfo.fullVersion)
-                buildInfoRow(label: "Build Type", value: AdvancedSettingsViewModel.buildTypeText(isDevBuild: BuildInfo.isDevBuild))
+                buildInfoRow(label: L10n(.uiVersion), value: BuildInfo.fullVersion)
+                buildInfoRow(label: L10n(.uiBuildType), value: AdvancedSettingsViewModel.buildTypeText(isDevBuild: BuildInfo.isDevBuild))
                 if AdvancedSettingsViewModel.shouldShowForkRow(isDevBuild: BuildInfo.isDevBuild, forkName: BuildInfo.forkName) {
-                    buildInfoRow(label: "Fork", value: BuildInfo.forkName)
+                    buildInfoRow(label: L10n(.uiFork), value: BuildInfo.forkName)
                 }
-                buildInfoRow(label: "Git Commit", value: BuildInfo.gitCommit, fullValue: BuildInfo.gitCommitFull, url: BuildInfo.commitURL)
-                buildInfoRow(label: "Branch", value: BuildInfo.gitBranch)
-                buildInfoRow(label: "Build Date", value: BuildInfo.buildDate)
-                buildInfoRow(label: "Config", value: BuildInfo.buildConfig)
+                buildInfoRow(label: L10n(.uiGitCommit), value: BuildInfo.gitCommit, fullValue: BuildInfo.gitCommitFull, url: BuildInfo.commitURL)
+                buildInfoRow(label: L10n(.uiBranch), value: BuildInfo.gitBranch)
+                buildInfoRow(label: L10n(.uiBuildDate), value: BuildInfo.buildDate)
+                buildInfoRow(label: L10n(.uiConfig), value: BuildInfo.buildConfig)
             }
 
             Divider()
                 .padding(.vertical, 8)
 
             ModernToggleRow(
-                title: "Show frame card in UI",
-                subtitle: "Display the debug frame card with frame IDs and media diagnostics in the timeline",
+                title: L10n(.uiShowFrameCardInUI),
+                subtitle: L10n(.uiDisplayTheDebugFrameCardWithFrame),
                 isOn: $showFrameIDs
             )
 
             ModernToggleRow(
-                title: "Enable frame ID search",
-                subtitle: "Allow jumping to frames by ID in the Go to panel",
+                title: L10n(.uiEnableFrameIDSearch),
+                subtitle: L10n(.uiAllowJumpingToFramesByIDIn),
                 isOn: $enableFrameIDSearch
             )
 
@@ -150,13 +150,13 @@ extension SettingsView {
                 .padding(.vertical, 8)
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("Terminal")
+                Text(L10n(.uiTerminal))
                     .font(.retraceCaption2Medium)
                     .foregroundColor(.retraceSecondary)
 
                 ModernToggleRow(
-                    title: "Show CLI installation controls",
-                    subtitle: "Install or repair the terminal command below. Turning this off does not uninstall an existing command.",
+                    title: L10n(.uiShowCLIInstallationControls),
+                    subtitle: L10n(.uiInstallOrRepairTheTerminalCommandBelow),
                     isOn: $enableRetraceCLI
                 )
                 .onChange(of: enableRetraceCLI) { enabled in
@@ -179,7 +179,7 @@ extension SettingsView {
                         .foregroundColor(.retraceSecondary)
 
                     buildInfoRow(label: "Command", value: retraceCLIStatus.launcherPath)
-                    buildInfoRow(label: "Bundled CLI", value: retraceCLIStatus.bundledCLIExecutablePath)
+                    buildInfoRow(label: L10n(.uiBundledCLI), value: retraceCLIStatus.bundledCLIExecutablePath)
                 }
 
                 HStack(spacing: 10) {
@@ -211,14 +211,14 @@ extension SettingsView {
                     .disabled(!canRemoveRetraceCLI)
                 }
 
-                Text("After installation, run `\(CLILauncherManager.defaultCommandName) help` in Terminal. `\(CLILauncherManager.defaultSupportedAppBundlePath)` is the supported install location.")
+                Text(L10n(.uiAfterInstallationRun0HelpInTerminal, "\(CLILauncherManager.defaultCommandName)", "\(CLILauncherManager.defaultSupportedAppBundlePath)"))
                     .font(.retraceCaption2)
                     .foregroundColor(.retraceSecondary.opacity(0.75))
             }
 
             // Temporarily disabled while overlay diffing behavior is under investigation.
 
-            ModernButton(title: "Show Database Schema", icon: "doc.text", style: .secondary) {
+            ModernButton(title: L10n(.uiShowDatabaseSchema), icon: "doc.text", style: .secondary) {
                 loadDatabaseSchema()
                 showingDatabaseSchema = true
             }
@@ -230,7 +230,7 @@ extension SettingsView {
                 Divider()
                     .padding(.vertical, 8)
 
-                ModernButton(title: "Reset Master Key", icon: "key.horizontal", style: .danger) {
+                ModernButton(title: L10n(.uiResetMasterKey), icon: "key.horizontal", style: .danger) {
                     resetMasterKeyForDebug()
                 }
             }
@@ -269,31 +269,31 @@ extension SettingsView {
 
     @ViewBuilder
     var dangerZoneCard: some View {
-        ModernSettingsCard(title: "Danger Zone", icon: "exclamationmark.triangle", dangerous: true) {
+        ModernSettingsCard(title: L10n(.uiDangerZone), icon: "exclamationmark.triangle", dangerous: true) {
             HStack(spacing: 12) {
-                ModernButton(title: "Reset All Settings", icon: "arrow.counterclockwise", style: .danger) {
+                ModernButton(title: L10n(.uiResetAllSettings), icon: "arrow.counterclockwise", style: .danger) {
                     showingResetConfirmation = true
                 }
-                ModernButton(title: "Delete All Data", icon: "trash", style: .danger) {
+                ModernButton(title: L10n(.uiDeleteAllData), icon: "trash", style: .danger) {
                     showingDeleteConfirmation = true
                 }
             }
         }
-        .alert("Reset All Settings?", isPresented: $showingResetConfirmation) {
-            Button("Cancel", role: .cancel) {}
-            Button("Reset", role: .destructive) {
+        .alert(L10n(.uiResetAllSettings2), isPresented: $showingResetConfirmation) {
+            Button(L10n(.uiCancel), role: .cancel) {}
+            Button(L10n(.uiReset), role: .destructive) {
                 resetAllSettings()
             }
         } message: {
-            Text("This will reset all settings to their defaults. Your recordings will not be deleted.")
+            Text(L10n(.uiThisWillResetAllSettingsToTheir))
         }
-        .alert("Delete All Data?", isPresented: $showingDeleteConfirmation) {
-            Button("Cancel", role: .cancel) {}
-            Button("Delete", role: .destructive) {
+        .alert(L10n(.uiDeleteAllData2), isPresented: $showingDeleteConfirmation) {
+            Button(L10n(.uiCancel), role: .cancel) {}
+            Button(L10n(.uiDelete), role: .destructive) {
                 deleteAllData()
             }
         } message: {
-            Text("This will permanently delete all your recordings and data. This action cannot be undone.")
+            Text(L10n(.uiThisWillPermanentlyDeleteAllYourRecordings))
         }
     }
 

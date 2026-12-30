@@ -2,13 +2,14 @@ import SwiftUI
 import AppKit
 
 struct DatabaseSchemaView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let schemaText: String
     @Binding var isPresented: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Database Schema")
+                Text(L10n(.uiDatabaseSchema))
                     .font(.retraceTitle3)
                     .foregroundColor(.retracePrimary)
 
@@ -47,7 +48,7 @@ struct DatabaseSchemaView: View {
                 }) {
                     HStack(spacing: 6) {
                         Image(systemName: "doc.on.doc")
-                        Text("Copy to Clipboard")
+                        Text(L10n(.uiCopyToClipboard))
                     }
                     .font(.retraceCalloutMedium)
                 }

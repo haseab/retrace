@@ -19,11 +19,11 @@ extension SettingsView {
         .task {
             await loadTagsForSettings()
         }
-        .alert("Delete Tag", isPresented: $showTagDeleteConfirmation, presenting: tagToDelete) { tag in
-            Button("Cancel", role: .cancel) {
+        .alert(L10n(.uiDeleteTag), isPresented: $showTagDeleteConfirmation, presenting: tagToDelete) { tag in
+            Button(L10n(.uiCancel), role: .cancel) {
                 tagToDelete = nil
             }
-            Button("Delete", role: .destructive) {
+            Button(L10n(.uiDelete), role: .destructive) {
                 Task {
                     await deleteTag(tag)
                 }
@@ -31,7 +31,7 @@ extension SettingsView {
         } message: { tag in
             let count = tagSegmentCounts[tag.id] ?? 0
             if count == 0 {
-                Text("This tag is not applied to any segments.")
+                Text(L10n(.uiThisTagIsNotAppliedToAny))
             } else {
                 Text("This tag is applied to \(count) segment\(count == 1 ? "" : "s"). The segments will remain, but the tag will be removed from them.")
             }
@@ -42,16 +42,16 @@ extension SettingsView {
 
     @ViewBuilder
     var manageTagsCard: some View {
-        ModernSettingsCard(title: "Manage Tags", icon: "tag") {
+        ModernSettingsCard(title: L10n(.uiManageTags), icon: "tag") {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Create and manage tags for organizing your recordings. Choose a color for each tag to make it easier to scan across the app.")
+                    Text(L10n(.uiCreateAndManageTagsForOrganizingYour))
                         .font(.retraceCaption)
                         .foregroundColor(.retraceSecondary)
 
                     // Create tag section
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
-                            TextField("Tag name", text: $newTagName)
+                            TextField(L10n(.uiTagName), text: $newTagName)
                                 .textFieldStyle(.plain)
                                 .font(.retraceCallout)
                                 .foregroundColor(.retracePrimary)
@@ -119,7 +119,7 @@ extension SettingsView {
                                 Image(systemName: "tag.slash")
                                     .font(.system(size: 24))
                                     .foregroundColor(.retraceSecondary.opacity(0.5))
-                                Text("No tags created yet")
+                                Text(L10n(.uiNoTagsCreatedYet))
                                     .font(.retraceCaption2)
                                     .foregroundColor(.retraceSecondary.opacity(0.6))
                             }

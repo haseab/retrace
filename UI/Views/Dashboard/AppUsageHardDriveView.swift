@@ -4,6 +4,7 @@ import Shared
 
 /// Treemap visualization for app usage - apps shown as blocks proportional to usage time
 struct AppUsageHardDriveView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let apps: [AppUsageData]
     let totalTime: TimeInterval
     var onAppTapped: ((AppUsageData) -> Void)? = nil
@@ -160,7 +161,7 @@ struct AppUsageHardDriveView: View {
                 .frame(width: 36, height: 36)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Placeholder")
+                Text(L10n(.uiPlaceholder))
                     .font(.retraceCalloutBold)
 
                 HStack(spacing: 8) {
@@ -170,7 +171,7 @@ struct AppUsageHardDriveView: View {
                     Text("0.0%")
                         .font(.retraceCaptionMedium)
                     Text("•")
-                    Text("0 tabs")
+                    Text(L10n(.ui0Tabs))
                         .font(.retraceCaption2)
                 }
             }

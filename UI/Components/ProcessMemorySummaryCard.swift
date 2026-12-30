@@ -3,6 +3,7 @@ import SwiftUI
 import Shared
 
 struct ProcessMemorySummaryCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     private static let memoryRowsPageSize = 10
     private static let memoryRowsContainerHeight: CGFloat = 268
     private static let tableLeadingPadding: CGFloat = 6
@@ -48,7 +49,7 @@ struct ProcessMemorySummaryCard: View {
                     .foregroundColor(.retraceSecondary)
 
                 HStack(spacing: 3) {
-                    Text("Memory Log")
+                    Text(L10n(.uiMemoryLog))
                         .font(.retraceCalloutBold)
                         .foregroundColor(.retracePrimary)
                     Text("*")
@@ -66,7 +67,7 @@ struct ProcessMemorySummaryCard: View {
                 .background(Color.white.opacity(0.06))
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("Avg and Peak are sampled across the visible 12h window. Now is the latest sample.")
+                Text(L10n(.uiAvgAndPeakAreSampledAcrossThe))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.retraceSecondary.opacity(0.9))
 
@@ -84,19 +85,19 @@ struct ProcessMemorySummaryCard: View {
 
                     VStack(spacing: 0) {
                         HStack {
-                            Text("Top memory owners")
+                            Text(L10n(.uiTopMemoryOwners))
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundColor(.retraceSecondary.opacity(0.7))
                             Spacer()
-                            Text("Now")
+                            Text(L10n(.uiNow))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(.retraceSecondary.opacity(0.7))
                             .frame(width: 66, alignment: .trailing)
-                            Text("Avg")
+                            Text(L10n(.uiAvg))
                             .font(.system(size: 10, weight: .bold))
                             .foregroundColor(.retraceAccent.opacity(0.95))
                             .frame(width: 66, alignment: .trailing)
-                            Text("Peak")
+                            Text(L10n(.uiPeak))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(.retraceSecondary.opacity(0.7))
                             .frame(width: 66, alignment: .trailing)
@@ -158,7 +159,7 @@ struct ProcessMemorySummaryCard: View {
                         if presentation.hasMoreRows {
                             HStack {
                                 Spacer()
-                                Button("Load 10 more") {
+                                Button(L10n(.uiLoad10More)) {
                                     cardController.loadMore(totalRows: presentation.totalRows)
                                 }
                                 .buttonStyle(.plain)
@@ -184,7 +185,7 @@ struct ProcessMemorySummaryCard: View {
                     HStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("No recent process memory history yet. Sampling now...")
+                        Text(L10n(.uiNoRecentProcessMemoryHistoryYetSampling))
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary)
                     }
@@ -280,7 +281,7 @@ struct ProcessMemorySummaryCard: View {
                 .lineLimit(1)
 
             if displayedRow.isPinnedRetrace && showsOCRBacklogAttribution {
-                Text("OCR running")
+                Text(L10n(.uiOCRRunning))
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundColor(.retraceAccent.opacity(0.98))
                     .padding(.horizontal, 6)
@@ -386,7 +387,7 @@ struct ProcessMemorySummaryCard: View {
 
     private var memoryUsageGuidePanel: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Avg Memory Usage Guide")
+            Text(L10n(.uiAvgMemoryUsageGuide))
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.retracePrimary)
                 .padding(.bottom, 4)
@@ -395,7 +396,7 @@ struct ProcessMemorySummaryCard: View {
                 .padding(.top, 4)
             memoryBoundaryValueRow
 
-            Text("Retrace expands into explicit, inferred, and unattributed memory. Each category expands into families, then individual ledger components.")
+            Text(L10n(.uiRetraceExpandsIntoExplicitInferredAndUnattributed))
                 .font(.system(size: 10))
                 .foregroundColor(.retraceSecondary.opacity(0.88))
                 .lineLimit(nil)
@@ -403,7 +404,7 @@ struct ProcessMemorySummaryCard: View {
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 4)
-            Text("However Retrace's process should be consistent across different process tools")
+            Text(L10n(.uiHoweverRetraceSProcessShouldBeConsistent))
                 .font(.system(size: 10))
                 .foregroundColor(.retraceSecondary.opacity(0.88))
                 .lineLimit(nil)
@@ -456,7 +457,7 @@ struct ProcessMemorySummaryCard: View {
                 }
                 .allowsHitTesting(false)
             }
-            .accessibilityLabel("Memory usage guide scale")
+            .accessibilityLabel(L10n(.uiMemoryUsageGuideScale))
             .accessibilityValue("Thresholds at 1 and 2 gigabytes, with lower memory usage better")
     }
 
@@ -465,18 +466,18 @@ struct ProcessMemorySummaryCard: View {
             let width = geometry.size.width
             ZStack(alignment: .leading) {
                 HStack {
-                    Text("Good")
+                    Text(L10n(.uiGood))
                         .font(.system(size: 10, weight: .semibold))
                     Spacer()
-                    Text("Bad")
+                    Text(L10n(.uiBad))
                         .font(.system(size: 10, weight: .semibold))
                 }
 
-                Text("1.0 GB")
+                Text(L10n(.ui10GB))
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .frame(width: 52, alignment: .center)
                     .offset(x: max(0, (width * 0.33) - 26))
-                Text("2.0 GB")
+                Text(L10n(.ui20GB))
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .frame(width: 52, alignment: .center)
                     .offset(x: max(0, (width * 0.66) - 26))

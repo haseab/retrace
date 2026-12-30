@@ -24,13 +24,13 @@ extension SettingsView {
 
     @ViewBuilder
     var rewindDataCard: some View {
-        ModernSettingsCard(title: "Rewind Data") {
+        ModernSettingsCard(title: L10n(.uiRewindData)) {
             RewindSettingsLogoIcon()
         } content: {
             VStack(alignment: .leading, spacing: 16) {
                 ModernToggleRow(
-                    title: "Use Rewind data",
-                    subtitle: "Show your old Rewind recordings in the timeline",
+                    title: L10n(.uiUseRewindData2),
+                    subtitle: L10n(.uiShowYourOldRewindRecordingsInThe),
                     isOn: Binding(
                         get: { useRewindData },
                         set: { newValue in
@@ -60,10 +60,10 @@ extension SettingsView {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .center) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Rewind cutoff date")
+                            Text(L10n(.uiRewindCutoffDate))
                                 .font(.retraceCalloutMedium)
                                 .foregroundColor(.retracePrimary)
-                            Text("Only Rewind frames before this date are shown. We use the start of the selected day. Default is \(defaultRewindCutoffDateDescription).")
+                            Text(L10n(.uiOnlyRewindFramesBeforeThisDateAre, "\(defaultRewindCutoffDateDescription)"))
                                 .font(.retraceCaption2)
                                 .foregroundColor(.retraceSecondary.opacity(0.8))
                         }
@@ -110,7 +110,7 @@ extension SettingsView {
                                 HStack(spacing: 4) {
                                     Image(systemName: "arrow.counterclockwise")
                                         .font(.system(size: 10))
-                                    Text("Reset to Default")
+                                    Text(L10n(.uiResetToDefault))
                                         .font(.retraceCaption2)
                                 }
                                 .foregroundColor(.white.opacity(0.7))
@@ -122,7 +122,7 @@ extension SettingsView {
                         if isRefreshingRewindCutoff {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("Updating...")
+                            Text(L10n(.uiUpdating))
                                 .font(.retraceCaption2)
                                 .foregroundColor(.retraceSecondary)
                         }
@@ -136,7 +136,7 @@ extension SettingsView {
 
     @ViewBuilder
     var databaseLocationsCard: some View {
-        ModernSettingsCard(title: "Database Locations", icon: "externaldrive") {
+        ModernSettingsCard(title: L10n(.uiDatabaseLocations), icon: "externaldrive") {
                 VStack(alignment: .leading, spacing: 16) {
                     // Warning when recording is active (only for Retrace)
                     if coordinatorWrapper.isRunning {
@@ -144,7 +144,7 @@ extension SettingsView {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundColor(.orange)
                                 .font(.system(size: 12))
-                            Text("Stop recording to change Retrace database location")
+                            Text(L10n(.uiStopRecordingToChangeRetraceDatabaseLocation))
                                 .font(.retraceCaption)
                                 .foregroundColor(.retraceSecondary)
                         }
@@ -159,7 +159,7 @@ extension SettingsView {
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
-                                    Text("Retrace Database Folder")
+                                    Text(L10n(.uiRetraceDatabaseFolder))
                                         .font(.retraceCalloutMedium)
                                         .foregroundColor(.retracePrimary)
                                     PingDotView(
@@ -175,14 +175,14 @@ extension SettingsView {
                                         .lineLimit(1)
                                         .truncationMode(.middle)
                                     if !retraceDBAccessible {
-                                        Text("(not found)")
+                                        Text(L10n(.uiNotFound))
                                             .font(.retraceCaption2)
                                             .foregroundColor(.orange)
                                     }
                                 }
                             }
                             Spacer()
-                            Button("Choose Folder...") {
+                            Button(L10n(.uiChooseFolder)) {
                                 selectRetraceDBLocation()
                             }
                             .buttonStyle(.bordered)
@@ -190,14 +190,14 @@ extension SettingsView {
                             .disabled(coordinatorWrapper.isRunning)
                             .help(coordinatorWrapper.isRunning ? "Stop recording to change Retrace database location" : "Select a folder to store the Retrace database")
                         }
-                        Text("Select a folder where retrace.db will be stored")
+                        Text(L10n(.uiDisplaySelectAFolderWhereRetraceDb))
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary.opacity(0.7))
 
                         // Restart prompt directly under Retrace Database if it changed
                         if retraceDBLocationChanged {
                             HStack(spacing: 8) {
-                                Text("Restart the app to apply Retrace database changes")
+                                Text(L10n(.uiRestartTheAppToApplyRetraceDatabase))
                                     .font(.retraceCaption)
                                     .foregroundColor(.retraceSecondary)
                                 Spacer()
@@ -205,7 +205,7 @@ extension SettingsView {
                                     HStack(spacing: 4) {
                                         Image(systemName: "arrow.clockwise")
                                             .font(.system(size: 10))
-                                        Text("Restart")
+                                        Text(L10n(.uiRestart))
                                             .font(.retraceCaption)
                                     }
                                 }
@@ -228,7 +228,7 @@ extension SettingsView {
                             HStack {
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack(spacing: 6) {
-                                        Text("Rewind Database Folder")
+                                        Text(L10n(.uiRewindDatabaseFolder))
                                             .font(.retraceCalloutMedium)
                                             .foregroundColor(.retracePrimary)
                                         PingDotView(
@@ -244,21 +244,21 @@ extension SettingsView {
                                             .lineLimit(1)
                                             .truncationMode(.middle)
                                         if !rewindDBAccessible {
-                                            Text("(not found)")
+                                            Text(L10n(.uiNotFound))
                                                 .font(.retraceCaption2)
                                                 .foregroundColor(.orange)
                                         }
                                     }
                                 }
                                 Spacer()
-                                Button("Choose Folder...") {
+                                Button(L10n(.uiChooseFolder)) {
                                     selectRewindDBLocation()
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.regular)
                                 .help("Select the folder containing Rewind's db-enc.sqlite3 file")
                             }
-                            Text("Select the folder containing db-enc.sqlite3 (chunks folder should be in the same directory)")
+                            Text(L10n(.uiDisplaySelectTheFolderContainingDbEnc))
                                 .font(.retraceCaption2)
                                 .foregroundColor(.retraceSecondary.opacity(0.7))
                         }
@@ -272,7 +272,7 @@ extension SettingsView {
                             HStack(spacing: 6) {
                                 Image(systemName: "arrow.counterclockwise")
                                     .font(.system(size: 12))
-                                Text("Reset to Defaults")
+                                Text(L10n(.uiResetToDefaults))
                                     .font(.retraceCalloutMedium)
                             }
                         }
@@ -287,15 +287,15 @@ extension SettingsView {
 
     @ViewBuilder
     var retentionPolicyCard: some View {
-        ModernSettingsCard(title: "Retention Policy", icon: "calendar.badge.clock") {
+        ModernSettingsCard(title: L10n(.uiRetentionPolicy), icon: "calendar.badge.clock") {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Keep recordings for")
+                        Text(L10n(.uiKeepRecordingsFor))
                             .font(.retraceCalloutMedium)
                                 .foregroundColor(.retracePrimary)
                             if useRewindData {
-                                Text("Only applies to Retrace data, not Rewind data.")
+                                Text(L10n(.uiOnlyAppliesToRetraceDataNotRewind))
                                     .foregroundColor(.retraceSecondary)
                                     .font(.retraceCaption)
                             }
@@ -361,7 +361,7 @@ extension SettingsView {
                                 HStack(spacing: 4) {
                                     Image(systemName: "arrow.counterclockwise")
                                         .font(.system(size: 10))
-                                    Text("Reset to Default")
+                                    Text(L10n(.uiResetToDefault))
                                         .font(.retraceCaption2)
                                 }
                                 .foregroundColor(.white.opacity(0.7))
@@ -373,11 +373,11 @@ extension SettingsView {
                     if retentionSettingChanged {
                         VStack(spacing: 8) {
                             HStack {
-                                Text("Changes will take effect within an hour or on next launch")
+                                Text(L10n(.uiChangesWillTakeEffectWithinAnHour))
                                     .font(.retraceCaption)
                                     .foregroundColor(.retraceSecondary)
                                 Spacer()
-                                Button("Restart Now") {
+                                Button(L10n(.uiRestartNow)) {
                                     dismissRetentionChangeNotification()
                                     restartApp()
                                 }
@@ -539,13 +539,13 @@ extension SettingsView {
         // .onAppear {
         //     loadRetentionExclusionData()
         // }
-        .alert("Change Retention Policy?", isPresented: $showRetentionConfirmation) {
-            Button("Cancel", role: .cancel) {
+        .alert(L10n(.uiChangeRetentionPolicy), isPresented: $showRetentionConfirmation) {
+            Button(L10n(.uiCancel), role: .cancel) {
                 // Reset preview to original value
                 previewRetentionDays = nil
                 pendingRetentionDays = nil
             }
-            Button("Confirm", role: .destructive) {
+            Button(L10n(.uiConfirm), role: .destructive) {
                 if let newDays = pendingRetentionDays {
                     retentionDays = newDays
                     retentionSettingChanged = true
@@ -569,6 +569,7 @@ private struct RewindSettingsLogoIcon: View {
 }
 
 private struct RewindCutoffCalendarTrigger: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let selectedDate: Date
     let isDisabled: Bool
     let onApply: (Date) -> Void
@@ -654,7 +655,7 @@ private struct RewindCutoffCalendarTrigger: View {
                 .background(Color.white.opacity(0.1))
 
             HStack {
-                Button("Today") {
+                Button(L10n(.uiToday)) {
                     let today = clamp(Date())
                     draftSelection = today
                     displayedMonth = monthAnchor(for: today)
@@ -665,14 +666,14 @@ private struct RewindCutoffCalendarTrigger: View {
 
                 Spacer()
 
-                Button("Cancel") {
+                Button(L10n(.uiCancel)) {
                     closeWithoutSaving()
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.white.opacity(0.68))
 
-                Button("Apply") {
+                Button(L10n(.uiApply)) {
                     commitSelection()
                 }
                 .buttonStyle(.plain)
@@ -722,7 +723,7 @@ private struct RewindCutoffCalendarTrigger: View {
         VStack(spacing: 0) {
             HStack {
                 Spacer()
-                Text("Choose Cutoff Date")
+                Text(L10n(.uiChooseCutoffDate))
                     .font(.retraceCalloutBold)
                     .foregroundColor(.white)
                 Spacer()

@@ -44,9 +44,9 @@ extension SettingsView {
 
     @ViewBuilder
     var phraseLevelRedactionCard: some View {
-        ModernSettingsCard(title: "Phrase Level Redaction", icon: "text.viewfinder") {
+        ModernSettingsCard(title: L10n(.uiPhraseLevelRedaction), icon: "text.viewfinder") {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Protect matching words and phrases with scrambling or permanent redaction.")
+                Text(L10n(.uiProtectMatchingWordsAndPhrasesWithScrambling))
                     .font(.retraceCaption)
                     .foregroundColor(.retraceSecondary)
 
@@ -57,7 +57,7 @@ extension SettingsView {
                     ))
 
                     ModernToggleRow(
-                        title: "Redact on Keyword",
+                        title: L10n(.uiRedactOnKeyword),
                         subtitle: phraseLevelRedactionModeRaw == PhraseRedactionMode.permanent.rawValue
                             ? "Remove matching text and pixels without retaining a recoverable copy"
                             : (hasMasterKeyInKeychain ? "Scramble matches using your master key" : "Requires a master key in Keychain"),
@@ -69,12 +69,12 @@ extension SettingsView {
                             .background(Color.white.opacity(0.08))
 
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Keywords and phrases")
+                            Text(L10n(.uiKeywordsAndPhrases))
                                 .font(.retraceCaptionBold)
                                 .foregroundColor(.retraceSecondary)
 
                             HStack(spacing: 10) {
-                                TextField("Type a phrase and press Return", text: $phraseLevelRedactionInput)
+                                TextField(L10n(.uiTypeAPhraseAndPressReturn), text: $phraseLevelRedactionInput)
                                     .textFieldStyle(.plain)
                                     .font(.retraceCallout)
                                     .padding(.horizontal, 12)
@@ -91,7 +91,7 @@ extension SettingsView {
                                         addPhraseLevelRedactionPhrase()
                                     }
 
-                                Button("Add") {
+                                Button(L10n(.uiAdd)) {
                                     addPhraseLevelRedactionPhrase()
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -101,7 +101,7 @@ extension SettingsView {
                         }
 
                         if phraseLevelRedactionPhrases.isEmpty {
-                            Text("No keywords configured yet.")
+                            Text(L10n(.uiNoKeywordsConfiguredYet))
                                 .font(.retraceCaption)
                                 .foregroundColor(.retraceSecondary.opacity(0.8))
                         } else {

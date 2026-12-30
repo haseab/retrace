@@ -32,6 +32,24 @@ Retrace is an open source alternative to Rewind AI that gives you photographic m
 - **Advanced keyboard shortcuts** - More customizable shortcuts
 - **Decrypt and backup Rewind database** - Export your Rewind data
 
+## Interface language
+
+Open **Settings > General > Language**. Choose System to follow the preferred language at launch, select a language, or choose English to restore the original interface. Retrace ships English. Language packs are local community contributions and may be incomplete.
+
+On macOS 15 or later, choose a supported language and enable **Translate on this Mac**. Apple may ask to download the languages. Keep the card open during translation. Reopen it to fill gaps after an update. Retrace caches translations locally. Turning the switch off hides the automatic translations.
+
+### Make a language pack with your AI
+
+1. Choose **Export translation kit** and a destination folder. Use **Export missing** for a smaller update covering new, changed or untranslated community entries. The kit contains only built-in interface strings, with numbered placeholders for dynamic values.
+2. Open just the exported folder in your AI editor. For example, ask it the following.
+
+   > Follow AGENTS.md. Translate every entry in template.json into Simplified Chinese (zh-Hans). Work in batches if needed. Write translated.json, verify it against schema.json and check the source text, IDs and placeholders before finishing.
+
+3. Substitute your target language and tag. Review the result carefully, especially consent and deletion prompts. Share only the JSON file. No app rebuild or pull request is required.
+4. Choose **Import JSON** and select a trusted file. Retrace activates its language. Imports merge by ID. Current community entries take priority over Apple translations, with English as the fallback. **Remove overrides** clears that language’s community entries.
+
+The version 1 format accepts a two- or three-letter lowercase language code with an optional script and region, such as `fr`, `zh-Hant` or `pt-BR`. Keep the file under 8 MiB and each translated value within 4096 UTF-8 bytes. Leave unfinished values empty. Include at least one current translation. Duplicate IDs or invalid placeholders reject the import. Unknown and outdated entries are skipped. The coverage counter measures catalog entries. Some dynamic messages, system dialogs and developer diagnostics remain outside the catalog.
+
 ## Architecture
 
 **Data Flow:**
