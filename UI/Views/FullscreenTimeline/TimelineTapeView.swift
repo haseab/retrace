@@ -558,6 +558,7 @@ public struct TimelineTapeView: View {
     }
 
     private struct BlockIndicatorsOverlay: View, Equatable {
+        @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
         let block: AppBlock
         let blockWidth: CGFloat
         let emphasized: Bool

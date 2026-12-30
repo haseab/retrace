@@ -435,6 +435,11 @@ public struct SettingsView: View {
         }
         .frame(minWidth: settingsMinWidth, minHeight: 650)
         .background(settingsBackground)
+        .background {
+            if #available(macOS 15, *) {
+                LanguageTranslationHost(record: recordLanguageAction)
+            }
+        }
     }
 
     var settingsBodyBase: some View {

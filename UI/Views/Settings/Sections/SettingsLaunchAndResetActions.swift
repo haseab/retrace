@@ -388,6 +388,8 @@ extension SettingsView {
 
     /// Reset all General settings to defaults
     func resetGeneralSettings() {
+        Task { await LanguageSettings.shared.reset() }
+
         // Keyboard shortcuts
         let timelineValue = SettingsShortcutKey(from: .defaultTimeline)
         let dashboardValue = SettingsShortcutKey(from: .defaultDashboard)

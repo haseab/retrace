@@ -50,9 +50,9 @@ struct LanguageSettingsCard: View {
                             }
                         }))
                         Text(L10n(.uiAppleMayAskToDownloadLanguagesOnly)).foregroundStyle(.secondary)
-                        if let token = model.request {
-                            AppleInterfaceTranslation(model: model, token: token, record: record)
-                                .id(token)
+                        if model.request != nil {
+                            ProgressView(value: Double(model.snapshot.values.count + model.progress),
+                                         total: Double(InterfaceCopy.allCases.count))
                         } else if model.automatic && model.snapshot.values.count < InterfaceCopy.allCases.count {
                             Button(L10n(.uiRetry)) {
                                 record("retry", "started")
@@ -133,6 +133,20 @@ struct LanguageSettingsCard: View {
     }
 }
 
+// General and search can display two cards. Host one session above both.
+@available(macOS 15, *)
+@MainActor
+struct LanguageTranslationHost: View {
+    @ObservedObject var model: LanguageSettings = .shared
+    let record: (String, String) -> Void
+
+    var body: some View {
+        if let token = model.request {
+            AppleInterfaceTranslation(model: model, token: token, record: record).id(token)
+        }
+    }
+}
+
 @available(macOS 15, *)
 @MainActor
 private struct AppleInterfaceTranslation: View {
@@ -142,7 +156,7 @@ private struct AppleInterfaceTranslation: View {
     @State private var configuration: TranslationSession.Configuration?
 
     var body: some View {
-        ProgressView(value: Double(model.snapshot.values.count + model.progress), total: Double(InterfaceCopy.allCases.count))
+        Color.clear.frame(width: 1, height: 1)
             .task {
                 let source = Locale.Language(identifier: "en")
                 let target = Locale.Language(identifier: model.language)
@@ -164,7 +178,11 @@ private struct AppleInterfaceTranslation: View {
 @available(macOS 15, *)
 extension LanguageSettings {
     func translate(_ session: TranslationSession, token: UUID, record: (String, String) -> Void) async {
-        guard self.request == token else { return }
+        guard request == token, translatingRequest != token else { return }
+        translatingRequest = token
+        defer {
+            if translatingRequest == token { translatingRequest = nil }
+        }
         let language = self.language
         do {
             try await session.prepareTranslation()

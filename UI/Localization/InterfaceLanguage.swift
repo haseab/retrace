@@ -42,6 +42,7 @@ final class LanguageSettings: ObservableObject {
     @Published var message = ""
     @Published var progress = 0
     private var generation = UUID()
+    var translatingRequest: UUID?
 
     var language: String { Self.resolve(selection) }
 
@@ -75,6 +76,17 @@ final class LanguageSettings: ObservableObject {
     func enable(_ enabled: Bool) async {
         automatic = enabled
         defaults.set(enabled, forKey: "translateInterface." + language)
+        message = ""
+        await refresh()
+    }
+
+    func reset() async {
+        defaults.removeObject(forKey: "interfaceLanguage")
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("translateInterface.") {
+            defaults.removeObject(forKey: key)
+        }
+        selection = "system"
+        automatic = false
         message = ""
         await refresh()
     }

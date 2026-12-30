@@ -13,10 +13,12 @@ import UniformTypeIdentifiers
 
 extension SettingsView {
     var languageCard: some View {
-        LanguageSettingsCard { action, outcome in
-            UIMetricsRecorder.recordDictionary(coordinator: coordinatorWrapper.coordinator, type: .interfaceLanguage,
-                payload: ["action": action, "outcome": outcome])
-        }
+        LanguageSettingsCard(record: recordLanguageAction)
+    }
+
+    func recordLanguageAction(_ action: String, _ outcome: String) {
+        UIMetricsRecorder.recordDictionary(coordinator: coordinatorWrapper.coordinator, type: .interfaceLanguage,
+            payload: ["action": action, "outcome": outcome])
     }
 
     var generalSettings: some View {

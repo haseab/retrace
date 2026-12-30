@@ -108,7 +108,13 @@ extension InterfaceLanguageTests {
         XCTAssertGreaterThan(card.fittingSize.height, 50)
         await model.enable(true)
         let token = try XCTUnwrap(model.request)
-        await model.select("en")
+        await model.select("es")
+        await model.enable(true)
+        await model.reset()
+        XCTAssertEqual(model.selection, "system")
+        XCTAssertNil(defaults.string(forKey: "interfaceLanguage"))
+        XCTAssertFalse(defaults.bool(forKey: "translateInterface.fr"))
+        XCTAssertFalse(defaults.bool(forKey: "translateInterface.es"))
         await model.finish(token, error: .uiTranslationInterruptedRetryToResume)
         XCTAssertNil(model.request)
         XCTAssertTrue(model.message.isEmpty)
@@ -169,9 +175,15 @@ extension InterfaceLanguageTests {
         await model.enable(true)
         let token = try XCTUnwrap(model.request)
         let session = TranslationSession(installedSource: source, target: target)
-        await model.translate(session, token: token) { _, outcome in
-            XCTAssertTrue(["success", "partial"].contains(outcome))
+        var outcomes = [String]()
+        let first = Task { @MainActor in
+            await model.translate(session, token: token) { _, outcome in outcomes.append(outcome) }
         }
+        await Task.yield()
+        await model.translate(session, token: token) { _, outcome in outcomes.append(outcome) }
+        await first.value
+        XCTAssertEqual(outcomes.count, 1)
+        XCTAssertTrue(["success", "partial"].contains(outcomes.first ?? ""))
         XCTAssertGreaterThan(model.snapshot.values.count, InterfaceCopy.allCases.count / 2)
         let apple = interface.string(.uiDashboard)
         XCTAssertNotEqual(apple, "Dashboard")
