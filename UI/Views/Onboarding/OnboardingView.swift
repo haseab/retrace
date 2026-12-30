@@ -54,6 +54,7 @@ private enum AutomationPermissionProbeResult: Sendable {
 /// Step 9: Early Alpha / Safety info
 /// Step 10: Completion (prompts to test timeline)
 public struct OnboardingView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     // MARK: - Properties
 
@@ -289,7 +290,7 @@ public struct OnboardingView: View {
                 Button(action: goToPreviousOnboardingStep) {
                     HStack(spacing: .spacingS) {
                         Image(systemName: "chevron.left")
-                        Text("Back")
+                        Text(L10n(.uiBack))
                     }
                     .font(.retraceBody)
                     .foregroundColor(.retraceSecondary)
@@ -299,7 +300,7 @@ public struct OnboardingView: View {
                 // Invisible placeholder to maintain layout
                 HStack(spacing: .spacingS) {
                     Image(systemName: "chevron.left")
-                    Text("Back")
+                    Text(L10n(.uiBack))
                 }
                 .font(.retraceBody)
                 .foregroundColor(.clear)
@@ -322,7 +323,7 @@ public struct OnboardingView: View {
         case 2:
             // Creator features
             Button(action: { withAnimation { currentStep = 3 } }) {
-                Text("Continue")
+                Text(L10n(.uiContinue))
                     .font(.retraceHeadline)
                     .foregroundColor(.white)
                     .padding(.horizontal, .spacingL)
@@ -335,7 +336,7 @@ public struct OnboardingView: View {
         case 3:
             // Core permissions - requires screen recording + accessibility
             Button(action: { withAnimation { currentStep = 4 } }) {
-                Text("Continue")
+                Text(L10n(.uiContinue))
                     .font(.retraceHeadline)
                     .foregroundColor(.white)
                     .padding(.horizontal, .spacingL)
@@ -363,7 +364,7 @@ public struct OnboardingView: View {
                     }
                     withAnimation { currentStep = 5 }
                 }) {
-                    Text("Continue")
+                    Text(L10n(.uiContinue))
                         .font(.retraceHeadline)
                         .foregroundColor(.white)
                         .padding(.horizontal, .spacingL)
@@ -385,7 +386,7 @@ public struct OnboardingView: View {
         case 5:
             // Menu bar icon info
             Button(action: { withAnimation { currentStep = 6 } }) {
-                Text("Continue")
+                Text(L10n(.uiContinue))
                     .font(.retraceHeadline)
                     .foregroundColor(.white)
                     .padding(.horizontal, .spacingL)
@@ -399,7 +400,7 @@ public struct OnboardingView: View {
             // Launch at login - save setting and continue
             // Skip Rewind data step (7) if no Rewind data exists
             Button(action: continueFromLaunchAtLoginStep) {
-                Text("Continue")
+                Text(L10n(.uiContinue))
                     .font(.retraceHeadline)
                     .foregroundColor(.white)
                     .padding(.horizontal, .spacingL)
@@ -415,7 +416,7 @@ public struct OnboardingView: View {
         case 7:
             // Rewind data - requires selection if data exists
             Button(action: continueFromRewindStep) {
-                Text("Continue")
+                Text(L10n(.uiContinue))
                     .font(.retraceHeadline)
                     .foregroundColor(.white)
                     .padding(.horizontal, .spacingL)
@@ -441,7 +442,7 @@ public struct OnboardingView: View {
                 }
                 withAnimation { currentStep = 9 }
             }) {
-                Text("Continue")
+                Text(L10n(.uiContinue))
                     .font(.retraceHeadline)
                     .foregroundColor(.white)
                     .padding(.horizontal, .spacingL)
@@ -454,7 +455,7 @@ public struct OnboardingView: View {
         case 9:
             // Safety info
             Button(action: { withAnimation { currentStep = 10 } }) {
-                Text("Continue")
+                Text(L10n(.uiContinue))
                     .font(.retraceHeadline)
                     .foregroundColor(.white)
                     .padding(.horizontal, .spacingL)
@@ -479,7 +480,7 @@ public struct OnboardingView: View {
                     try? await coordinator.registerRewindSourceIfEnabled()
                 }
             }) {
-                Text("Finish")
+                Text(L10n(.uiFinish))
                     .font(.retraceHeadline)
                     .foregroundColor(.white)
                     .padding(.horizontal, .spacingL)
@@ -558,18 +559,18 @@ public struct OnboardingView: View {
             retraceLogo
                 .frame(width: 120, height: 120)
 
-            Text("Welcome to Retrace")
+            Text(L10n(.uiWelcomeToRetrace))
                 .font(.retraceDisplay2)
                 .foregroundColor(.retracePrimary)
 
-            Text("Remember anything.")
+            Text(L10n(.uiRememberAnything))
                 .font(.retraceBody)
                 .foregroundColor(.retraceSecondary)
                 .multilineTextAlignment(.center)
 
             // Get Started button centered in welcome step - goes to creator features
             Button(action: advanceFromWelcomeStep) {
-                Text("Get Started")
+                Text(L10n(.uiGetStarted))
                     .font(.retraceHeadline)
                     .foregroundColor(.white)
                     .padding(.horizontal, .spacingL)
@@ -689,11 +690,11 @@ public struct OnboardingView: View {
 
     private var corePermissionsStep: some View {
         VStack(spacing: .spacingXL) {
-            Text("Permission Required")
+            Text(L10n(.uiPermissionRequired))
                 .font(.retraceTitle)
                 .foregroundColor(.retracePrimary)
 
-            Text("Step 1 of 2: enable core permissions first.")
+            Text(L10n(.uiStep1Of2EnableCorePermissions))
                 .font(.retraceBody)
                 .foregroundColor(.retraceSecondary)
                 .multilineTextAlignment(.center)
@@ -702,8 +703,8 @@ public struct OnboardingView: View {
                 // Screen Recording Permission
                 permissionRow(
                     icon: "rectangle.inset.filled.and.person.filled",
-                    title: "Screen Recording",
-                    subtitle: "Required to capture your screen",
+                    title: L10n(.uiScreenRecording),
+                    subtitle: L10n(.uiRequiredToCaptureYourScreen),
                     isGranted: hasScreenRecordingPermission,
                     isDenied: screenRecordingDenied,
                     action: requestScreenRecording,
@@ -713,8 +714,8 @@ public struct OnboardingView: View {
                 // Accessibility Permission
                 permissionRow(
                     icon: "hand.point.up.braille",
-                    title: "Accessibility",
-                    subtitle: "Required to detect active windows and extract text",
+                    title: L10n(.uiAccessibility),
+                    subtitle: L10n(.uiRequiredToDetectActiveWindowsAndExtract),
                     isGranted: hasAccessibilityPermission,
                     action: requestAccessibility
                 )
@@ -727,13 +728,13 @@ public struct OnboardingView: View {
                 HStack(spacing: .spacingS) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(.retraceWarning)
-                    Text("Screen Recording and Accessibility are required to continue")
+                    Text(L10n(.uiScreenRecordingAndAccessibilityAreRequiredTo))
                         .font(.retraceCaption)
                         .foregroundColor(.retraceWarning)
                 }
             }
 
-            Text("Next: App URL permissions on the following step.")
+            Text(L10n(.uiNextAppURLPermissionsOnTheFollowing))
                 .font(.retraceCaption)
                 .foregroundColor(.retraceSecondary)
 
@@ -754,11 +755,11 @@ public struct OnboardingView: View {
 
     private var appURLPermissionsStep: some View {
         VStack(spacing: .spacingXL) {
-            Text("App URL Permissions")
+            Text(L10n(.uiAppURLPermissions))
                 .font(.retraceTitle)
                 .foregroundColor(.retracePrimary)
 
-            Text("Step 2 of 2: allow Retrace to Extract the URL out of the Following websites.")
+            Text(L10n(.uiStep2Of2AllowRetraceTo))
                 .font(.retraceBody)
                 .foregroundColor(.retraceSecondary)
                 .multilineTextAlignment(.center)
@@ -781,16 +782,16 @@ public struct OnboardingView: View {
             stopAutomationWorkspaceObservation()
             cancelAllAutomationPreflightIconLoads()
         }
-        .alert("Launch and Allow All Apps?", isPresented: $showBulkAllowAllConfirmation) {
-            Button("Cancel", role: .cancel) {}
-            Button("Continue") {
+        .alert(L10n(.uiLaunchAndAllowAllApps), isPresented: $showBulkAllowAllConfirmation) {
+            Button(L10n(.uiCancel), role: .cancel) {}
+            Button(L10n(.uiContinue)) {
                 Task {
                     await bulkAllowAllAutomationTargetsConfirmed()
                 }
             }
         } message: {
             if bulkAllowAllLaunchPreviewNames.isEmpty {
-                Text("All pending apps are already running. Retrace will request automation permission for each pending app.")
+                Text(L10n(.uiAllPendingAppsAreAlreadyRunningRetrace))
             } else {
                 let appList = bulkAllowAllLaunchPreviewNames.map { "• \($0)" }.joined(separator: "\n")
                 Text(
@@ -841,7 +842,7 @@ public struct OnboardingView: View {
                             .font(.retraceHeadline)
                             .foregroundColor(.retracePrimary)
 
-                        Text("(Required)")
+                        Text(L10n(.uiRequired))
                             .font(.retraceCaption)
                             .foregroundColor(.retraceWarning)
                     }
@@ -859,7 +860,7 @@ public struct OnboardingView: View {
                         .foregroundColor(.retraceSuccess)
                 } else if isDenied, let openSettings = openSettingsAction {
                     Button(action: openSettings) {
-                        Text("Open Settings")
+                        Text(L10n(.uiOpenSettings))
                             .font(.retraceBody)
                             .foregroundColor(.white)
                             .padding(.horizontal, .spacingM)
@@ -870,7 +871,7 @@ public struct OnboardingView: View {
                     .buttonStyle(.plain)
                 } else {
                     Button(action: action) {
-                        Text("Enable")
+                        Text(L10n(.uiEnable))
                             .font(.retraceBody)
                             .foregroundColor(.white)
                             .padding(.horizontal, .spacingM)
@@ -890,12 +891,12 @@ public struct OnboardingView: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundColor(.retraceWarning)
                             .font(.retraceCaption2)
-                        Text("Permission may have been denied in the past")
+                        Text(L10n(.uiPermissionMayHaveBeenDeniedInThe))
                             .font(.retraceCaption)
                             .foregroundColor(.retraceWarning)
                             .fontWeight(.medium)
                     }
-                    Text("To enable, open System Settings → Privacy & Security → Screen Recording, then toggle Retrace on.")
+                    Text(L10n(.uiToEnableOpenSystemSettingsPrivacySecurity))
                         .font(.retraceCaption)
                         .foregroundColor(.retraceSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -912,21 +913,21 @@ public struct OnboardingView: View {
                 HStack(spacing: .spacingS) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Scanning apps used for URL extraction...")
+                    Text(L10n(.uiScanningAppsUsedForURLExtraction))
                         .font(.retraceCaption)
                         .foregroundColor(.retraceSecondary)
                 }
             } else if automationPreflightTargets.isEmpty && unsupportedAutomationTargets.isEmpty {
-                Text("No eligible apps found on this Mac.")
+                Text(L10n(.uiNoEligibleAppsFoundOnThisMac))
                     .font(.retraceCaption)
                     .foregroundColor(.retraceSecondary)
             } else {
                 HStack(alignment: .top, spacing: .spacingM) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Apps")
+                        Text(L10n(.uiApps))
                             .font(.retraceTitle2)
                             .foregroundColor(.retracePrimary)
-                        Text("Click 'Allow' to grant permission to Retrace. Click 'Skip' to skip this app.")
+                        Text(L10n(.uiClickAllowToGrantPermissionToRetrace))
                             .font(.retraceCaption)
                             .foregroundColor(.retraceSecondary)
                     }
@@ -941,7 +942,7 @@ public struct OnboardingView: View {
                                 HStack(spacing: .spacingXS) {
                                     ProgressView()
                                         .controlSize(.small)
-                                    Text("Launching and Allowing...")
+                                    Text(L10n(.uiLaunchingAndAllowing))
                                 }
                                 .font(.retraceCaption)
                                 .foregroundColor(.white)
@@ -951,7 +952,7 @@ public struct OnboardingView: View {
                                 .cornerRadius(.cornerRadiusM)
                                 .frame(height: 28)
                             } else {
-                                Text("Launch and Allow All")
+                                Text(L10n(.uiLaunchAndAllowAll))
                                     .font(.retraceCaption)
                                     .foregroundColor(.white)
                                     .padding(.horizontal, .spacingM)
@@ -976,7 +977,7 @@ public struct OnboardingView: View {
                                     HStack(spacing: .spacingXS) {
                                         ProgressView()
                                             .controlSize(.small)
-                                        Text("Skipping...")
+                                        Text(L10n(.uiSkipping))
                                     }
                                     .font(.retraceCaption)
                                     .foregroundColor(.white)
@@ -986,7 +987,7 @@ public struct OnboardingView: View {
                                     .cornerRadius(.cornerRadiusM)
                                     .frame(height: 28)
                                 } else {
-                                    Text("Skip All")
+                                    Text(L10n(.uiSkipAll))
                                         .font(.retraceCaption)
                                         .foregroundColor(.white)
                                         .padding(.horizontal, .spacingM)
@@ -1006,7 +1007,7 @@ public struct OnboardingView: View {
                             Button {
                                 bulkUnskipAllAutomationTargets()
                             } label: {
-                                Text("Undo All")
+                                Text(L10n(.uiUndoAll))
                                     .font(.retraceCaption)
                                     .foregroundColor(.white)
                                     .padding(.horizontal, .spacingM)
@@ -1063,7 +1064,7 @@ public struct OnboardingView: View {
                                 HStack(spacing: .spacingXS) {
                                     ProgressView()
                                         .controlSize(.small)
-                                    Text("Closing...")
+                                    Text(L10n(.uiClosing))
                                 }
                                 .font(.retraceCaption)
                                 .foregroundColor(.white)
@@ -1072,7 +1073,7 @@ public struct OnboardingView: View {
                                 .background(Color.retraceSecondaryColor)
                                 .cornerRadius(.cornerRadiusM)
                             } else {
-                                Text("Close Launched Apps (\(launchedAutomationRunningCount))")
+                                Text(L10n(.uiCloseLaunchedApps0, "\(launchedAutomationRunningCount)"))
                                     .font(.retraceCaption)
                                     .foregroundColor(.white)
                                     .padding(.horizontal, .spacingM)
@@ -1124,7 +1125,7 @@ public struct OnboardingView: View {
 
             Spacer()
 
-            Text("Does not support")
+            Text(L10n(.uiDoesNotSupport))
                 .font(.retraceCaption2)
                 .foregroundColor(.retraceSecondary)
                 .padding(.horizontal, .spacingS)
@@ -1187,7 +1188,7 @@ public struct OnboardingView: View {
                         Button {
                             unskipAutomationTarget(target)
                         } label: {
-                            Text("Undo")
+                            Text(L10n(.uiUndo))
                                 .font(.retraceCaption)
                                 .foregroundColor(.white)
                                 .padding(.horizontal, .spacingM)
@@ -1198,7 +1199,7 @@ public struct OnboardingView: View {
                         .buttonStyle(.plain)
                     } else if status == .denied {
                         Button(action: openAutomationSettings) {
-                            Text("Open Settings")
+                            Text(L10n(.uiOpenSettings))
                                 .font(.retraceCaption)
                                 .foregroundColor(.white)
                                 .padding(.horizontal, .spacingM)
@@ -1211,7 +1212,7 @@ public struct OnboardingView: View {
                         Button {
                             skipAutomationTarget(target)
                         } label: {
-                            Text("Skip")
+                            Text(L10n(.uiSkip))
                                 .font(.retraceCaption)
                                 .foregroundColor(.white)
                                 .padding(.horizontal, .spacingM)
@@ -1227,7 +1228,7 @@ public struct OnboardingView: View {
                                     await enableAutomationPermission(for: target)
                                 }
                             } label: {
-                                Text("Allow")
+                                Text(L10n(.uiAllow))
                                     .font(.retraceCaption)
                                     .foregroundColor(.white)
                                     .padding(.horizontal, .spacingM)
@@ -1242,7 +1243,7 @@ public struct OnboardingView: View {
                                     await launchAutomationTarget(target)
                                 }
                             } label: {
-                                Text("Launch")
+                                Text(L10n(.uiLaunch))
                                     .font(.retraceCaption)
                                     .foregroundColor(.white)
                                     .padding(.horizontal, .spacingM)
@@ -1256,7 +1257,7 @@ public struct OnboardingView: View {
                         Button {
                             skipAutomationTarget(target)
                         } label: {
-                            Text("Skip")
+                            Text(L10n(.uiSkip))
                                 .font(.retraceCaption)
                                 .foregroundColor(.white)
                                 .padding(.horizontal, .spacingM)
@@ -1348,11 +1349,11 @@ public struct OnboardingView: View {
         VStack(spacing: .spacingXL) {
             Spacer()
 
-            Text("Screen Capture Indicator...")
+            Text(L10n(.uiScreenCaptureIndicator))
                 .font(.retraceDisplay3)
                 .foregroundColor(.retracePrimary)
 
-            Text("Look for this indicator in your menu bar")
+            Text(L10n(.uiLookForThisIndicatorInYourMenu))
                 .font(.retraceBody)
                 .foregroundColor(.retraceSecondary)
                 .multilineTextAlignment(.center)
@@ -1362,12 +1363,12 @@ public struct OnboardingView: View {
                 .frame(width: 80, height: 80)
 
             VStack(spacing: .spacingM) {
-                Text("This purple icon appears whenever your screen is being recorded.")
+                Text(L10n(.uiThisPurpleIconAppearsWheneverYourScreen))
                     .font(.retraceBody)
                     .foregroundColor(.retracePrimary)
                     .multilineTextAlignment(.center)
 
-                Text("This is Apple's updated Screen Capture UI — it lets you know Retrace is running and capturing your screen in the background.")
+                Text(L10n(.uiThisIsAppleSUpdatedScreenCapture))
                     .font(.retraceBody)
                     .foregroundColor(.retraceSecondary)
                     .multilineTextAlignment(.center)
@@ -1385,11 +1386,11 @@ public struct OnboardingView: View {
         VStack(spacing: .spacingXL) {
             Spacer()
 
-            Text("Menu Bar Icon")
+            Text(L10n(.uiMenuBarIcon))
                 .font(.retraceDisplay3)
                 .foregroundColor(.retracePrimary)
 
-            Text("Look for this icon in your menu bar")
+            Text(L10n(.uiLookForThisIconInYourMenu))
                 .font(.retraceBody)
                 .foregroundColor(.retraceSecondary)
                 .multilineTextAlignment(.center)
@@ -1400,7 +1401,7 @@ public struct OnboardingView: View {
                 .padding(.horizontal, .spacingXL)
 
             VStack(spacing: .spacingM) {
-                Text("The Retrace icon lives in your menu bar while the app is running.")
+                Text(L10n(.uiTheRetraceIconLivesInYourMenu))
                     .font(.retraceBody)
                     .foregroundColor(.retracePrimary)
                     .multilineTextAlignment(.center)
@@ -1410,7 +1411,7 @@ public struct OnboardingView: View {
                     HStack(spacing: .spacingS) {
                         menuBarIconView(recording: true)
                             .frame(width: 30, height: 20)
-                        Text("Recording")
+                        Text(L10n(.uiRecording))
                             .font(.retraceCaption)
                             .foregroundColor(.retraceSecondary)
                     }
@@ -1422,7 +1423,7 @@ public struct OnboardingView: View {
                     HStack(spacing: .spacingS) {
                         menuBarIconView(recording: false)
                             .frame(width: 30, height: 20)
-                        Text("Paused")
+                        Text(L10n(.uiPaused))
                             .font(.retraceCaption)
                             .foregroundColor(.retraceSecondary)
                     }
@@ -1573,11 +1574,11 @@ public struct OnboardingView: View {
                     .foregroundColor(.retracePrimary)
             }
 
-            Text("Launch at Login")
+            Text(L10n(.uiLaunchAtLogin))
                 .font(.retraceDisplay3)
                 .foregroundColor(.retracePrimary)
 
-            Text("We recommend launching Retrace at login so it's always running in the background, but you can turn this off if you prefer.")
+            Text(L10n(.uiWeRecommendLaunchingRetraceAtLoginSo))
                 .font(.retraceBody)
                 .foregroundColor(.retraceSecondary)
                 .multilineTextAlignment(.center)
@@ -1596,7 +1597,7 @@ public struct OnboardingView: View {
             }
             .padding(.vertical, .spacingM)
 
-            Text("You can always change this later in Settings.")
+            Text(L10n(.uiYouCanAlwaysChangeThisLaterIn))
                 .font(.retraceCaption)
                 .foregroundColor(.retraceSecondary)
                 .multilineTextAlignment(.center)
@@ -1626,11 +1627,11 @@ public struct OnboardingView: View {
                     .foregroundColor(encryptionEnabled == true ? .retraceSuccess : .retraceSecondary)
             }
 
-            Text("Database Encryption")
+            Text(L10n(.uiDatabaseEncryption))
                 .font(.retraceTitle)
                 .foregroundColor(.retracePrimary)
 
-            Text("Would you like to encrypt your database? This adds an extra layer of security.")
+            Text(L10n(.uiWouldYouLikeToEncryptYourDatabase))
                 .font(.retraceBody)
                 .foregroundColor(.retraceSecondary)
                 .multilineTextAlignment(.center)
@@ -1640,7 +1641,7 @@ public struct OnboardingView: View {
                 HStack(spacing: .spacingM) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundColor(.retraceSuccess)
-                    Text("All data is stored locally on your machine")
+                    Text(L10n(.uiAllDataIsStoredLocallyOnYour))
                         .font(.retraceBody)
                         .foregroundColor(.retracePrimary)
                 }
@@ -1649,7 +1650,7 @@ public struct OnboardingView: View {
                 HStack(spacing: .spacingM) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundColor(.retraceSuccess)
-                    Text("You can unencrypt at any time in Settings")
+                    Text(L10n(.uiYouCanUnencryptAtAnyTimeIn))
                         .font(.retraceBody)
                         .foregroundColor(.retracePrimary)
                 }
@@ -1672,7 +1673,7 @@ public struct OnboardingView: View {
                             .font(.retraceTitle2)
                             .foregroundColor(encryptionEnabled == true ? .retraceSuccess : .retraceSecondary)
 
-                        Text("Yes")
+                        Text(L10n(.uiYes))
                             .font(.retraceHeadline)
                             .foregroundColor(.retracePrimary)
                     }
@@ -1697,7 +1698,7 @@ public struct OnboardingView: View {
                             .font(.retraceTitle2)
                             .foregroundColor(encryptionEnabled == false ? .retraceAccent : .retraceSecondary)
 
-                        Text("No")
+                        Text(L10n(.uiNo))
                             .font(.retraceHeadline)
                             .foregroundColor(.retracePrimary)
                     }
@@ -1713,7 +1714,7 @@ public struct OnboardingView: View {
                 .buttonStyle(.plain)
             }
 
-            Text("You can change this later in Settings.")
+            Text(L10n(.uiYouCanChangeThisLaterInSettings))
                 .font(.retraceCaption)
                 .foregroundColor(.retraceSecondary)
 
@@ -1728,7 +1729,7 @@ public struct OnboardingView: View {
             // Profile picture centered - bundled locally (no network request needed)
             creatorProfileImageView(size: 80)
 
-            Text("Hey, thanks for trying Retrace!")
+            Text(L10n(.uiHeyThanksForTryingRetrace))
                 .font(.retraceTitle)
                 .foregroundColor(.retracePrimary)
                 .multilineTextAlignment(.center)
@@ -1765,7 +1766,7 @@ public struct OnboardingView: View {
                 VStack(alignment: .leading, spacing: .spacingL) { 
                     // What this version has (green)
                     VStack(alignment: .leading, spacing: .spacingM) {
-                        Text("What This Version Has")
+                        Text(L10n(.uiWhatThisVersionHas))
                             .font(.retraceHeadline)
                             .foregroundColor(.retraceSuccess)
 
@@ -1789,7 +1790,7 @@ public struct OnboardingView: View {
 
                     // Coming soon (yellow)
                     VStack(alignment: .leading, spacing: .spacingM) {
-                        Text("Coming Soon")
+                        Text(L10n(.uiComingSoon))
                             .font(.retraceHeadline)
                             .foregroundColor(.retraceWarning)
 
@@ -1807,7 +1808,7 @@ public struct OnboardingView: View {
 
                     // Not planned yet (red)
                     VStack(alignment: .leading, spacing: .spacingM) {
-                        Text("Not Yet Planned")
+                        Text(L10n(.uiNotYetPlanned))
                             .font(.retraceHeadline)
                             .foregroundColor(.retraceDanger)
 
@@ -1871,7 +1872,7 @@ public struct OnboardingView: View {
                     rewindIcon
                         .frame(width: 100, height: 100)
 
-                    Text("Use Rewind Data?")
+                    Text(L10n(.uiUseRewindData))
                         .font(.retraceTitle)
                         .foregroundColor(.retracePrimary)
                     // File info card
@@ -1879,7 +1880,7 @@ public struct OnboardingView: View {
                         HStack(spacing: .spacingM) {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundColor(.retraceSuccess)
-                            Text("Rewind database detected")
+                            Text(L10n(.uiRewindDatabaseDetected))
                                 .font(.retraceBody)
                                 .foregroundColor(.retracePrimary)
                         }
@@ -1888,7 +1889,7 @@ public struct OnboardingView: View {
                             HStack(spacing: .spacingS) {
                                 Image(systemName: "externaldrive.fill")
                                     .foregroundStyle(LinearGradient.retraceAccentGradient)
-                                Text("Location")
+                                Text(L10n(.uiLocation))
                                     .font(.retraceCaption)
                                     .foregroundColor(.retraceSecondary)
                             }
@@ -1923,7 +1924,7 @@ public struct OnboardingView: View {
                                     .font(.retraceTitle2)
                                     .foregroundColor(wantsRewindData == true ? .retraceSuccess : .retraceSecondary)
 
-                                Text("Yes, Use")
+                                Text(L10n(.uiYesUse))
                                     .font(.retraceHeadline)
                                     .foregroundColor(.retracePrimary)
                             }
@@ -1948,7 +1949,7 @@ public struct OnboardingView: View {
                                     .font(.retraceTitle2)
                                     .foregroundColor(wantsRewindData == false ? .retraceAccent : .retraceSecondary)
 
-                                Text("No, Don't Use")
+                                Text(L10n(.uiNoDonTUse))
                                     .font(.retraceHeadline)
                                     .foregroundColor(.retracePrimary)
                             }
@@ -1964,7 +1965,7 @@ public struct OnboardingView: View {
                         .buttonStyle(.plain)
                     }
 
-                    Text("You can import Rewind data later from Settings.")
+                    Text(L10n(.uiYouCanImportRewindDataLaterFrom))
                         .font(.retraceCaption)
                         .foregroundColor(.retraceSecondary)
                 }
@@ -1979,7 +1980,7 @@ public struct OnboardingView: View {
                     rewindIconMuted
                         .frame(width: 100, height: 100)
 
-                    Text("Import Rewind Data")
+                    Text(L10n(.uiImportRewindData))
                         .font(.retraceTitle)
                         .foregroundColor(.retracePrimary)
 
@@ -1988,12 +1989,12 @@ public struct OnboardingView: View {
                             Image(systemName: "info.circle.fill")
                                 .font(.retraceTitle3)
                                 .foregroundColor(.retraceSecondary)
-                            Text("No Rewind data found on this machine")
+                            Text(L10n(.uiNoRewindDataFoundOnThisMachine))
                                 .font(.retraceBody)
                                 .foregroundColor(.retraceSecondary)
                         }
 
-                        Text("If you have Rewind data you'd like to import later, you can do so from Settings.")
+                        Text(L10n(.uiIfYouHaveRewindDataYouD))
                             .font(.retraceCaption)
                             .foregroundColor(.retraceSecondary)
                             .multilineTextAlignment(.center)
@@ -2017,17 +2018,17 @@ public struct OnboardingView: View {
 
     private var keyboardShortcutsStep: some View {
         VStack(spacing: .spacingL) {
-            Text("Customize Keyboard Shortcuts")
+            Text(L10n(.uiCustomizeKeyboardShortcuts))
                 .font(.retraceTitle)
                 .foregroundColor(.retracePrimary)
 
-            Text("Click on a shortcut to record a new key. Press Escape or click elsewhere to cancel.")
+            Text(L10n(.uiClickOnAShortcutToRecordA))
                 .font(.retraceBody)
                 .foregroundColor(.retraceSecondary)
 
             VStack(spacing: .spacingL) {
                 shortcutRecorderRow(
-                    label: "Launch Timeline",
+                    label: L10n(.uiLaunchTimeline),
                     shortcut: $timelineShortcut,
                     isRecording: $isRecordingTimelineShortcut,
                     otherShortcut: dashboardShortcut,
@@ -2045,7 +2046,7 @@ public struct OnboardingView: View {
                     .background(Color.retraceBorder)
 
                 shortcutRecorderRow(
-                    label: "Launch Dashboard",
+                    label: L10n(.uiLaunchDashboard),
                     shortcut: $dashboardShortcut,
                     isRecording: $isRecordingDashboardShortcut,
                     otherShortcut: timelineShortcut,
@@ -2074,7 +2075,7 @@ public struct OnboardingView: View {
                 }
             }
 
-            Text("You can change these later in Settings.")
+            Text(L10n(.uiYouCanChangeTheseLaterInSettings))
                 .font(.retraceCaption)
                 .foregroundColor(.retraceSecondary)
 
@@ -2131,7 +2132,7 @@ public struct OnboardingView: View {
                 Group {
                     if isRecording.wrappedValue {
                         // Show "Press key combo..." when recording
-                        Text("Press key combo...")
+                        Text(L10n(.uiPressKeyCombo))
                             .font(.retraceBody)
                             .foregroundStyle(LinearGradient.retraceAccentGradient)
                             .frame(minWidth: 150, minHeight: 32)
@@ -2209,7 +2210,7 @@ public struct OnboardingView: View {
                     HStack(spacing: .spacingS) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.retraceHeadline)
-                        Text("EARLY ALPHA")
+                        Text(L10n(.uiEARLYALPHA))
                             .font(.retraceHeadline)
                     }
                     .foregroundColor(.retraceWarning)
@@ -2239,7 +2240,7 @@ public struct OnboardingView: View {
                     ringWidth: 2
                 )
 
-                Text("Thanks for being an early user!")
+                Text(L10n(.uiThanksForBeingAnEarlyUser))
                     .font(.retraceHeadline)
                     .foregroundColor(.retracePrimary)
             }
@@ -2253,7 +2254,7 @@ public struct OnboardingView: View {
                     Image(systemName: "ant.fill")
                         .font(.retraceTitle3)
                         .foregroundColor(.retraceWarning)
-                    Text("Expect bugs - things will break")
+                    Text(L10n(.uiExpectBugsThingsWillBreak))
                         .font(.retraceBody)
                         .foregroundColor(.retracePrimary)
                 }
@@ -2262,7 +2263,7 @@ public struct OnboardingView: View {
                     Image(systemName: "message.fill")
                         .font(.retraceTitle3)
                         .foregroundStyle(LinearGradient.retraceAccentGradient)
-                    Text("Please report issues often")
+                    Text(L10n(.uiPleaseReportIssuesOften))
                         .font(.retraceBody)
                         .foregroundColor(.retracePrimary)
                 }
@@ -2271,7 +2272,7 @@ public struct OnboardingView: View {
                     Image(systemName: "wrench.and.screwdriver.fill")
                         .font(.retraceTitle3)
                         .foregroundColor(.retraceSuccess)
-                    Text("Fixes ship fast")
+                    Text(L10n(.uiFixesShipFast))
                         .font(.retraceBody)
                         .foregroundColor(.retracePrimary)
                 }
@@ -2295,11 +2296,11 @@ public struct OnboardingView: View {
             retraceLogo
                 .frame(width: 120, height: 120)
 
-            Text("You're All Set!")
+            Text(L10n(.uiYouReAllSet))
                 .font(.retraceDisplay2)
                 .foregroundColor(.retracePrimary)
 
-            Text("Retrace is now capturing your screen in the background.")
+            Text(L10n(.uiRetraceIsNowCapturingYourScreenIn))
                 .font(.retraceBody)
                 .foregroundColor(.retraceSecondary)
                 .multilineTextAlignment(.center)
@@ -2307,11 +2308,11 @@ public struct OnboardingView: View {
 
             // Prompt to test timeline
             VStack(spacing: .spacingM) {
-                Text("Test it out!")
+                Text(L10n(.uiTestItOut))
                     .font(.retraceHeadline)
                     .foregroundColor(.retracePrimary)
 
-                Text("Press your timeline shortcut to see what you've recorded:")
+                Text(L10n(.uiPressYourTimelineShortcutToSeeWhat))
                     .font(.retraceBody)
                     .foregroundColor(.retraceSecondary)
                     .multilineTextAlignment(.center)

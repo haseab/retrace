@@ -81,16 +81,16 @@ struct PermissionBanner_Previews: PreviewProvider {
     static var previews: some View {
         VStack(spacing: 16) {
             PermissionBanner(
-                message: "Retrace needs Accessibility permission to detect which display you're working on.",
-                actionTitle: "Open Settings",
+                message: L10n(.uiRetraceNeedsAccessibilityPermissionToDetectWhich),
+                actionTitle: L10n(.uiOpenSettings),
                 action: {},
                 onDismiss: {}
             )
             .padding()
 
             PermissionBanner(
-                message: "Screen recording permission is required to capture your screen.",
-                actionTitle: "Grant Permission",
+                message: L10n(.uiScreenRecordingPermissionIsRequiredToCapture),
+                actionTitle: L10n(.uiGrantPermission),
                 action: {},
                 onDismiss: {}
             )

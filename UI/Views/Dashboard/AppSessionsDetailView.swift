@@ -3,6 +3,7 @@ import Shared
 
 /// Detail sheet showing all sessions for a specific app with links to open in timeline
 struct AppSessionsDetailView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let app: AppUsageData
     let onOpenInTimeline: (Date) -> Void
     let loadSessions: (Int, Int) async -> [AppSessionDetail]  // (offset, limit) -> sessions
@@ -144,7 +145,7 @@ struct AppSessionsDetailView: View {
                 if isLoadingMore {
                     HStack {
                         SpinnerView(size: 16, lineWidth: 2)
-                        Text("Loading more...")
+                        Text(L10n(.uiLoadingMore))
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary)
                     }
@@ -154,7 +155,7 @@ struct AppSessionsDetailView: View {
 
                 // End of list indicator
                 if !hasMoreToLoad && sessions.count > pageSize {
-                    Text("All \(sessions.count) sessions loaded")
+                    Text(L10n(.uiAll0SessionsLoaded, "\(sessions.count)"))
                         .font(.retraceCaption2)
                         .foregroundColor(.retraceSecondary.opacity(0.6))
                         .frame(maxWidth: .infinity)
@@ -217,7 +218,7 @@ struct AppSessionsDetailView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "play.circle.fill")
                         .font(.retraceCallout)
-                    Text("View")
+                    Text(L10n(.uiView))
                         .font(.retraceCaption2Medium)
                 }
                 .foregroundColor(isHovered ? .retraceAccent : .retraceSecondary)
@@ -258,7 +259,7 @@ struct AppSessionsDetailView: View {
         VStack(spacing: 16) {
             SpinnerView(size: 24, lineWidth: 3)
 
-            Text("Loading sessions...")
+            Text(L10n(.uiLoadingSessions))
                 .font(.retraceCalloutMedium)
                 .foregroundColor(.retraceSecondary)
         }
@@ -273,7 +274,7 @@ struct AppSessionsDetailView: View {
                 .font(.retraceDisplay)
                 .foregroundColor(.retraceSecondary.opacity(0.5))
 
-            Text("No sessions found")
+            Text(L10n(.uiNoSessionsFound))
                 .font(.retraceBodyMedium)
                 .foregroundColor(.retraceSecondary)
         }

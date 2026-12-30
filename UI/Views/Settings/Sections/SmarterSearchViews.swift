@@ -4,6 +4,7 @@ import Shared
 
 /// Same confirmation is presented by the announcement and the permanent Settings entry.
 struct SmarterSearchConfirmation: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var model: SemanticSearchSettingsModel
     @State private var isStorageExpanded = false
     @State private var pageHeight: CGFloat = 540
@@ -11,40 +12,40 @@ struct SmarterSearchConfirmation: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
-                    Label("Smart Search", systemImage: "sparkle.magnifyingglass")
+                    Label(L10n(.uiSmartSearch), systemImage: "sparkle.magnifyingglass")
                         .font(.retraceHeadline)
-                    Text("Pending")
+                    Text(L10n(.uiPending))
                         .font(.retraceCaption2)
                         .foregroundColor(.retraceWarning)
                         .padding(.horizontal, 8).padding(.vertical, 4)
                         .background(Color.retraceWarning.opacity(0.15))
                         .clipShape(Capsule())
-                        .help("Smart Search is waiting for you to turn it on.")
+                        .help(L10n(.uiSmartSearchIsWaitingForYouTo))
                     Spacer()
                     Button { model.closeConfirmation() } label: {
                         Image(systemName: "xmark").frame(width: 24, height: 24)
                     }
                     .buttonStyle(.plain).foregroundColor(.retraceSecondary)
-                    .accessibilityLabel("Close Smart Search")
-                    .help("Close without dismissing the announcement")
+                    .accessibilityLabel(L10n(.uiCloseSmartSearch))
+                    .help(L10n(.uiCloseWithoutDismissingTheAnnouncement))
                     .keyboardShortcut(.cancelAction)
                 }
-                Text("You can ask…")
+                Text(L10n(.uiYouCanAsk))
                     .font(.retraceBody).foregroundColor(.retraceSecondary)
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("“Find the hotel I was looking at for my trip.”")
+                    Text(L10n(.uiFindTheHotelIWasLookingAt))
                     Divider()
-                    Text("“Show me the conversation about dinner plans.”")
+                    Text(L10n(.uiShowMeTheConversationAboutDinnerPlans))
                     Divider()
-                    Text("“Find the blue jacket I was shopping for.”")
+                    Text(L10n(.uiFindTheBlueJacketIWasShopping))
                 }
                 .font(.retraceBody)
                 .padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.retraceCard).cornerRadius(12)
-                Text("Everything is processed on your Mac.")
+                Text(L10n(.uiEverythingIsProcessedOnYourMac))
                     .font(.retraceCaption).foregroundColor(.retraceSecondary)
                 if model.isEstimating {
-                    ProgressView("Calculating storage…")
+                    ProgressView(L10n(.uiCalculatingStorage))
                 } else if let estimate = model.estimate {
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
@@ -58,9 +59,9 @@ struct SmarterSearchConfirmation: View {
                                     .frame(width: 20, height: 24)
                                     .rotationEffect(.degrees(isStorageExpanded ? 90 : 0))
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Label("Storage & memory", systemImage: "internaldrive")
+                                    Label(L10n(.uiStorageMemory), systemImage: "internaldrive")
                                         .font(.retraceCaptionMedium)
-                                    Text("Up to \(SemanticSearchSettingsModel.bytes(estimate.additionalBytes)) additional storage")
+                                    Text(L10n(.uiDisplayUpToAdditionalStorage, String(describing: SemanticSearchSettingsModel.bytes(estimate.additionalBytes))))
                                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                                 }
                                 Spacer(minLength: 0)
@@ -69,7 +70,7 @@ struct SmarterSearchConfirmation: View {
                                 Divider()
                                 VStack(alignment: .leading, spacing: 6) {
                                     estimateRow("Fixed model storage", SemanticSearchSettingsModel.bytes(estimate.missingModelBytes))
-                                    Text("EmbeddingGemma 2 · Ettin 68M")
+                                    Text(L10n(.uiEmbeddingGemma2Ettin68M))
                                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                                 }
                                 Divider()
@@ -79,7 +80,7 @@ struct SmarterSearchConfirmation: View {
                                 if let error = model.storageDetailsError {
                                     Text(error).font(.retraceCaption2).foregroundColor(.retraceSecondary)
                                 } else if model.storageDetails == nil {
-                                    ProgressView("Calculating detailed estimate…")
+                                    ProgressView(L10n(.uiCalculatingDetailedEstimate))
                                         .font(.retraceCaption2)
                                 } else {
                                     VStack(alignment: .leading, spacing: 6) {
@@ -88,9 +89,9 @@ struct SmarterSearchConfirmation: View {
                                         } ?? "Not enough history yet")
                                         if let baseline = details.monthlyRecordingBytes,
                                            let percent = details.monthlyStorageIncreasePercent {
-                                            Text("You currently use \((Double(baseline) / 1_000_000_000).formatted(.number.precision(.fractionLength(1)))) GB/month. This adds \(percent.formatted(.number.precision(.fractionLength(0...1))))%.")
+                                            Text(L10n(.uiDisplayYouCurrentlyUseGbMonthThis, String(describing: (Double(baseline) / 1_000_000_000).formatted(.number.precision(.fractionLength(1)))), String(describing: percent.formatted(.number.precision(.fractionLength(0...1))))))
                                                 .font(.retraceCaption2).foregroundColor(.retraceSecondary)
-                                                .help("Current recording storage is estimated from the last seven days, as on the Dashboard.")
+                                                .help(L10n(.uiCurrentRecordingStorageIsEstimatedFromThe))
                                         }
                                     }
                                 }
@@ -104,27 +105,27 @@ struct SmarterSearchConfirmation: View {
                         .contentShape(RoundedRectangle(cornerRadius: 12))
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Storage & memory")
+                    .accessibilityLabel(L10n(.uiStorageMemory))
                     .accessibilityValue(isStorageExpanded ? "Expanded" : "Collapsed")
-                    .accessibilityHint("Show or hide storage estimates")
+                    .accessibilityHint(L10n(.uiShowOrHideStorageEstimates))
                     if !estimate.hasCapacity {
-                        Text("More free space is needed, including temporary setup space. Free some storage and try again.")
+                        Text(L10n(.uiMoreFreeSpaceIsNeededIncludingTemporary))
                             .foregroundColor(.orange).font(.retraceCaption)
                     }
                     if !estimate.rerankerReady {
-                        Text("The embedding models can be prepared in this build. The Ettin runtime is not available yet; relevance reranking will remain off until it is installed.")
+                        Text(L10n(.uiTheEmbeddingModelsCanBePreparedIn))
                             .foregroundColor(.orange).font(.retraceCaption)
                     }
                 }
                 if let error = model.estimateError {
                     Text(error).foregroundColor(.orange)
-                    Button("Try again") { model.requestActivation() }
+                    Button(L10n(.uiTryAgain)) { model.requestActivation() }
                 }
-                Text("Recording and search continue while your history is prepared.")
+                Text(L10n(.uiRecordingAndSearchContinueWhileYourHistory))
                     .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                 HStack {
                     Spacer()
-                    Button("Turn on") { model.confirmActivation() }
+                    Button(L10n(.uiTurnOn)) { model.confirmActivation() }
                         .font(.retraceCaptionMedium)
                         .buttonStyle(RetracePrimaryButtonStyle())
                         .disabled(model.isEstimating || model.estimate?.hasCapacity != true)
@@ -165,12 +166,13 @@ private struct SmarterSearchPageHeight: PreferenceKey {
 }
 
 struct SmarterSearchModelDetails: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     var body: some View {
-        DisclosureGroup("How Smarter Search works") {
+        DisclosureGroup(L10n(.uiHowSmarterSearchWorks)) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("EmbeddingGemma 2 converts extracted text and screenshots into 256-dimensional embeddings, compact representations that help find related meaning beyond exact words.")
-                Text("Ettin 68M is an OCR reranker. It reads the query alongside the text and titles of up to 20 candidate results to improve their order. It does not analyze screenshot pixels or create another history index.")
-                Text("The bundled Ettin runtime requires macOS 14 or later. Both models run locally. Your recordings and searches are not uploaded. Models unload when idle; preparation follows Power Settings.")
+                Text(L10n(.uiEmbeddingGemma2ConvertsExtractedTextAndScreenshots))
+                Text(L10n(.uiEttin68MIsAnOCRRerankerIt))
+                Text(L10n(.uiTheBundledEttinRuntimeRequiresMacOS14))
             }
             .font(.retraceCaption2).foregroundColor(.retraceSecondary).padding(.top, 8)
         }
@@ -179,25 +181,26 @@ struct SmarterSearchModelDetails: View {
 }
 
 struct SmarterSearchAnnouncement: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var model: SemanticSearchSettingsModel
     var body: some View {
         HStack(spacing: 14) {
             Image(systemName: "sparkle.magnifyingglass").font(.title2).foregroundColor(.retraceAccent)
             VStack(alignment: .leading, spacing: 4) {
-                Text("Turn on Smarter Search").font(.retraceCalloutBold)
-                Text("Find recordings by what you remember, beyond exact words. Runs entirely on your Mac.")
+                Text(L10n(.uiTurnOnSmarterSearch2)).font(.retraceCalloutBold)
+                Text(L10n(.uiFindRecordingsByWhatYouRememberBeyond))
                     .font(.retraceCaption2).foregroundColor(.retraceSecondary)
             }
             Spacer()
-            Button("See more") { model.requestActivation() }
+            Button(L10n(.uiSeeMore)) { model.requestActivation() }
                 .font(.retraceCaptionMedium)
                 .buttonStyle(RetraceSecondaryButtonStyle())
             Button { model.dismissAnnouncementFromBanner() } label: {
                 Image(systemName: "xmark").frame(width: 24, height: 24)
             }
             .buttonStyle(.plain).foregroundColor(.retraceSecondary)
-            .accessibilityLabel("Dismiss Smart Search announcement")
-            .help("Dismiss announcement")
+            .accessibilityLabel(L10n(.uiDismissSmartSearchAnnouncement))
+            .help(L10n(.uiDismissAnnouncement))
         }
         .padding(16).background(Color.retraceAccent.opacity(0.08))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.retraceAccent.opacity(0.3)))
@@ -212,56 +215,57 @@ struct SmarterSearchAnnouncement: View {
 
 /// Native System Monitor card: distinct coverage, real observed writes, quiet diagnostics.
 struct SmarterSearchMonitorCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var model: SemanticSearchSettingsModel
     @State private var hoveredActivityIndex: Int?
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("Smarter Search", systemImage: "sparkle.magnifyingglass").font(.retraceCalloutBold)
+                Label(L10n(.uiSmarterSearch), systemImage: "sparkle.magnifyingglass").font(.retraceCalloutBold)
                 Spacer()
                 Text(model.preparationTitle)
                     .font(.retraceCaption2).foregroundColor(.retraceAccent)
             }
             Divider().background(Color.retraceBorder)
             VStack(alignment: .leading, spacing: 14) {
-                Text("1 · Model downloads").font(.retraceCallout)
-                modelRow("EmbeddingGemma 2 · text model", state: model.modelDownloadState(.text),
+                Text(L10n(.ui1ModelDownloads)).font(.retraceCallout)
+                modelRow(L10n(.uiMonitorEmbeddinggemmaTextModel), state: model.modelDownloadState(.text),
                     progress: model.downloadProgress)
-                modelRow("EmbeddingGemma 2 · screenshot encoder", state: model.modelDownloadState(.imageEncoder),
+                modelRow(L10n(.uiMonitorEmbeddinggemmaScreenshotEncoder), state: model.modelDownloadState(.imageEncoder),
                     progress: model.downloadProgress)
-                modelRow("Ettin 68M · text reranker", state: model.rerankerDownloadState,
+                modelRow(L10n(.uiMonitorEttinMTextReranker), state: model.rerankerDownloadState,
                     progress: model.rerankerProgress)
             }
             if model.coverage == nil && model.isEnabled {
-                Text("Counting text and screenshot history…")
+                Text(L10n(.uiCountingTextAndScreenshotHistory))
                     .font(.retraceCaption2).foregroundColor(.retraceSecondary)
             }
             if let coverage = model.coverage {
-                coverageRow("2 · Text history", ready: coverage.historicalText ?? coverage.text, total: coverage.historicalTotal ?? coverage.total, estimate: model.textHistoryEstimate)
-                coverageRow("3 · Screenshot history", ready: coverage.historicalImages ?? coverage.images, total: coverage.historicalTotal ?? coverage.total, estimate: model.imageHistoryEstimate)
+                coverageRow(L10n(.uiMonitorTextHistory), ready: coverage.historicalText ?? coverage.text, total: coverage.historicalTotal ?? coverage.total, estimate: model.textHistoryEstimate)
+                coverageRow(L10n(.uiMonitorScreenshotHistory), ready: coverage.historicalImages ?? coverage.images, total: coverage.historicalTotal ?? coverage.total, estimate: model.imageHistoryEstimate)
                 if let total = coverage.historicalTotal, total < coverage.total {
-                    Text("New recordings: \(coverage.text + coverage.images - (coverage.historicalText ?? 0) - (coverage.historicalImages ?? 0)) / \((coverage.total - total) * 2) text and screenshot entries ready")
+                    Text(L10n(.uiDisplayNewRecordingsTextAndScreenshotEntries, String(describing: coverage.text + coverage.images - (coverage.historicalText ?? 0) - (coverage.historicalImages ?? 0)), String(describing: (coverage.total - total) * 2)))
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                 }
                 if coverage.pendingIndexVectors > 0 {
-                    Text("Search index upgrade · \(coverage.pendingIndexVectors.formatted()) saved embeddings remaining")
+                    Text(L10n(.uiDisplaySearchIndexUpgradeSavedEmbeddingsRemaining, String(describing: coverage.pendingIndexVectors.formatted())))
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                 }
                 if coverage.awaitingOCR > 0 {
-                    Text("\(coverage.awaitingOCR.formatted()) frames await OCR or searchable text")
+                    Text(L10n(.uiDisplayFramesAwaitOcrOrSearchableText, String(describing: coverage.awaitingOCR.formatted())))
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                 }
                 if coverage.skippedText + coverage.skippedImages + coverage.pendingImages > 0 {
-                    Text("\(coverage.skippedText + coverage.skippedImages) unavailable entries · \(coverage.pendingImages) screenshots waiting for final processing")
+                    Text(L10n(.uiDisplayUnavailableEntriesScreenshotsWaitingForFinal, String(describing: coverage.skippedText + coverage.skippedImages), String(describing: coverage.pendingImages)))
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                 }
             }
             HStack(alignment: .top, spacing: 12) {
-                Text("Preparation uses extra power and may slow your Mac.")
+                Text(L10n(.uiPreparationUsesExtraPowerAndMaySlow))
                     .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Button("Performance & Power") { model.openPerformanceSettings() }
+                Button(L10n(.uiPerformancePower)) { model.openPerformanceSettings() }
                     .font(.retraceCaption2)
                     .buttonStyle(RetraceSecondaryButtonStyle())
             }
@@ -274,15 +278,15 @@ struct SmarterSearchMonitorCard: View {
             }
             if let error = model.errorMessage {
                 Text(error).font(.retraceCaption2).foregroundColor(.orange)
-                Button("Retry preparation") { model.retryPreparation() }.font(.retraceCaption)
+                Button(L10n(.uiRetryPreparation)) { model.retryPreparation() }.font(.retraceCaption)
             }
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Text("Image embeddings saved")
+                    Text(L10n(.uiImageEmbeddingsSaved))
                         .font(.retraceCaption).foregroundColor(.retraceSecondary)
                     Text("·")
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary.opacity(0.5))
-                    Text("Last 30 min")
+                    Text(L10n(.uiLast30Min))
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary.opacity(0.7))
                     Spacer()
                 }
@@ -303,14 +307,14 @@ struct SmarterSearchMonitorCard: View {
             Divider().background(Color.white.opacity(0.06))
             HStack(spacing: 4) {
                 if model.imageHistoryUnavailable {
-                    Text("Image history unavailable").font(.retraceCaption2).foregroundColor(.orange)
+                    Text(L10n(.uiImageHistoryUnavailable)).font(.retraceCaption2).foregroundColor(.orange)
                 } else if model.completionHistory.isEmpty {
-                    Text("Loading image history…").font(.retraceCaption2).foregroundColor(.retraceSecondary)
+                    Text(L10n(.uiLoadingImageHistory)).font(.retraceCaption2).foregroundColor(.retraceSecondary)
                 } else {
                     Text(model.recentCompletions.reduce(0, +).formatted())
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .foregroundColor(.retraceAccent)
-                    Text("saved in the last 30 minutes")
+                    Text(L10n(.uiSavedInTheLast30Minutes))
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary.opacity(0.7))
                 }
                 Spacer()
@@ -320,8 +324,8 @@ struct SmarterSearchMonitorCard: View {
                     model.setPreparationPaused(!model.isPreparationPaused)
                 }.buttonStyle(.plain).foregroundColor(.retraceAccent)
                 Spacer()
-                DisclosureGroup("Details") {
-                    Text("Progress updates with the rest of System Monitor, about once a second.")
+                DisclosureGroup(L10n(.uiDetails)) {
+                    Text(L10n(.uiProgressUpdatesWithTheRestOfSystem))
                         .font(.retraceCaption2).foregroundColor(.retraceSecondary)
                     SmarterSearchModelDetails()
                 }.frame(maxWidth: 240)
@@ -349,12 +353,12 @@ struct SmarterSearchMonitorCard: View {
 
     private func modelStateLabel(_ state: SemanticSearchSettingsModel.ModelDownloadState, progress: Double) -> String {
         switch state {
-        case .complete: return "Complete"
+        case .complete: return L10n(.uiMonitorComplete)
         case .downloading: return progress >= 1 ? "Verifying…" : "\(Int(progress * 100))%"
-        case .paused: return "Paused"
-        case .waiting: return "Waiting"
-        case .checking: return "Checking…"
-        case .failed: return "Needs attention"
+        case .paused: return L10n(.uiPaused)
+        case .waiting: return L10n(.uiMonitorWaiting)
+        case .checking: return L10n(.uiMonitorChecking)
+        case .failed: return L10n(.uiMonitorNeedsAttention)
         }
     }
 
@@ -365,7 +369,7 @@ struct SmarterSearchMonitorCard: View {
             ProgressView(value: Double(min(max(0, ready), max(1, total))), total: Double(max(1, total))).tint(.retraceAccent)
             Text(estimate)
                 .font(.retraceCaption2).foregroundColor(.retraceSecondary)
-                .help("Estimated from recent progress for this bar. Speed varies with workload and power settings.")
+                .help(L10n(.uiEstimatedFromRecentProgressForThisBar))
         }
     }
 }

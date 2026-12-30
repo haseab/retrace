@@ -217,7 +217,7 @@ extension SettingsView {
 
             case .missingChunks:
                 let shouldContinue = showDatabaseConfirmation(
-                    title: "Missing Chunks Folder",
+                    title: L10n(.uiMissingChunksFolder),
                     message: "The selected folder has retrace.db but is missing the 'chunks' folder with video files.\n\nRetrace may not be able to load existing video frames.\n\nDo you want to continue anyway?",
                     primaryButton: "Continue Anyway"
                 )
@@ -277,7 +277,7 @@ extension SettingsView {
             case .invalid(let message):
                 showDatabaseAlert(
                     type: .error,
-                    title: "Invalid Rewind Folder",
+                    title: L10n(.uiInvalidRewindFolder),
                     message: message
                 )
                 return
@@ -289,7 +289,7 @@ extension SettingsView {
             case .valid(hasChunks: false):
                 // Database exists but no chunks folder - ask user if they want to continue
                 let shouldContinue = showDatabaseConfirmation(
-                    title: "Missing Chunks Folder",
+                    title: L10n(.uiMissingChunksFolder),
                     message: "The selected Rewind folder contains db-enc.sqlite3, but the 'chunks' folder (video storage) was not found in the same directory.\n\nRetrace may not be able to load video frames from this database.",
                     primaryButton: "Continue Anyway"
                 )
@@ -328,14 +328,14 @@ extension SettingsView {
             let verification = verifyRetraceDatabase(at: dbPath)
             guard verification.isValid else {
                 return .invalid(
-                    title: "Invalid Retrace Database",
+                    title: L10n(.uiInvalidRetraceDatabase),
                     message: verification.error ?? "The selected folder contains a retrace.db file that is not a valid Retrace database."
                 )
             }
 
             if let writeProbeFailure = probeRetraceFolderWriteAccess(at: selectedPath) {
                 return .invalid(
-                    title: "Folder Not Writable",
+                    title: L10n(.uiFolderNotWritable),
                     message: writeProbeFailure
                 )
             }
@@ -347,14 +347,14 @@ extension SettingsView {
         let visibleContents = contents.filter { !$0.hasPrefix(".") }
         guard visibleContents.isEmpty else {
             return .invalid(
-                title: "Invalid Folder Selection",
+                title: L10n(.uiInvalidFolderSelection),
                 message: "The selected folder contains other files but is not a valid Retrace database folder.\n\nPlease select either:\n• An existing Retrace folder (with retrace.db)\n• An empty folder for a new database"
             )
         }
 
         if let writeProbeFailure = probeRetraceFolderWriteAccess(at: selectedPath) {
             return .invalid(
-                title: "Folder Not Writable",
+                title: L10n(.uiFolderNotWritable),
                 message: writeProbeFailure
             )
         }
@@ -387,7 +387,7 @@ extension SettingsView {
         var isDirectory: ObjCBool = false
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: selectedPath, isDirectory: &isDirectory), isDirectory.boolValue else {
-            return .invalid(message: "The selected location is not a folder.")
+            return .invalid(message: L10n(.uiTheSelectedLocationIsNotAFolder))
         }
 
         let dbPath = "\(selectedPath)/db-enc.sqlite3"
@@ -629,7 +629,7 @@ extension SettingsView {
         alert.messageText = title
         alert.informativeText = message
         alert.alertStyle = type.style
-        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: L10n(.uiOK))
         alert.runModal()
 
         switch type {
@@ -650,7 +650,7 @@ extension SettingsView {
         alert.informativeText = message
         alert.alertStyle = .warning
         alert.addButton(withTitle: primaryButton)
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: L10n(.uiCancel))
         return alert.runModal() == .alertFirstButtonReturn
     }
 }

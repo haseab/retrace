@@ -42,7 +42,7 @@ enum RetraceAboutPanel {
         )
 
         window.contentViewController = hostingController
-        window.title = "About \(appName)"
+        window.title = L10n(.uiAbout0, "\(appName)")
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
@@ -58,6 +58,7 @@ enum RetraceAboutPanel {
 }
 
 private struct RetraceAboutPanelView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let content: RetraceAboutPanel.Content
 
     var body: some View {
@@ -87,7 +88,7 @@ private struct RetraceAboutPanelView: View {
                         Text(content.appName)
                             .font(.system(size: 30, weight: .semibold))
 
-                        Text("Local-first screen memory for macOS")
+                        Text(L10n(.uiLocalFirstScreenMemoryForMacOS))
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(.secondary)
 
@@ -123,7 +124,7 @@ private struct RetraceAboutPanelView: View {
 
                     HStack(spacing: 12) {
                         aboutLink(
-                            title: "Open Source Repo",
+                            title: L10n(.uiOpenSourceRepo),
                             systemImage: "arrow.up.right.square",
                             url: content.repositoryURL
                         )

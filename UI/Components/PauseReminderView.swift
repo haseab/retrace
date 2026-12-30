@@ -4,6 +4,7 @@ import SwiftUI
 /// when capturing has been paused for 5 minutes
 /// Design matches Rewind AI's pause notification style
 public struct PauseReminderView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     // MARK: - Properties
 
@@ -47,7 +48,7 @@ public struct PauseReminderView: View {
 
                 // Primary action button
                 Button(action: onResumeCapturing) {
-                    Text("Resume Capturing")
+                    Text(L10n(.uiResumeCapturing))
                         .font(.retraceCaptionBold)
                         .foregroundColor(.white)
                         .frame(maxWidth: .infinity)
@@ -59,7 +60,7 @@ public struct PauseReminderView: View {
 
                 // Secondary action button
                 Button(action: onRemindMeLater) {
-                    Text("Remind Me Later")
+                    Text(L10n(.uiRemindMeLater))
                         .font(.retraceCaptionMedium)
                         .foregroundColor(.white.opacity(0.9))
                         .frame(maxWidth: .infinity)
@@ -75,7 +76,7 @@ public struct PauseReminderView: View {
 
                 // Settings shortcut link
                 Button(action: onEditIntervalInSettings) {
-                    Text("Edit interval in Settings")
+                    Text(L10n(.uiEditIntervalInSettings))
                         .font(.retraceCaption2)
                         .foregroundColor(.white.opacity(0.65))
                         .underline()
@@ -111,7 +112,7 @@ struct PauseReminderView_Previews: PreviewProvider {
                 HStack {
                     Spacer()
                     PauseReminderView(
-                        title: "Retrace is paused.",
+                        title: L10n(.uiRetraceIsPaused),
                         onResumeCapturing: {},
                         onRemindMeLater: {},
                         onEditIntervalInSettings: {},

@@ -1096,17 +1096,17 @@ public class MenuBarManager: ObservableObject {
         var items: [NSMenuItem] = [recordingToggleItem]
 
         if isRecording {
-            let pauseFor5Item = NSMenuItem(title: "Pause for 5 Minutes", action: #selector(pauseFor5Minutes), keyEquivalent: "")
+            let pauseFor5Item = NSMenuItem(title: L10n(.uiPauseFor5Minutes), action: #selector(pauseFor5Minutes), keyEquivalent: "")
             pauseFor5Item.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
             pauseFor5Item.target = self
             items.append(pauseFor5Item)
 
-            let pauseFor30Item = NSMenuItem(title: "Pause for 30 Minutes", action: #selector(pauseFor30Minutes), keyEquivalent: "")
+            let pauseFor30Item = NSMenuItem(title: L10n(.uiPauseFor30Minutes), action: #selector(pauseFor30Minutes), keyEquivalent: "")
             pauseFor30Item.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
             pauseFor30Item.target = self
             items.append(pauseFor30Item)
 
-            let pauseFor60Item = NSMenuItem(title: "Pause for 60 Minutes", action: #selector(pauseFor60Minutes), keyEquivalent: "")
+            let pauseFor60Item = NSMenuItem(title: L10n(.uiPauseFor60Minutes), action: #selector(pauseFor60Minutes), keyEquivalent: "")
             pauseFor60Item.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
             pauseFor60Item.target = self
             items.append(pauseFor60Item)
@@ -1273,7 +1273,7 @@ public class MenuBarManager: ObservableObject {
 
         // Settings
         let settingsItem = NSMenuItem(
-            title: "Settings...",
+            title: L10n(.uiSettings2),
             action: #selector(openSettings),
             keyEquivalent: ","
         )
@@ -1293,7 +1293,7 @@ public class MenuBarManager: ObservableObject {
 
         // Changelog
         let changelogItem = NSMenuItem(
-            title: "Changelog",
+            title: L10n(.uiChangelog),
             action: #selector(openChangelog),
             keyEquivalent: ""
         )
@@ -1302,7 +1302,7 @@ public class MenuBarManager: ObservableObject {
 
         // Get Help
         let feedbackItem = NSMenuItem(
-            title: "Get Help...",
+            title: L10n(.uiGetHelp2),
             action: #selector(openFeedback),
             keyEquivalent: ""
         )
@@ -1313,7 +1313,7 @@ public class MenuBarManager: ObservableObject {
 
         // Version — clickable to open commit on GitHub (if available)
         let versionItem = NSMenuItem(
-            title: "Retrace \(BuildInfo.displayVersion)",
+            title: L10n(.uiRetrace0, "\(BuildInfo.displayVersion)"),
             action: BuildInfo.commitURL != nil ? #selector(openCommitURL) : nil,
             keyEquivalent: ""
         )
@@ -1336,7 +1336,7 @@ public class MenuBarManager: ObservableObject {
 
         // Quit
         let quitItem = NSMenuItem(
-            title: "Quit Retrace",
+            title: L10n(.uiQuitRetrace),
             action: #selector(quit),
             keyEquivalent: "q"
         )
@@ -1575,9 +1575,9 @@ public class MenuBarManager: ObservableObject {
 
                     let failureAlert = NSAlert()
                     failureAlert.alertStyle = .informational
-                    failureAlert.messageText = "Couldn’t Disable Face Blur"
-                    failureAlert.informativeText = "Retrace could not apply the per-call consent override. Try again while the call is active."
-                    failureAlert.addButton(withTitle: "OK")
+                    failureAlert.messageText = L10n(.uiCouldnTDisableFaceBlur)
+                    failureAlert.informativeText = L10n(.uiRetraceCouldNotApplyThePerCall)
+                    failureAlert.addButton(withTitle: L10n(.uiOK))
                     failureAlert.runModal()
                 }
             }
@@ -1835,14 +1835,14 @@ public class MenuBarManager: ObservableObject {
         monitor: PrimaryAction
     ) {
         (
-            timeline: (title: "Open Timeline", imageSystemName: "clock.arrow.circlepath"),
-            search: (title: "Search Screen History", imageSystemName: "magnifyingglass"),
+            timeline: (title: L10n(.uiOpenTimeline), imageSystemName: "clock.arrow.circlepath"),
+            search: (title: L10n(.uiSearchScreenHistory), imageSystemName: "magnifyingglass"),
             dashboard: (
-                title: isDashboardFrontAndCenter ? "Hide Dashboard" : "Open Dashboard",
+                title: isDashboardFrontAndCenter ? L10n(.uiHideDashboard) : L10n(.uiOpenDashboard),
                 imageSystemName: "rectangle.3.group"
             ),
             monitor: (
-                title: isSystemMonitorFrontAndCenter ? "Hide System Monitor" : "Open System Monitor",
+                title: isSystemMonitorFrontAndCenter ? L10n(.uiHideSystemMonitor) : L10n(.uiOpenSystemMonitor),
                 imageSystemName: "waveform.path.ecg"
             )
         )
@@ -1908,6 +1908,7 @@ public class MenuBarManager: ObservableObject {
 }
 
 private struct FaceBlurConsentDialogView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let callTitle: String
     let onConfirm: () -> Void
     let onCancel: () -> Void
@@ -1939,7 +1940,7 @@ private struct FaceBlurConsentDialogView: View {
                         HStack(spacing: 7) {
                             Image(systemName: "checkmark.shield")
                                 .font(.system(size: 10, weight: .bold))
-                            Text("Consent Required")
+                            Text(L10n(.uiConsentRequired))
                                 .font(.system(size: 11, weight: .semibold))
                         }
                         .foregroundStyle(Color.white.opacity(0.74))
@@ -1964,7 +1965,7 @@ private struct FaceBlurConsentDialogView: View {
                                     .foregroundStyle(Color(red: 0.99, green: 0.42, blue: 0.45))
                             }
 
-                            Text("Disable Face Blurring This Call?")
+                            Text(L10n(.uiDisableFaceBlurringThisCall))
                                 .font(.system(size: 19, weight: .bold))
                                 .foregroundStyle(.white)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1973,7 +1974,7 @@ private struct FaceBlurConsentDialogView: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 76, alignment: .topLeading)
 
-                Text("Only continue if you obtained consent from everyone in this call to record without face blurring.")
+                Text(L10n(.uiOnlyContinueIfYouObtainedConsentFrom))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(0.92))
                     .lineSpacing(1.2)
@@ -1985,11 +1986,11 @@ private struct FaceBlurConsentDialogView: View {
                     .lineLimit(2)
 
                 HStack(spacing: 12) {
-                    Button("Cancel", action: onCancel)
+                    Button(L10n(.uiCancel), action: onCancel)
                         .buttonStyle(FaceBlurConsentSecondaryButtonStyle())
                         .keyboardShortcut(.cancelAction)
 
-                    Button("I got consent", action: onConfirm)
+                    Button(L10n(.uiIGotConsent), action: onConfirm)
                         .buttonStyle(FaceBlurConsentPrimaryButtonStyle())
                         .keyboardShortcut(.defaultAction)
                 }

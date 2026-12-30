@@ -10,6 +10,7 @@ private enum SpotlightFilterChipMetrics {
 /// Filter bar for search overlay - displays filter chips below the search field
 /// Styled similar to macOS Spotlight/Raycast with pill-shaped buttons
 public struct SearchFilterBar: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     // MARK: - Properties
 
@@ -106,9 +107,9 @@ public struct SearchFilterBar: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
-            .accessibilityLabel("Search retrieval")
+            .accessibilityLabel(L10n(.uiSearchRetrieval))
             .accessibilityValue(retrievalLabel(viewModel.retrievalMode))
-            .help("Keywords matches recorded text using AND by default and explicit OR. Semantic matches meaning and requires Smarter Search enabled in Settings. Hybrid combines both.")
+            .help(L10n(.uiKeywordsMatchesRecordedTextUsingANDBy))
 
             Divider()
                 .frame(height: 21)
@@ -347,14 +348,14 @@ public struct SearchFilterBar: View {
                 viewModel.setTextRerankingEnabled(!viewModel.isTextRerankingEnabled)
             }
             .disabled(viewModel.searchMode != .relevant || !viewModel.coordinator.isSemanticRerankEnabled)
-            .accessibilityLabel("Text reranking")
+            .accessibilityLabel(L10n(.uiTextReranking))
             .accessibilityValue(textRerankingIsActive ? "On" : "Off")
-            .help("Reorder results using recorded text and window titles. Turn off to keep the original keyword and meaning order. Applies to this window in Relevance order; requires Smarter Search text reranking enabled in Settings.")
+            .help(L10n(.uiReorderResultsUsingRecordedTextAndWindow))
 
             // Advanced metadata filters (window name + browser URL)
             FilterChip(
                 icon: "slider.horizontal.3",
-                label: "Advanced",
+                label: L10n(.uiAdvanced),
                 isActive: hasActiveAdvancedFilters,
                 isOpen: showAdvancedDropdown,
                 showChevron: true
@@ -400,7 +401,7 @@ public struct SearchFilterBar: View {
                     HStack(spacing: 3) {
                         Image(systemName: "xmark")
                             .font(.system(size: 9, weight: .semibold))
-                        Text("Clear")
+                        Text(L10n(.uiClear))
                             .font(.system(size: 9, weight: .semibold))
                     }
                     .foregroundColor(.white.opacity(0.6))
@@ -713,6 +714,7 @@ private struct FilterChip: View {
 // MARK: - Apps Filter Chip (shows app icons)
 
 private struct AppsFilterChip: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let selectedApps: Set<String>?
     let filterMode: AppFilterMode
     let isActive: Bool
@@ -786,7 +788,7 @@ private struct AppsFilterChip: View {
                         .font(.system(size: 11))
                         .frame(width: iconSize, height: iconSize)
                         .transition(.scale.combined(with: .opacity))
-                    Text("Apps")
+                    Text(L10n(.uiApps))
                         .font(.system(size: 11, weight: .medium))
                         .transition(.opacity)
                 }

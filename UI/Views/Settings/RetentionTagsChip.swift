@@ -2,6 +2,7 @@ import SwiftUI
 import Shared
 
 struct RetentionTagsChip<PopoverContent: View>: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let selectedTagIds: Set<Int64>
     let availableTags: [Tag]
     @Binding var isPopoverShown: Bool
@@ -30,10 +31,10 @@ struct RetentionTagsChip<PopoverContent: View>: View {
                         .font(.retraceCaptionMedium)
                         .lineLimit(1)
                 } else if selectedTags.count > 1 {
-                    Text("\(selectedTags.count) tags")
+                    Text(L10n(.ui0Tags, "\(selectedTags.count)"))
                         .font(.retraceCaptionMedium)
                 } else {
-                    Text("None")
+                    Text(L10n(.uiNone))
                         .font(.retraceCaptionMedium)
                 }
 

@@ -73,6 +73,7 @@ struct ExcludedAppChip: View {
 }
 
 struct ExcludedAppsAddButton: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let isOpen: Bool
     let action: () -> Void
 
@@ -85,7 +86,7 @@ struct ExcludedAppsAddButton: View {
                     .font(.system(size: 13, weight: .medium))
                     .foregroundColor(.retraceSecondary.opacity(0.9))
 
-                Text("Add App...")
+                Text(L10n(.uiAddApp))
                     .font(.retraceCaptionMedium)
                     .foregroundColor(.retraceSecondary.opacity(0.9))
                     .lineLimit(1)

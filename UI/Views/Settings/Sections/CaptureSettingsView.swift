@@ -26,7 +26,7 @@ extension SettingsView {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Estimated Storage")
+                Text(L10n(.uiEstimatedStorage))
                     .font(.retraceCaptionMedium)
                     .foregroundColor(.retraceSecondary.opacity(0.85))
 
@@ -76,10 +76,10 @@ extension SettingsView {
 
     @ViewBuilder
     var captureRateCard: some View {
-        ModernSettingsCard(title: "Capture Rate", icon: "gauge.with.dots.needle.50percent") {
+        ModernSettingsCard(title: L10n(.uiCaptureRate), icon: "gauge.with.dots.needle.50percent") {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
-                    Text("Capture interval")
+                    Text(L10n(.uiCaptureInterval))
                         .font(.retraceCalloutMedium)
                         .foregroundColor(.retracePrimary)
                     Spacer()
@@ -110,7 +110,7 @@ extension SettingsView {
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.counterclockwise")
                                     .font(.system(size: 10))
-                                Text("Reset to Default")
+                                Text(L10n(.uiResetToDefault))
                                     .font(.retraceCaption2)
                             }
                             .foregroundColor(.white.opacity(0.7))
@@ -124,8 +124,8 @@ extension SettingsView {
 
                 HStack {
                     ModernToggleRow(
-                        title: "Capture on window change",
-                        subtitle: "Instantly capture when switching apps or windows",
+                        title: L10n(.uiCaptureOnWindowChange),
+                        subtitle: L10n(.uiInstantlyCaptureWhenSwitchingAppsOrWindows),
                         isOn: $captureOnWindowChange
                     )
                     .onChange(of: captureOnWindowChange) { _ in
@@ -137,7 +137,7 @@ extension SettingsView {
                     .background(Color.white.opacity(0.1))
 
                 ModernToggleRow(
-                    title: "Capture on mouse click",
+                    title: L10n(.uiCaptureOnMouseClick),
                     subtitle: hasListenEventAccess
                         ? "Capture shortly after a left click so the frame matches the post-click window metadata."
                         : "Capture shortly after a left click so the frame matches the post-click window metadata. Requires Input Monitoring permission.",
@@ -151,8 +151,8 @@ extension SettingsView {
                     .background(Color.white.opacity(0.1))
 
                 ModernToggleRow(
-                    title: "Capture mouse position",
-                    subtitle: "Store pointer coordinates for each frame and render them in timeline playback. Estimated storage increases while this is enabled.",
+                    title: L10n(.uiCaptureMousePosition),
+                    subtitle: L10n(.uiStorePointerCoordinatesForEachFrameAnd),
                     isOn: $captureMousePosition
                 )
                 .onChange(of: captureMousePosition) { enabled in
@@ -176,10 +176,10 @@ extension SettingsView {
 
     @ViewBuilder
     var compressionCard: some View {
-        ModernSettingsCard(title: "Compression", icon: "archivebox") {
+        ModernSettingsCard(title: L10n(.uiCompression), icon: "archivebox") {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
-                    Text("Video quality")
+                    Text(L10n(.uiVideoQuality))
                         .font(.retraceCalloutMedium)
                         .foregroundColor(.retracePrimary)
                     Spacer()
@@ -208,7 +208,7 @@ extension SettingsView {
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.counterclockwise")
                                     .font(.system(size: 10))
-                                Text("Reset to Default")
+                                Text(L10n(.uiResetToDefault))
                                     .font(.retraceCaption2)
                             }
                             .foregroundColor(.white.opacity(0.7))
@@ -221,7 +221,7 @@ extension SettingsView {
                     .background(Color.white.opacity(0.1))
 
                 HStack {
-                    Text("Similar Frames Deduplication Threshold")
+                    Text(L10n(.uiSimilarFramesDeduplicationThreshold))
                         .font(.retraceCalloutMedium)
                         .foregroundColor(.retracePrimary)
                     Spacer()
@@ -260,7 +260,7 @@ extension SettingsView {
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.counterclockwise")
                                     .font(.system(size: 10))
-                                Text("Reset to Default")
+                                Text(L10n(.uiResetToDefault))
                                     .font(.retraceCaption2)
                             }
                             .foregroundColor(.white.opacity(0.7))
@@ -273,7 +273,7 @@ extension SettingsView {
                     .background(Color.white.opacity(0.1))
 
                 ModernToggleRow(
-                    title: "Keep frames on mouse movement",
+                    title: L10n(.uiKeepFramesOnMouseMovement),
                     subtitle: captureMousePosition
                         ? "Keep duplicate frames even if only the mouse moved between captures."
                         : "Enable \"Capture mouse position\" in Capture Rate to use this setting.",
@@ -295,10 +295,10 @@ extension SettingsView {
 
     @ViewBuilder
     var menuBarIconCard: some View {
-        ModernSettingsCard(title: "Menu Bar Icon", icon: "menubar.rectangle") {
+        ModernSettingsCard(title: L10n(.uiMenuBarIcon), icon: "menubar.rectangle") {
             ModernToggleRow(
-                title: "Show capture animation",
-                subtitle: "Animate the menu bar icon like a camera shutter every time Retrace takes a screenshot.",
+                title: L10n(.uiShowCaptureAnimation),
+                subtitle: L10n(.uiAnimateTheMenuBarIconLikeA),
                 isOn: menuBarCaptureFeedbackBinding
             )
         }
@@ -306,7 +306,7 @@ extension SettingsView {
 
     @ViewBuilder
     var pauseReminderCard: some View {
-        ModernSettingsCard(title: "Recording Stopped Reminder", icon: "bell.badge") {
+        ModernSettingsCard(title: L10n(.uiRecordingStoppedReminder), icon: "bell.badge") {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     Text("\"Remind Me Later\" interval")
@@ -331,7 +331,7 @@ extension SettingsView {
                     }
 
                 HStack {
-                    Text("How long to wait before reminding you again when recording is stopped")
+                    Text(L10n(.uiHowLongToWaitBeforeRemindingYou))
                         .font(.retraceCaption2)
                         .foregroundColor(.retraceSecondary.opacity(0.7))
 
@@ -344,7 +344,7 @@ extension SettingsView {
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.counterclockwise")
                                     .font(.system(size: 10))
-                                Text("Reset to Default")
+                                Text(L10n(.uiResetToDefault))
                                     .font(.retraceCaption2)
                             }
                             .foregroundColor(.white.opacity(0.7))

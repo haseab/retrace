@@ -4,6 +4,7 @@ import Shared
 /// Dashboard-native changelog view backed by appcast.xml.
 /// Presents versions as expandable cards in a modern, readable layout.
 struct ChangelogView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject private var updaterManager = UpdaterManager.shared
 
     @State private var expandedEntryID: String?
@@ -97,7 +98,7 @@ struct ChangelogView: View {
                         .contentShape(Rectangle())
                         .keyboardShortcut("[", modifiers: .command)
 
-                        Text("Changelog")
+                        Text(L10n(.uiChangelog))
                             .font(.retraceTitle3)
                             .foregroundColor(.retracePrimary)
                     }
@@ -120,7 +121,7 @@ struct ChangelogView: View {
                         .foregroundColor(.retraceSecondary)
                     }
 
-                    Text("Updates when a new app version is downloaded")
+                    Text(L10n(.uiUpdatesWhenANewAppVersionIs))
                         .font(.retraceCaptionMedium)
                         .foregroundColor(.retraceSecondary.opacity(0.9))
                 }
@@ -143,7 +144,7 @@ struct ChangelogView: View {
                 .font(.retraceHeadline)
                 .foregroundColor(.retracePrimary)
 
-            Text("Changelog sync runs when a new app update is downloaded.")
+            Text(L10n(.uiChangelogSyncRunsWhenANewApp))
                 .font(.retraceCallout)
                 .foregroundColor(.retraceSecondary)
                 .multilineTextAlignment(.center)
@@ -231,6 +232,7 @@ struct ChangelogView: View {
 }
 
 private struct ChangelogEntryCard: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let entry: UpdaterManager.ChangelogEntry
     let isExpanded: Bool
     let isInstalledVersion: Bool
@@ -266,7 +268,7 @@ private struct ChangelogEntryCard: View {
                             }
 
                             if let buildVersion = entry.buildVersion, !buildVersion.isEmpty {
-                                Text("build \(buildVersion)")
+                                Text(L10n(.uiBuild0, "\(buildVersion)"))
                                     .font(.retraceCaption2Medium)
                                     .foregroundColor(.retraceSecondary.opacity(0.9))
                                     .padding(.horizontal, 7)
@@ -310,7 +312,7 @@ private struct ChangelogEntryCard: View {
                             HStack(spacing: 8) {
                                 Image(systemName: "checkmark.circle.fill")
                                     .font(.retraceCaptionBold)
-                                Text("You are on this version")
+                                Text(L10n(.uiYouAreOnThisVersion))
                                     .font(.retraceCaptionBold)
                             }
                             .foregroundColor(.retraceSecondary.opacity(0.9))
@@ -328,7 +330,7 @@ private struct ChangelogEntryCard: View {
                             HStack(spacing: 8) {
                                 Image(systemName: "arrow.down.circle.fill")
                                     .font(.retraceCaptionBold)
-                                Text("Download this release")
+                                Text(L10n(.uiDownloadThisRelease))
                                     .font(.retraceCaptionBold)
                             }
                             .foregroundColor(.white)
@@ -381,7 +383,7 @@ private struct ChangelogEntryCard: View {
     }
 
     private var installedChip: some View {
-        Text("Installed")
+        Text(L10n(.uiInstalled))
             .font(.retraceTinyBold)
             .foregroundColor(.retraceSuccess)
             .padding(.horizontal, 8)

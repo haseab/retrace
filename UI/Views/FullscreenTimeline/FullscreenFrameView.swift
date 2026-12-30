@@ -5,6 +5,7 @@ import Shared
 /// Shows the captured screenshot at maximum resolution with smooth transitions
 /// Supports both static images and video-based frames
 public struct FullscreenFrameView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     // MARK: - Properties
 
@@ -84,7 +85,7 @@ public struct FullscreenFrameView: View {
         VStack(spacing: .spacingL) {
             SpinnerView(size: 32, lineWidth: 3, color: .white)
 
-            Text("Loading frame...")
+            Text(L10n(.uiLoadingFrame))
                 .font(.retraceBody)
                 .foregroundColor(.white.opacity(0.6))
         }
@@ -99,11 +100,11 @@ public struct FullscreenFrameView: View {
                 .foregroundColor(.white.opacity(0.3))
 
             VStack(spacing: .spacingS) {
-                Text("No frames recorded yet")
+                Text(L10n(.uiNoFramesRecordedYet))
                     .font(.retraceTitle3)
                     .foregroundColor(.white.opacity(0.8))
 
-                Text("Start recording to capture your screen")
+                Text(L10n(.uiStartRecordingToCaptureYourScreen))
                     .font(.retraceBody)
                     .foregroundColor(.white.opacity(0.5))
             }

@@ -72,6 +72,7 @@ struct DashboardUsageActionPlan: Sendable {
 
 /// Native macOS chrome provides standard focus, dismissal, and keyboard behavior.
 struct DashboardUsageMenu: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let target: DashboardUsageTarget
     let onAction: ((DashboardUsageTarget, DashboardUsageAction) -> Void)?
 
@@ -79,10 +80,10 @@ struct DashboardUsageMenu: View {
         Text(target.name).lineLimit(1)
         Divider()
         Button { onAction?(target, .hide) } label: {
-            Label("Hide segments…", systemImage: "eye.slash")
+            Label(L10n(.uiHideSegments), systemImage: "eye.slash")
         }
         Button(role: .destructive) { onAction?(target, .delete) } label: {
-            Label("Delete segments…", systemImage: "trash")
+            Label(L10n(.uiDeleteSegments), systemImage: "trash")
         }
     }
 }
@@ -94,6 +95,7 @@ struct DashboardUsageActionRequest: Identifiable {
 }
 
 struct DashboardUsageConfirmationView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: DashboardViewModel
     let request: DashboardUsageActionRequest
     let onDismiss: () -> Void
@@ -112,17 +114,17 @@ struct DashboardUsageConfirmationView: View {
                     .frame(width: 48, height: 48)
                     .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(request.action.title) segments?").font(.retraceHeadline)
+                    Text(L10n(.ui0Segments, "\(request.action.title)")).font(.retraceHeadline)
                     Text(request.target.name).font(.retraceBody).foregroundColor(.retraceSecondary)
                         .lineLimit(2).textSelection(.enabled)
                 }
             }
 
             if isLoading {
-                HStack { ProgressView().controlSize(.small); Text("Finding matching segments…") }
+                HStack { ProgressView().controlSize(.small); Text(L10n(.uiFindingMatchingSegments)) }
             } else if let plan {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("\(plan.segmentIDs.count) segments · \(plan.frames.count) frames in range")
+                    Text(L10n(.ui0Segments1FramesInRange, "\(plan.segmentIDs.count)", "\(plan.frames.count)"))
                         .font(.retraceCalloutBold)
                     Text("\(plan.start.formatted(date: .abbreviated, time: .standard)) – \(plan.end.formatted(date: .abbreviated, time: .standard))")
                         .font(.retraceCaption).foregroundColor(.retraceSecondary)
@@ -134,10 +136,10 @@ struct DashboardUsageConfirmationView: View {
                     ? "Hide these entire segments from the dashboard, timeline, and search. Segments crossing this date range are hidden in full, including new frames if a segment is still active. Your recordings are preserved. Restore them using the timeline’s Hidden filter and Unhide action."
                     : "Permanently delete matching recorded frames within this date range. This cannot be undone. Recordings still being encoded will be queued for deletion. This does not stop future recording.")
                     .font(.retraceCaption).foregroundColor(.retraceSecondary)
-                Text("Applies to this app only. Already hidden segments and Rewind recordings are excluded.")
+                Text(L10n(.uiAppliesToThisAppOnlyAlreadyHidden))
                     .font(.retraceCaption).foregroundColor(.retraceSecondary)
                 if plan.frames.isEmpty {
-                    Text("No matching visible recordings remain in this range.").font(.retraceCaption)
+                    Text(L10n(.uiNoMatchingVisibleRecordingsRemainInThis)).font(.retraceCaption)
                 }
             }
 

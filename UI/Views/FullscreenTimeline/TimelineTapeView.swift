@@ -28,6 +28,7 @@ struct TimelineBlockIndicatorPresentation: Equatable {
 /// Timeline tape view that scrolls horizontally with a fixed center playhead
 /// Groups consecutive frames by app and displays app icons
 public struct TimelineTapeView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     // MARK: - Properties
 
@@ -601,7 +602,7 @@ public struct TimelineTapeView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Open tags")
+                    .help(L10n(.uiOpenTags))
                     .scaleEffect(isTagGroupHovering ? 1.12 : 1.0)
                     .animation(.spring(response: 0.18, dampingFraction: 0.72), value: isTagGroupHovering)
                     .onHover { hovering in
@@ -620,7 +621,7 @@ public struct TimelineTapeView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Open comments")
+                    .help(L10n(.uiOpenComments))
                     .scaleEffect(isCommentIconHovering ? 1.18 : 1.0)
                     .animation(.spring(response: 0.18, dampingFraction: 0.72), value: isCommentIconHovering)
                     .onHover { hovering in
@@ -688,6 +689,7 @@ public struct TimelineTapeView: View {
         }
 
         private struct ActionMenuIndicatorButton: View {
+            @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
             let emphasized: Bool
             let action: () -> Void
 
@@ -711,7 +713,7 @@ public struct TimelineTapeView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .help("Open actions")
+                .help(L10n(.uiOpenActions))
                 .animation(.spring(response: 0.18, dampingFraction: 0.72), value: isHovering)
                 .onHover { hovering in
                     isHovering = hovering
@@ -1301,6 +1303,7 @@ struct CurrentAppBadge: View {
 
 /// Zoom control that expands from a magnifier button to a slider (expands leftward)
 struct ZoomControl: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
     @State private var isHovering = false
 
@@ -1366,7 +1369,7 @@ struct ZoomControl: View {
         }
         .overlay(alignment: .top) {
             if showTooltip {
-                Text("Zoom")
+                Text(L10n(.uiZoom))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundColor(.white)
                     .lineLimit(1)
@@ -1590,6 +1593,7 @@ struct ControlsToggleButton: View {
 
 /// Search button styled as an input field that opens the spotlight search overlay
 struct SearchButton: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
     @EnvironmentObject var coordinatorWrapper: AppCoordinatorWrapper
     @State private var isHovering = false
@@ -1649,7 +1653,7 @@ struct SearchButton: View {
             if hovering { NSCursor.pointingHand.push() }
             else { NSCursor.pop() }
         }
-        .help("Search (Cmd+K)")
+        .help(L10n(.uiSearchCmdK))
     }
 }
 
@@ -1874,6 +1878,7 @@ struct ZoomSlider: View {
 
 /// Elegant floating panel for natural language date/time search
 struct FloatingDateSearchPanel: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     private enum KeyboardSelection {
         case input
         case calendar
@@ -1940,7 +1945,7 @@ struct FloatingDateSearchPanel: View {
                     .foregroundColor(.white.opacity(0.25))
                     .padding(.trailing, 4)
 
-                Text("Jump to")
+                Text(L10n(.uiJumpTo))
                     .font(.retraceCaptionMedium)
                     .foregroundColor(.white.opacity(0.5))
 
@@ -2053,7 +2058,7 @@ struct FloatingDateSearchPanel: View {
                     .fill(Color.white.opacity(0.15))
                     .frame(height: 1)
 
-                Text("OR")
+                Text(L10n(.uiOR))
                     .font(.retraceTinyBold)
                     .foregroundColor(.white.opacity(0.4))
 
@@ -2074,7 +2079,7 @@ struct FloatingDateSearchPanel: View {
                 HStack(spacing: 8) {
                     Image(systemName: "calendar")
                         .font(.retraceCalloutMedium)
-                    Text("Browse Calendar")
+                    Text(L10n(.uiBrowseCalendar))
                         .font(.retraceCaptionMedium)
                 }
                 .foregroundColor(calendarButtonForegroundColor)
@@ -2178,6 +2183,7 @@ struct SuggestionChip: View {
 
 /// Calendar picker with month view and time list - similar to Rewind's design
 struct CalendarPickerView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
 
     @State private var displayedMonth: Date = Date()
@@ -2248,7 +2254,7 @@ struct CalendarPickerView: View {
             // Title header - "Jump to Date & Time"
             HStack {
                 Spacer()
-                Text("Jump to Date & Time")
+                Text(L10n(.uiJumpToDateTime))
                     .font(.retraceCalloutBold)
                     .foregroundColor(.white)
                 Spacer()

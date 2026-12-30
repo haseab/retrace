@@ -49,6 +49,7 @@ struct InPageURLInstructionsDisclosure<Content: View>: View {
 }
 
 struct InPageURLSecurityWarning: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let showSafariSpecificLine: Bool
 
     var body: some View {
@@ -59,21 +60,21 @@ struct InPageURLSecurityWarning: View {
                 .padding(.top, 1)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Important security warning")
+                Text(L10n(.uiImportantSecurityWarning))
                     .font(.retraceCaption2Bold)
                     .foregroundColor(.retraceWarning)
 
                 if showSafariSpecificLine {
-                    Text("Safari may show a very severe warning when you enable this setting.")
+                    Text(L10n(.uiSafariMayShowAVerySevereWarning))
                         .font(.retraceCaption2)
                         .foregroundColor(.retraceSecondary)
                 }
 
-                Text("After turning this on, be very careful which apps you grant Automation permission to. Granting it to untrusted apps can expose you to account takeover or data theft.")
+                Text(L10n(.uiAfterTurningThisOnBeVeryCareful))
                     .font(.retraceCaption2)
                     .foregroundColor(.retraceSecondary)
 
-                Text("Retrace only uses this access to extract in-page browser URLs, mouse position, and video playback position.")
+                Text(L10n(.uiRetraceOnlyUsesThisAccessToExtract))
                     .font(.retraceCaption2)
                     .foregroundColor(.retraceSecondary)
             }

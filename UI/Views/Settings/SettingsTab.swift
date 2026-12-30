@@ -12,6 +12,18 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
 
     public var id: String { rawValue }
 
+    var displayName: String {
+        switch self {
+        case .general: return L10n(.uiGeneral)
+        case .capture: return L10n(.uiCapture)
+        case .storage: return L10n(.uiData)
+        case .privacy: return L10n(.uiPrivacy)
+        case .power: return L10n(.uiPower)
+        case .tags: return L10n(.uiTags)
+        case .advanced: return L10n(.uiAdvanced)
+        }
+    }
+
     var icon: String {
         switch self {
         case .general: return "gearshape"
@@ -26,13 +38,13 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
 
     var description: String {
         switch self {
-        case .general: return "Startup, appearance, and shortcuts"
-        case .capture: return "Frame rate, resolution, and display options"
-        case .storage: return "Retention, rewind, and database locations"
-        case .privacy: return "Encryption, exclusions, and permissions"
-        case .power: return "OCR processing and battery optimization"
-        case .tags: return "Manage and delete tags"
-        case .advanced: return "Database, encoding, and developer tools"
+        case .general: return L10n(.uiStartupAppearanceAndShortcuts)
+        case .capture: return L10n(.uiFrameRateResolutionAndDisplayOptions)
+        case .storage: return L10n(.uiRetentionRewindAndDatabaseLocations)
+        case .privacy: return L10n(.uiEncryptionExclusionsAndPermissions)
+        case .power: return L10n(.uiOCRProcessingAndBatteryOptimization)
+        case .tags: return L10n(.uiManageAndDeleteTags)
+        case .advanced: return L10n(.uiDatabaseEncodingAndDeveloperTools)
         }
     }
 
@@ -98,9 +110,9 @@ enum TimelineScrollOrientation: String, CaseIterable, Identifiable {
     var description: String {
         switch self {
         case .horizontal:
-            return "Use left/right scroll movement to scrub the timeline"
+            return L10n(.uiUseLeftRightScrollMovementToScrub)
         case .vertical:
-            return "Use up/down scroll movement to scrub the timeline"
+            return L10n(.uiUseUpDownScrollMovementToScrub)
         }
     }
 }
@@ -162,9 +174,9 @@ enum QuickDeleteOption: String, Identifiable {
 
     var displayName: String {
         switch self {
-        case .fiveMinutes: return "last 5 minutes"
-        case .oneHour: return "last hour"
-        case .oneDay: return "last 24 hours"
+        case .fiveMinutes: return L10n(.uiLast5Minutes)
+        case .oneHour: return L10n(.uiLastHour2)
+        case .oneDay: return L10n(.uiLast24Hours)
         }
     }
 

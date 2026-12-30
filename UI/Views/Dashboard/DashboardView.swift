@@ -65,6 +65,7 @@ private struct AppUsageDatePopoverAnchorPreferenceKey: PreferenceKey {
 /// Main dashboard view - analytics and statistics
 /// Default landing screen
 public struct DashboardView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     // MARK: - Properties
 
@@ -182,15 +183,15 @@ public struct DashboardView: View {
     ) -> AppUsageEmptyStateCopy {
         if hasRecordedActivity {
             return AppUsageEmptyStateCopy(
-                title: "No app usage found",
-                message: "Nothing was recorded for \(rangeLabel). Use the arrows or date picker above to try another range.",
+                title: L10n(.uiNoAppUsageFound),
+                message: L10n(.uiNothingWasRecordedFor0UseThe, "\(rangeLabel)"),
                 symbolName: "tray"
             )
         }
 
         return AppUsageEmptyStateCopy(
-            title: "No activity recorded yet",
-            message: "Start using your Mac and Retrace will track your app usage automatically.",
+            title: L10n(.uiNoActivityRecordedYet),
+            message: L10n(.uiStartUsingYourMacAndRetraceWill),
             symbolName: "clock.badge.questionmark"
         )
     }
@@ -419,8 +420,8 @@ public struct DashboardView: View {
                 VStack(spacing: 12) {
                     if viewModel.showAccessibilityWarning {
                         PermissionBanner(
-                            message: "Retrace needs Accessibility permission to detect display changes and exclude private/incognito windows and excluded apps.",
-                            actionTitle: "Open Settings",
+                            message: L10n(.uiRetraceNeedsAccessibilityPermissionToDetectDisplay),
+                            actionTitle: L10n(.uiOpenSettings),
                             action: {
                                 SystemSettingsOpener.openAccessibilitySettings()
                             },
@@ -432,8 +433,8 @@ public struct DashboardView: View {
 
                     if viewModel.showScreenRecordingWarning {
                         PermissionBanner(
-                            message: "Retrace needs Screen Recording permission to capture your screen.",
-                            actionTitle: "Open Settings",
+                            message: L10n(.uiRetraceNeedsScreenRecordingPermissionToCapture),
+                            actionTitle: L10n(.uiOpenSettings),
                             action: {
                                 SystemSettingsOpener.openScreenRecordingSettings()
                             },
@@ -445,8 +446,8 @@ public struct DashboardView: View {
 
                     if launchOnLoginReminderManager.shouldShowReminder {
                         PermissionBanner(
-                            message: "Retrace works best when it launches automatically on login so you never miss a moment.",
-                            actionTitle: "Launch on Login",
+                            message: L10n(.uiRetraceWorksBestWhenItLaunchesAutomatically),
+                            actionTitle: L10n(.uiLaunchOnLogin),
                             action: {
                                 launchOnLoginReminderManager.enableLaunchAtLogin()
                             },
@@ -476,7 +477,7 @@ public struct DashboardView: View {
                     }
 
                     if viewModel.isRecordingInterrupted {
-                        Label("Recording interrupted, retrying automatically", systemImage: "arrow.clockwise.circle")
+                        Label(L10n(.uiRecordingInterruptedRetryingAutomatically), systemImage: "arrow.clockwise.circle")
                             .font(.system(size: 14, weight: .medium))
                             .foregroundColor(.orange)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -943,7 +944,7 @@ public struct DashboardView: View {
                             .frame(width: 14, height: 18)
                     }
 
-                    Text("Dashboard")
+                    Text(L10n(.uiDashboard))
                         .font(.retraceTitle3)
                         .fontWeight(.semibold)
                         .foregroundColor(.white)
@@ -1006,20 +1007,20 @@ public struct DashboardView: View {
 
     private var timelineTooltipText: String {
         tooltipText(
-            title: "Open Timeline",
+            title: L10n(.uiOpenTimeline),
             shortcut: decodedShortcut(from: timelineShortcutData, fallback: .defaultTimeline)
         )
     }
 
     private var systemMonitorTooltipText: String {
         tooltipText(
-            title: "Open System Monitor",
+            title: L10n(.uiOpenSystemMonitor),
             shortcut: decodedShortcut(from: systemMonitorShortcutData, fallback: .defaultSystemMonitor)
         )
     }
 
     private var settingsTooltipText: String {
-        tooltipText(title: "Open Settings", shortcutText: "⌘,")
+        tooltipText(title: L10n(.uiOpenSettings), shortcutText: "⌘,")
     }
 
     // MARK: - Footer Hover States
@@ -1087,7 +1088,7 @@ public struct DashboardView: View {
     // MARK: - Changelog Button
 
     private var changelogButton: some View {
-        actionButton(icon: "sparkles", label: "What's New") {
+        actionButton(icon: "sparkles", label: L10n(.uiWhatSNew)) {
             NotificationCenter.default.post(
                 name: .openDashboard,
                 object: nil,
@@ -1254,13 +1255,13 @@ public struct DashboardView: View {
 
     private var pauseRecordingMenu: some View {
         VStack(alignment: .leading, spacing: 2) {
-            PauseMenuOptionRow(title: "5 min") {
+            PauseMenuOptionRow(title: L10n(.ui5Min)) {
                 handlePauseSelection(duration: 5 * 60)
             }
-            PauseMenuOptionRow(title: "30 min") {
+            PauseMenuOptionRow(title: L10n(.ui30Min)) {
                 handlePauseSelection(duration: 30 * 60)
             }
-            PauseMenuOptionRow(title: "60 min") {
+            PauseMenuOptionRow(title: L10n(.ui60Min)) {
                 handlePauseSelection(duration: 60 * 60)
             }
 
@@ -1268,7 +1269,7 @@ public struct DashboardView: View {
                 .background(Color.white.opacity(0.1))
                 .padding(.vertical, 1)
 
-            PauseMenuOptionRow(title: "Turn Off") {
+            PauseMenuOptionRow(title: L10n(.uiTurnOff)) {
                 handlePauseSelection(duration: nil)
             }
         }
@@ -1373,7 +1374,7 @@ public struct DashboardView: View {
             ),
             StatCardData(
                 icon: "clock.fill",
-                title: "Screen Time",
+                title: L10n(.uiScreenTime),
                 value: formatScreenTimeFromDaily(viewModel.dailyScreenTimeData),
                 subtitle: activitySubtitle,
                 graphData: viewModel.dailyScreenTimeData.isEmpty ? nil : viewModel.dailyScreenTimeData,
@@ -1393,7 +1394,7 @@ public struct DashboardView: View {
             ),
             StatCardData(
                 icon: "timelapse",
-                title: "Timeline Opens",
+                title: L10n(.uiTimelineOpens),
                 value: "\(viewModel.timelineOpensThisWeek)",
                 subtitle: activitySubtitle,
                 graphData: viewModel.dailyTimelineOpensData.isEmpty ? nil : viewModel.dailyTimelineOpensData,
@@ -1401,7 +1402,7 @@ public struct DashboardView: View {
             ),
             StatCardData(
                 icon: "magnifyingglass",
-                title: "Searches",
+                title: L10n(.uiSearches),
                 value: "\(viewModel.searchesThisWeek)",
                 subtitle: activitySubtitle,
                 graphData: viewModel.dailySearchesData.isEmpty ? nil : viewModel.dailySearchesData,
@@ -1409,7 +1410,7 @@ public struct DashboardView: View {
             ),
             StatCardData(
                 icon: "doc.on.doc",
-                title: "Text Copies",
+                title: L10n(.uiTextCopies),
                 value: "\(viewModel.textCopiesThisWeek)",
                 subtitle: activitySubtitle,
                 graphData: viewModel.dailyTextCopiesData.isEmpty ? nil : viewModel.dailyTextCopiesData,
@@ -1519,7 +1520,7 @@ public struct DashboardView: View {
         return VStack(alignment: .leading, spacing: 0) {
             // Header row
             HStack {
-                Text("App Usage")
+                Text(L10n(.uiAppUsage))
                     .font(.retraceHeadline)
                     .foregroundColor(.retracePrimary)
 
@@ -2030,7 +2031,7 @@ public struct DashboardView: View {
         return VStack(spacing: 16) {
             SpinnerView(size: 32, lineWidth: 3)
 
-            Text("Loading activity...")
+            Text(L10n(.uiLoadingActivity))
                 .font(.retraceHeadline)
                 .foregroundColor(.retraceSecondary)
         }
@@ -2080,10 +2081,10 @@ public struct DashboardView: View {
             HStack(spacing: 16) {
                 Link(destination: URL(string: "https://retrace.to/l/haseab-twitter")!) {
                     HStack(spacing: 4) {
-                        Text("Made with")
+                        Text(L10n(.uiMadeWith))
                             .foregroundColor(.retraceSecondary)
                         Text("❤️")
-                        Text("by")
+                        Text(L10n(.uiBy))
                             .foregroundColor(.retraceSecondary)
                         Text("@haseab")
                             .foregroundColor(Color(red: 74/255, green: 144/255, blue: 226/255))  // Bright blue for link
@@ -2110,7 +2111,7 @@ public struct DashboardView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "cup.and.saucer.fill")
                             .font(.retraceCaption2)
-                        Text("Support Me")
+                        Text(L10n(.uiSupportMe))
                     }
                     .font(.retraceCaption2Medium)
                     .foregroundColor(.retraceSecondary)
@@ -2137,7 +2138,7 @@ public struct DashboardView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "questionmark.circle")
                             .font(.retraceCalloutMedium)
-                        Text("Help")
+                        Text(L10n(.uiHelp))
                             .font(.retraceCaptionMedium)
                     }
                     .foregroundColor(.retraceSecondary)
@@ -2187,37 +2188,37 @@ public struct DashboardView: View {
                     .frame(width: 3, height: 3)
 
                 Menu {
-                    Button("Show 10h Milestone") {
+                    Button(L10n(.uiShow10hMilestone)) {
                         milestoneCelebrationManager.currentMilestone = .tenHours
                     }
-                    Button("Show 100h Milestone") {
+                    Button(L10n(.uiShow100hMilestone)) {
                         milestoneCelebrationManager.currentMilestone = .hundredHours
                     }
-                    Button("Show 1000h Milestone") {
+                    Button(L10n(.uiShow1000hMilestone)) {
                         milestoneCelebrationManager.currentMilestone = .thousandHours
                     }
-                    Button("Show 10000h Milestone 🐐") {
+                    Button(L10n(.uiShow10000hMilestone)) {
                         milestoneCelebrationManager.currentMilestone = .tenThousandHours
                     }
                     Divider()
-                    Button("Show Launch on Login Banner") {
+                    Button(L10n(.uiShowLaunchOnLoginBanner)) {
                         launchOnLoginReminderManager.shouldShowReminder = true
                     }
-                    Button("Show Low Storage Banner") {
+                    Button(L10n(.uiShowLowStorageBanner)) {
                         viewModel.showDebugStorageHealthBanner(
                             severity: .warning,
                             availableGB: 4.25,
                             shouldStop: false
                         )
                     }
-                    Button("Show Critical Storage Banner") {
+                    Button(L10n(.uiShowCriticalStorageBanner)) {
                         viewModel.showDebugStorageHealthBanner(
                             severity: .critical,
                             availableGB: 1.10,
                             shouldStop: false
                         )
                     }
-                    Button("Show Storage Stop Banner") {
+                    Button(L10n(.uiShowStorageStopBanner)) {
                         viewModel.showDebugStorageHealthBanner(
                             severity: .critical,
                             availableGB: 0.28,
@@ -2226,41 +2227,41 @@ public struct DashboardView: View {
                     }
                     Divider()
                     if let debugLaunchOnboarding {
-                        Button("Relaunch Onboarding") {
+                        Button(L10n(.uiRelaunchOnboarding)) {
                             debugLaunchOnboarding()
                         }
                         Divider()
                     }
-                    Menu("Set Color Theme") {
-                        Button("Blue") {
+                    Menu(L10n(.uiSetColorTheme)) {
+                        Button(L10n(.uiBlue)) {
                             MilestoneCelebrationManager.setDebugThemeOverride(.blue)
                         }
-                        Button("Gold") {
+                        Button(L10n(.uiGold)) {
                             MilestoneCelebrationManager.setDebugThemeOverride(.gold)
                         }
-                        Button("Purple") {
+                        Button(L10n(.uiPurple)) {
                             MilestoneCelebrationManager.setDebugThemeOverride(.purple)
                         }
                         Divider()
-                        Button("Reset to Saved Theme") {
+                        Button(L10n(.uiResetToSavedTheme)) {
                             MilestoneCelebrationManager.setDebugThemeOverride(nil)
                         }
                     }
                     Divider()
-                    Button("Trigger Crash (SIGABRT)") {
+                    Button(L10n(.uiTriggerCrashSIGABRT)) {
                         triggerDebugCrash()
                     }
-                    Button("Trigger Forced Termination (SIGKILL)") {
+                    Button(L10n(.uiTriggerForcedTerminationSIGKILL)) {
                         triggerDebugForcedTermination()
                     }
-                    Button("Trigger Watchdog Hang (15s)") {
+                    Button(L10n(.uiTriggerWatchdogHang15s)) {
                         triggerDebugWatchdogHang()
                     }
-                    Button("Interrupt Capture") {
+                    Button(L10n(.uiInterruptCapture)) {
                         triggerDebugCaptureInterruption()
                     }
                     .disabled(!viewModel.isRecording)
-                    Button("Interrupt Encoding") {
+                    Button(L10n(.uiInterruptEncoding)) {
                         triggerDebugEncodingInterruption()
                     }
                     .disabled(!viewModel.isRecording)
@@ -2268,7 +2269,7 @@ public struct DashboardView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "ant.fill")
                             .font(.retraceCaption2)
-                        Text("Debug")
+                        Text(L10n(.uiDebug))
                     }
                     .font(.retraceCaption2Medium)
                     .foregroundColor(.orange)
@@ -2411,6 +2412,7 @@ public struct DashboardView: View {
 // MARK: - Preview
 
 private struct UnexpectedRecordingStopBanner: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let state: UnexpectedRecordingStopState
     let onSubmitBugReport: () -> Void
     let onDismiss: () -> Void
@@ -2437,7 +2439,7 @@ private struct UnexpectedRecordingStopBanner: View {
             Spacer(minLength: 12)
 
             HStack(spacing: 10) {
-                Button("Submit Bug Report", action: onSubmitBugReport)
+                Button(L10n(.uiSubmitBugReport), action: onSubmitBugReport)
                     .font(.retraceCaption2Medium)
                     .foregroundColor(.white)
                     .padding(.horizontal, 12)
@@ -2468,6 +2470,7 @@ private struct UnexpectedRecordingStopBanner: View {
 }
 
 private struct ConferencePrivacyDashboardBanner: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             ZStack {
@@ -2481,14 +2484,14 @@ private struct ConferencePrivacyDashboardBanner: View {
             }
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Video calls are automatically blurred to protect the privacy of others.")
+                Text(L10n(.uiVideoCallsAreAutomaticallyBlurredToProtect))
                     .font(.retraceCaptionBold)
                     .foregroundColor(.white)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .minimumScaleFactor(0.94)
 
-                Text("Go to the menu bar icon options to disable blurring (must disable each time you join a call)")
+                Text(L10n(.uiGoToTheMenuBarIconOptions))
                     .font(.retraceCaption2)
                     .foregroundColor(Color.white.opacity(0.92))
                     .lineLimit(1)
@@ -2519,6 +2522,7 @@ private struct ConferencePrivacyDashboardBanner: View {
 }
 
 private struct CrashReportBanner: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let report: DashboardCrashReportSummary
     let onSubmitBugReport: () -> Void
     let onDetails: () -> Void
@@ -2552,7 +2556,7 @@ private struct CrashReportBanner: View {
             Spacer(minLength: 12)
 
             HStack(spacing: 10) {
-                Button("Details", action: onDetails)
+                Button(L10n(.uiDetails), action: onDetails)
                     .font(.retraceCaption2Medium)
                     .foregroundColor(.white.opacity(0.92))
                     .padding(.horizontal, 12)
@@ -2565,7 +2569,7 @@ private struct CrashReportBanner: View {
                     )
                     .buttonStyle(.plain)
 
-                Button("Submit Bug Report", action: onSubmitBugReport)
+                Button(L10n(.uiSubmitBugReport), action: onSubmitBugReport)
                     .font(.retraceCaption2Medium)
                     .foregroundColor(.white)
                     .padding(.horizontal, 12)
@@ -2596,6 +2600,7 @@ private struct CrashReportBanner: View {
 }
 
 private struct CrashRecoveryStatusBanner: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let state: CrashRecoveryStatusBannerState
     let onOpenSettings: (() -> Void)?
     let onRetry: () -> Void
@@ -2617,7 +2622,7 @@ private struct CrashRecoveryStatusBanner: View {
 
             HStack(spacing: 10) {
                 if let onOpenSettings {
-                    Button("Open Settings", action: onOpenSettings)
+                    Button(L10n(.uiOpenSettings), action: onOpenSettings)
                         .font(.retraceCaption2Medium)
                         .foregroundColor(.white.opacity(0.92))
                         .padding(.horizontal, 12)
@@ -2631,7 +2636,7 @@ private struct CrashRecoveryStatusBanner: View {
                         .buttonStyle(.plain)
                 }
 
-                Button("Retry", action: onRetry)
+                Button(L10n(.uiRetry), action: onRetry)
                     .font(.retraceCaption2Medium)
                     .foregroundColor(.white)
                     .padding(.horizontal, 12)
@@ -2660,6 +2665,7 @@ private struct CrashRecoveryStatusBanner: View {
 }
 
 private struct WALFailureCrashBanner: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let report: WALFailureCrashReportSummary
     let onSubmitBugReport: () -> Void
     let onDetails: () -> Void
@@ -2688,7 +2694,7 @@ private struct WALFailureCrashBanner: View {
             Spacer(minLength: 12)
 
             HStack(spacing: 10) {
-                Button("Details", action: onDetails)
+                Button(L10n(.uiDetails), action: onDetails)
                     .font(.retraceCaption2Medium)
                     .foregroundColor(.white.opacity(0.92))
                     .padding(.horizontal, 12)
@@ -2701,7 +2707,7 @@ private struct WALFailureCrashBanner: View {
                     )
                     .buttonStyle(.plain)
 
-                Button("Submit Bug Report", action: onSubmitBugReport)
+                Button(L10n(.uiSubmitBugReport), action: onSubmitBugReport)
                     .font(.retraceCaption2Medium)
                     .foregroundColor(.white)
                     .padding(.horizontal, 12)

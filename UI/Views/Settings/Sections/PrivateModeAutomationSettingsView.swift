@@ -23,12 +23,12 @@ extension SettingsView {
         let accessibilityState: InPageURLPermissionState = hasAccessibilityPermission ? .granted : .needsConsent
 
         VStack(alignment: .leading, spacing: 10) {
-            Text("Step 1: Compatible browsers")
+            Text(L10n(.uiStep1CompatibleBrowsers))
                 .font(.retraceCaption2Bold)
                 .foregroundColor(.retracePrimary)
 
             if privateModeAXCompatibleTargets.isEmpty {
-                Text("No compatible browsers detected.")
+                Text(L10n(.uiNoCompatibleBrowsersDetected))
                     .font(.retraceCaption2)
                     .foregroundColor(.retraceSecondary)
             } else {
@@ -49,7 +49,7 @@ extension SettingsView {
             Divider()
                 .background(Color.white.opacity(0.08))
 
-            Text("Step 2: Grant Additional Permissions for these browsers")
+            Text(L10n(.uiStep2GrantAdditionalPermissionsForThese))
                 .font(.retraceCaption2Bold)
                 .foregroundColor(.retracePrimary)
 
@@ -58,12 +58,12 @@ extension SettingsView {
                     HStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Scanning for browsers that require mode-based private detection...")
+                        Text(L10n(.uiScanningForBrowsersThatRequireModeBased))
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary)
                     }
                 } else {
-                    Text("No installed browsers currently require `mode`-based private detection.")
+                    Text(L10n(.uiNoInstalledBrowsersCurrentlyRequireModeBased))
                         .font(.retraceCaption2)
                         .foregroundColor(.retraceSecondary)
                 }

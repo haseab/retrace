@@ -22,13 +22,13 @@ extension SettingsView {
 
     @ViewBuilder
     var comingSoonCard: some View {
-        ModernSettingsCard(title: "Coming Soon", icon: "clock") {
+        ModernSettingsCard(title: L10n(.uiComingSoon), icon: "clock") {
             VStack(alignment: .leading, spacing: 8) {
-                Text("These settings will be provided in the next update!")
+                Text(L10n(.uiTheseSettingsWillBeProvidedInThe))
                     .font(.retraceCalloutMedium)
                     .foregroundColor(.retracePrimary)
 
-                Text("Major exporting and importing flexibility")
+                Text(L10n(.uiMajorExportingAndImportingFlexibility))
                     .font(.retraceCaption)
                     .foregroundColor(.retraceSecondary.opacity(0.7))
             }

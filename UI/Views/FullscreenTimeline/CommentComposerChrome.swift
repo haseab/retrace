@@ -431,6 +431,7 @@ enum CommentTagPickerStyle {
 }
 
 struct CommentTagPickerMenu: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let tags: [Tag]
     let selectedTagIDs: Set<TagID>
     let style: CommentTagPickerStyle
@@ -504,7 +505,7 @@ struct CommentTagPickerMenu: View {
                     .font(.system(size: 12))
                     .foregroundColor(.white.opacity(0.5))
 
-                TextField("Search or create...", text: $searchText)
+                TextField(L10n(.uiSearchOrCreate), text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .foregroundColor(.white)
@@ -532,7 +533,7 @@ struct CommentTagPickerMenu: View {
                 .padding(.horizontal, 8)
 
             if visibleTags.isEmpty && !showCreateOption {
-                Text("No tags found")
+                Text(L10n(.uiNoTagsFound))
                     .font(.system(size: 12))
                     .foregroundColor(.white.opacity(0.5))
                     .padding(.horizontal, 12)
@@ -594,7 +595,7 @@ struct CommentTagPickerMenu: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.white.opacity(0.72))
 
-                    Text("Tag Settings")
+                    Text(L10n(.uiTagSettings))
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.white.opacity(0.9))
 

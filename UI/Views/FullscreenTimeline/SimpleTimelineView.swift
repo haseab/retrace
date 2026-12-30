@@ -26,6 +26,7 @@ private let timelineSettingsStore: UserDefaults = UserDefaults(suiteName: AppPat
 /// Redesigned fullscreen timeline view with scrolling tape and fixed playhead
 /// The timeline tape moves left/right while the playhead stays fixed in center
 public struct SimpleTimelineView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
 
     // MARK: - Properties
 
@@ -124,7 +125,7 @@ public struct SimpleTimelineView: View {
                             Image(systemName: "line.3.horizontal")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundColor(.white.opacity(isDisplayStackHovering ? 0.96 : 0.8))
-                            Text("Displays")
+                            Text(L10n(.uiDisplays))
                                 .font(.caption2.weight(.semibold))
                                 .foregroundColor(.white.opacity(isDisplayStackHovering ? 0.98 : 0.85))
                             Spacer(minLength: 0)
@@ -668,7 +669,7 @@ public struct SimpleTimelineView: View {
                                 .foregroundColor(.white.opacity(0.92))
                                 .lineLimit(1)
 
-                            Button("Undo") {
+                            Button(L10n(.uiUndo)) {
                                 viewModel.undoPendingDelete()
                             }
                             .buttonStyle(.plain)
@@ -1160,10 +1161,10 @@ public struct SimpleTimelineView: View {
                 Image(systemName: "clock")
                     .font(.retraceDisplay)
                     .foregroundColor(.white.opacity(0.3))
-                Text("Come back in a few frames")
+                Text(L10n(.uiComeBackInAFewFrames))
                     .font(.retraceBody)
                     .foregroundColor(.white.opacity(0.5))
-                Text("This frame is still being processed")
+                Text(L10n(.uiThisFrameIsStillBeingProcessed))
                     .font(.retraceCaption)
                     .foregroundColor(.white.opacity(0.3))
             }
@@ -1175,10 +1176,10 @@ public struct SimpleTimelineView: View {
                 Image(systemName: "clock")
                     .font(.retraceDisplay)
                     .foregroundColor(.white.opacity(0.3))
-                Text("Frame not ready yet")
+                Text(L10n(.uiFrameNotReadyYet))
                     .font(.retraceBody)
                     .foregroundColor(.white.opacity(0.5))
-                Text("Still encoding...")
+                Text(L10n(.uiStillEncoding))
                     .font(.retraceCaption)
                     .foregroundColor(.white.opacity(0.3))
             }
@@ -1214,11 +1215,11 @@ public struct SimpleTimelineView: View {
                     .font(.retraceBody)
                     .foregroundColor(.white.opacity(0.5))
                 if isFilteredEmptyState {
-                    Text("Adjust or clear filters to view timeline frames.")
+                    Text(L10n(.uiAdjustOrClearFiltersToViewTimeline))
                         .font(.retraceCaption)
                         .foregroundColor(.white.opacity(0.3))
                 } else if !viewModel.frames.isEmpty {
-                    Text("Relaunch timeline in a few seconds")
+                    Text(L10n(.uiRelaunchTimelineInAFewSeconds))
                         .font(.retraceCaption)
                         .foregroundColor(.white.opacity(0.3))
                 }
@@ -1280,7 +1281,7 @@ public struct SimpleTimelineView: View {
 	                Image(systemName: "exclamationmark.triangle")
 	                    .font(.retraceDisplay)
 	                    .foregroundColor(.white.opacity(0.3))
-	                Text("Could not find frame")
+	                Text(L10n(.uiCouldNotFindFrame))
 	                    .font(.retraceBody)
 	                    .foregroundColor(.white.opacity(0.5))
 	                Text("Video file missing: \(path.suffix(50))")
@@ -1337,10 +1338,10 @@ public struct SimpleTimelineView: View {
 	                    Image(systemName: "clock")
 	                        .font(.retraceDisplay)
 	                        .foregroundColor(.white.opacity(0.3))
-	                    Text("Frame not ready yet")
+	                    Text(L10n(.uiFrameNotReadyYet))
 	                        .font(.retraceBody)
 	                        .foregroundColor(.white.opacity(0.5))
-	                    Text("Relaunch timeline in a few seconds")
+	                    Text(L10n(.uiRelaunchTimelineInAFewSeconds))
 	                        .font(.retraceCaption)
 	                        .foregroundColor(.white.opacity(0.3))
 	                }
@@ -1417,7 +1418,7 @@ public struct SimpleTimelineView: View {
 
             FocusableTextInput(
                 text: inFrameSearchBinding,
-                placeholder: "Search this frame",
+                placeholder: L10n(.uiSearchThisFrame),
                 font: .systemFont(ofSize: 14 * scale, weight: .medium),
                 isFocused: { isInFrameSearchFieldFocused },
                 setFocused: { isFocused in
@@ -1437,7 +1438,7 @@ public struct SimpleTimelineView: View {
             .disabled(viewModel.inFrameSearchQuery.isEmpty)
             .opacity(viewModel.inFrameSearchQuery.isEmpty ? 0 : 1)
             .allowsHitTesting(!viewModel.inFrameSearchQuery.isEmpty)
-            .help("Clear search")
+            .help(L10n(.uiClearSearch))
 
             Button {
                 viewModel.closeInFrameSearch(clearQuery: true)
@@ -1447,7 +1448,7 @@ public struct SimpleTimelineView: View {
                     .foregroundColor(.white.opacity(0.78))
             }
             .buttonStyle(.plain)
-            .help("Close in-frame search (Esc)")
+            .help(L10n(.uiCloseInFrameSearchEsc))
         }
         .padding(.leading, 14 * scale)
         .padding(.trailing, 12 * scale)
@@ -1516,7 +1517,7 @@ public struct SimpleTimelineView: View {
                     Image(systemName: "questionmark.circle")
                         .font(.system(size: 18 * scale, weight: .semibold))
                     if isHelpButtonHovering {
-                        Text("Help")
+                        Text(L10n(.uiHelp))
                             .font(.system(size: 17 * scale, weight: .medium))
                     }
                 }
@@ -1530,7 +1531,7 @@ public struct SimpleTimelineView: View {
         .buttonStyle(.plain)
         .contentShape(Rectangle())
         .keyboardShortcut("h", modifiers: [.command, .shift])
-        .help("Help")
+        .help(L10n(.uiHelp))
         .onHover { hovering in
             isHelpButtonHovering = hovering
         }
@@ -1555,7 +1556,7 @@ public struct SimpleTimelineView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 18 * scale, weight: .semibold))
                     if isCloseButtonHovering {
-                        Text("Close")
+                        Text(L10n(.uiClose))
                             .font(.system(size: 17 * scale, weight: .medium))
                     }
                 }
@@ -1583,7 +1584,7 @@ public struct SimpleTimelineView: View {
     private var loadingOverlay: some View {
         VStack(spacing: .spacingM) {
             SpinnerView(size: 32, lineWidth: 3, color: .white)
-            Text("Loading...")
+            Text(L10n(.uiLoading2))
                 .font(.retraceBody)
                 .foregroundColor(.white.opacity(0.7))
         }
@@ -1950,6 +1951,7 @@ private struct DisplayRoleAnimationDebugProbe: ViewModifier {
 
 /// Floating button that appears when the frame is zoomed, allowing quick reset to fit-to-screen.
 struct ResetZoomButton: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
     @State private var isHovering = false
 
@@ -1962,7 +1964,7 @@ struct ResetZoomButton: View {
             HStack(spacing: 10 * scale) {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
                     .font(.system(size: 18 * scale, weight: .semibold))
-                Text("Reset Zoom")
+                Text(L10n(.uiResetZoom))
                     .font(.system(size: 17 * scale, weight: .medium))
             }
             .foregroundColor(isHovering ? .white : .white.opacity(0.8))
@@ -1979,7 +1981,7 @@ struct ResetZoomButton: View {
                 NSCursor.pop()
             }
         }
-        .help("Reset zoom to \(TimelineZoomSettings.resetLabel) (Cmd+0)")
+        .help(L10n(.uiResetZoomTo0Cmd0, "\(TimelineZoomSettings.resetLabel)"))
     }
 }
 
@@ -1988,6 +1990,7 @@ struct ResetZoomButton: View {
 /// Banner shown when viewing full timeline context (peek mode)
 /// Indicates filters are temporarily suspended and provides quick return action
 struct PeekModeBanner: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
     @State private var isHovering = false
 
@@ -2001,7 +2004,7 @@ struct PeekModeBanner: View {
                 .foregroundColor(.white.opacity(0.9))
 
             // Message
-            Text("Viewing full timeline")
+            Text(L10n(.uiViewingFullTimeline))
                 .font(.system(size: 15 * scale, weight: .medium))
                 .foregroundColor(.white.opacity(0.9))
 
@@ -2017,7 +2020,7 @@ struct PeekModeBanner: View {
                 HStack(spacing: 6 * scale) {
                     Image(systemName: "arrow.uturn.backward")
                         .font(.system(size: 13 * scale, weight: .semibold))
-                    Text("Return to filtered view")
+                    Text(L10n(.uiReturnToFilteredView))
                         .font(.system(size: 14 * scale, weight: .medium))
                 }
                 .foregroundColor(isHovering ? .white : .white.opacity(0.85))
@@ -2039,7 +2042,7 @@ struct PeekModeBanner: View {
             }
 
             // Keyboard hint
-            Text("Esc")
+            Text(L10n(.uiEsc))
                 .font(.system(size: 11 * scale, weight: .medium, design: .monospaced))
                 .foregroundColor(.white.opacity(0.5))
                 .padding(.horizontal, 6 * scale)
@@ -2109,6 +2112,7 @@ private struct TimelineHUDToastBanner: View {
 }
 
 private struct CurrentDisplayRowView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let displayLabel: String
     let isPinnedDisplay: Bool
     let onPrimaryAction: () -> Void
@@ -2157,7 +2161,7 @@ private struct CurrentDisplayRowView: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity)
 
-                Label("Current", systemImage: "eye.fill")
+                Label(L10n(.uiCurrent), systemImage: "eye.fill")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.white.opacity(0.95))
                     .padding(.horizontal, 8)
@@ -2236,7 +2240,7 @@ private struct CurrentDisplayRowView: View {
                         NSCursor.pop()
                     }
                 }
-                .help("Unpin display")
+                .help(L10n(.uiUnpinDisplay))
             }
         }
         .contentShape(Rectangle())
@@ -4527,24 +4531,25 @@ struct ZoomUnifiedOverlay<Content: View>: View {
 
 /// Action menu that appears on the right side of the zoomed region
 struct ZoomActionMenu: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
     let zoomRegion: CGRect
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             // Share
-            ZoomActionMenuRow(title: "Share", icon: "square.and.arrow.up") {
+            ZoomActionMenuRow(title: L10n(.uiShare), icon: "square.and.arrow.up") {
                 shareZoomedImage()
             }
 
             // Copy Image
-            ZoomActionMenuRow(title: "Copy Image", icon: "doc.on.doc") {
+            ZoomActionMenuRow(title: L10n(.uiCopyImage), icon: "doc.on.doc") {
                 copyZoomedImageToClipboard()
             }
 
             // Copy Text (only if text is selected or OCR nodes exist in region)
             if hasTextInZoomRegion {
-                ZoomActionMenuRow(title: "Copy Text", icon: "doc.on.clipboard") {
+                ZoomActionMenuRow(title: L10n(.uiCopyText), icon: "doc.on.clipboard") {
                     copyTextFromZoomRegion()
                 }
             }
@@ -4554,7 +4559,7 @@ struct ZoomActionMenu: View {
                 .padding(.vertical, 4)
 
             // Save Image
-            ZoomActionMenuRow(title: "Save Image", icon: "square.and.arrow.down") {
+            ZoomActionMenuRow(title: L10n(.uiSaveImage), icon: "square.and.arrow.down") {
                 saveZoomedImage()
             }
         }
@@ -5252,7 +5257,7 @@ class ZoomedSelectionView: NSView {
     override func rightMouseDown(with event: NSEvent) {
         let menu = NSMenu()
 
-        let copyItem = NSMenuItem(title: "Copy Image", action: #selector(copyImageAction), keyEquivalent: "")
+        let copyItem = NSMenuItem(title: L10n(.uiCopyImage), action: #selector(copyImageAction), keyEquivalent: "")
         copyItem.target = self
         menu.addItem(copyItem)
 
@@ -6239,6 +6244,7 @@ class TextSelectionView: NSView {
 
 /// Modal dialog for confirming frame or segment deletion
 struct DeleteConfirmationDialog: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let segmentFrameCount: Int
     let onDeleteFrame: () -> Void
     let onDeleteSegment: () -> Void
@@ -6265,13 +6271,13 @@ struct DeleteConfirmationDialog: View {
                     .foregroundColor(.red.opacity(0.8))
 
                 // Title
-                Text("Delete Frame?")
+                Text(L10n(.uiDeleteFrame))
                     .font(.retraceHeadline)
                     .foregroundColor(.white)
 
                 // Description
                 VStack(spacing: 8) {
-                    Text("Choose to delete this frame or the entire segment.")
+                    Text(L10n(.uiChooseToDeleteThisFrameOrThe))
                         .font(.retraceCallout)
                         .foregroundColor(.white.opacity(0.6))
                 }
@@ -6284,7 +6290,7 @@ struct DeleteConfirmationDialog: View {
                         HStack(spacing: 10) {
                             Image(systemName: "square")
                                 .font(.retraceCallout)
-                            Text("Delete Frame")
+                            Text(L10n(.uiDeleteFrame2))
                                 .font(.retraceCalloutMedium)
                         }
                         .foregroundColor(.white)
@@ -6306,7 +6312,7 @@ struct DeleteConfirmationDialog: View {
                         HStack(spacing: 10) {
                             Image(systemName: "rectangle.stack")
                                 .font(.retraceCallout)
-                            Text("Delete Segment (\(segmentFrameCount) frames)")
+                            Text(L10n(.uiDeleteSegment0Frames, "\(segmentFrameCount)"))
                                 .font(.retraceCalloutBold)
                         }
                         .foregroundColor(.white)
@@ -6325,7 +6331,7 @@ struct DeleteConfirmationDialog: View {
 
                     // Cancel button
                     Button(action: onCancel) {
-                        Text("Cancel")
+                        Text(L10n(.uiCancel))
                             .font(.retraceCalloutMedium)
                             .foregroundColor(.white.opacity(0.8))
                             .frame(width: 240, height: 40)
@@ -6360,6 +6366,7 @@ struct DeleteConfirmationDialog: View {
 /// Overlay that highlights search matches on the current frame
 /// Darkens everything except the matched nodes for a spotlight effect
 struct SearchHighlightOverlay: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
     let containerSize: CGSize
     let actualFrameRect: CGRect
@@ -6392,7 +6399,7 @@ struct SearchHighlightOverlay: View {
             .frame(width: containerSize.width, height: containerSize.height)
 
             if let tooltipPosition = tooltipPosition {
-                Text("Copy All Highlighted Text")
+                Text(L10n(.uiCopyAllHighlightedText))
                     .font(TimelineHoverTooltipStyle.font)
                     .foregroundColor(.white)
                     .lineLimit(1)
@@ -6701,6 +6708,7 @@ private final class SearchHighlightHoverTrackingView: NSView {
 /// - Gray: Unchanged nodes (present in both frames)
 /// Only visible when "Show OCR debug overlay" is enabled in Settings > Advanced > Developer
 struct OCRDebugOverlay: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
     let containerSize: CGSize
     let actualFrameRect: CGRect
@@ -6876,15 +6884,15 @@ struct OCRDebugOverlay: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
                 Circle().fill(Color.green).frame(width: 8, height: 8)
-                Text("New: \(new)").font(.system(size: 10, weight: .medium, design: .monospaced))
+                Text(L10n(.uiNew0, "\(new)")).font(.system(size: 10, weight: .medium, design: .monospaced))
             }
             HStack(spacing: 4) {
                 Circle().fill(Color.red).frame(width: 8, height: 8)
-                Text("Removed: \(removed)").font(.system(size: 10, weight: .medium, design: .monospaced))
+                Text(L10n(.uiRemoved0, "\(removed)")).font(.system(size: 10, weight: .medium, design: .monospaced))
             }
             HStack(spacing: 4) {
                 Circle().fill(Color.gray).frame(width: 8, height: 8)
-                Text("Unchanged: \(unchanged)").font(.system(size: 10, weight: .medium, design: .monospaced))
+                Text(L10n(.uiUnchanged0, "\(unchanged)")).font(.system(size: 10, weight: .medium, design: .monospaced))
             }
         }
         .foregroundColor(.white)
@@ -6900,6 +6908,7 @@ struct OCRDebugOverlay: View {
 /// Debug badge showing the current frame ID with click-to-copy functionality
 /// Only visible when "Show frame IDs in UI" is enabled in Settings > Advanced
 struct DebugFrameIDBadge: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
     @State private var showCopiedFeedback = false
     @State private var isHovering = false
@@ -7000,7 +7009,7 @@ struct DebugFrameIDBadge: View {
                     .foregroundColor(showCopiedFeedback ? .green : .white.opacity(0.7))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Frame ID")
+                    Text(L10n(.uiFrameID))
                         .font(.retraceTinyMedium)
                         .foregroundColor(.white.opacity(0.5))
 
@@ -7020,15 +7029,15 @@ struct DebugFrameIDBadge: View {
 
                     // Debug: Show video frame index being requested
                     if let videoInfo = viewModel.displayedPrimaryVideoInfo {
-                        Text("VidIdx: \(videoInfo.frameIndex)")
+                        Text(L10n(.uiVidIdx0, "\(videoInfo.frameIndex)"))
                             .font(.retraceMonoSmall)
                             .foregroundColor(.orange.opacity(0.8))
 
-                        Text("Bitrate: \(bitrateText)")
+                        Text(L10n(.uiBitrate0, "\(bitrateText)"))
                             .font(.retraceMonoSmall)
                             .foregroundColor(.white.opacity(0.85))
 
-                        Text("KiB/f: \(kibPerFrameText)")
+                        Text(L10n(.uiKiBF0, "\(kibPerFrameText)"))
                             .font(.retraceMonoSmall)
                             .foregroundColor(.white.opacity(0.78))
                     }
@@ -7059,11 +7068,11 @@ struct DebugFrameIDBadge: View {
                             )
                     }
 
-                    Text("Re-encoded: \(videoReencodeText)")
+                    Text(L10n(.uiReEncoded0, "\(videoReencodeText)"))
                         .font(.retraceMonoSmall)
                         .foregroundColor(videoReencodeColor)
 
-                    Text("Shown: \(renderedMediaText)")
+                    Text(L10n(.uiShown0, "\(renderedMediaText)"))
                         .font(.retraceMonoSmall)
                         .foregroundColor(renderedMediaColor)
                 }
@@ -7085,7 +7094,7 @@ struct DebugFrameIDBadge: View {
                 NSCursor.pop()
             }
         }
-        .help("Click to copy frame ID")
+        .help(L10n(.uiClickToCopyFrameID))
     }
 }
 
@@ -7094,6 +7103,7 @@ struct DebugFrameIDBadge: View {
 /// Draggable debug panel for inspecting full browser URLs while scrubbing.
 /// Wraps URL text every 100 characters to keep very long URLs readable.
 struct DebugBrowserURLWindow: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let browserURL: String?
     @Binding var panelPosition: CGSize
     @Binding var isPresented: Bool
@@ -7120,7 +7130,7 @@ struct DebugBrowserURLWindow: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.cyan.opacity(0.9))
 
-                Text("Browser URL")
+                Text(L10n(.uiBrowserURL))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.white.opacity(0.88))
 
@@ -7216,6 +7226,7 @@ struct DebugBrowserURLWindow: View {
 
 /// The action stays in place while its spinner and label communicate progress.
 struct FrameTextScanButton: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
 
     private var title: String {
@@ -7264,7 +7275,7 @@ struct FrameTextScanButton: View {
               ? "Scanning is unavailable while privacy processing is pending or the frame contains redacted text."
               : "Scan text in this frame (⌘⇧O). Text is available for this viewing session.")
         .accessibilityLabel(title)
-        .accessibilityHint("Recognize text in the current frame. Command Shift O.")
+        .accessibilityHint(L10n(.uiRecognizeTextInTheCurrentFrameCommand))
     }
 }
 
@@ -7343,6 +7354,7 @@ struct OCRStatusIndicator: View {
 /// Developer actions menu with OCR refresh and timeline debug visualization options
 /// Only visible in DEBUG builds, positioned in top-left corner beside the frame ID badge
 struct DeveloperActionsMenu: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
     let onClose: () -> Void
     @State private var isHovering = false
@@ -7475,7 +7487,7 @@ struct DeveloperActionsMenu: View {
                     }
                 }
             }) {
-                Label("Open Video File", systemImage: "play.rectangle")
+                Label(L10n(.uiOpenVideoFile), systemImage: "play.rectangle")
             }
             .disabled(viewModel.displayedPrimaryVideoInfo == nil)
 
@@ -7484,7 +7496,7 @@ struct DeveloperActionsMenu: View {
                 Image(systemName: "ant.fill")
                     .font(.retraceTinyMedium)
                     .foregroundColor(.orange)
-                Text("Dev")
+                Text(L10n(.uiDev))
                     .font(.retraceTinyMedium)
                     .foregroundColor(.orange)
             }
@@ -7536,6 +7548,7 @@ struct DeveloperActionsMenu: View {
 /// Banner displayed after Cmd+H hides the timeline controls.
 /// Guides the user to right-click anywhere on the frame to restore them.
 struct ControlsHiddenRestoreHintBanner: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let onDismiss: () -> Void
     private var scale: CGFloat { TimelineScaleFactor.current }
 
@@ -7545,7 +7558,7 @@ struct ControlsHiddenRestoreHintBanner: View {
                 .font(.system(size: 16 * scale, weight: .medium))
                 .foregroundColor(.white.opacity(0.9))
 
-            Text("Controls hidden")
+            Text(L10n(.uiDisplayControlsHidden))
                 .font(.system(size: 15 * scale, weight: .medium))
                 .foregroundColor(.white.opacity(0.92))
 
@@ -7555,7 +7568,7 @@ struct ControlsHiddenRestoreHintBanner: View {
 
             KeyboardBadge(symbol: "Right-click")
 
-            Text("on screen to bring them back")
+            Text(L10n(.uiOnScreenToBringThemBack))
                 .font(.system(size: 14 * scale, weight: .medium))
                 .foregroundColor(.white.opacity(0.76))
         }
@@ -7565,6 +7578,7 @@ struct ControlsHiddenRestoreHintBanner: View {
 /// Banner displayed after hidden-state cache expiry snaps the timeline to the newest frame.
 /// Reminds the user that Cmd+Z restores the previous playhead position.
 struct PositionRecoveryHintBanner: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let onDismiss: () -> Void
     private var scale: CGFloat { TimelineScaleFactor.current }
 
@@ -7574,7 +7588,7 @@ struct PositionRecoveryHintBanner: View {
                 .font(.system(size: 16 * scale, weight: .medium))
                 .foregroundColor(.white.opacity(0.9))
 
-            Text("Lost your place?")
+            Text(L10n(.uiLostYourPlace))
                 .font(.system(size: 15 * scale, weight: .medium))
                 .foregroundColor(.white.opacity(0.92))
 
@@ -7582,13 +7596,13 @@ struct PositionRecoveryHintBanner: View {
                 .fill(Color.white.opacity(0.28))
                 .frame(width: 1, height: 16 * scale)
 
-            Text("Press")
+            Text(L10n(.uiPress))
                 .font(.system(size: 14 * scale, weight: .medium))
                 .foregroundColor(.white.opacity(0.76))
 
             KeyboardBadge(symbol: "⌘ Z")
 
-            Text("to return to your previous position")
+            Text(L10n(.uiToReturnToYourPreviousPosition))
                 .font(.system(size: 14 * scale, weight: .medium))
                 .foregroundColor(.white.opacity(0.76))
         }
@@ -7600,6 +7614,7 @@ struct PositionRecoveryHintBanner: View {
 /// Banner displayed at the top of the screen when user attempts text selection
 /// Suggests available drag-selection shortcuts.
 struct TextSelectionHintBanner: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let onDismiss: () -> Void
 
     var body: some View {
@@ -7610,13 +7625,13 @@ struct TextSelectionHintBanner: View {
                 .foregroundColor(.white.opacity(0.9))
 
             // Message
-            Text("Selecting text?")
+            Text(L10n(.uiSelectingText))
                 .font(.retraceCaptionMedium)
                 .foregroundColor(.white.opacity(0.9))
 
             // Keyboard shortcut guidance
             HStack(spacing: 4) {
-                Text("Try Area Selection")
+                Text(L10n(.uiTryAreaSelection))
                     .font(.retraceCaption)
                     .foregroundColor(.white.opacity(0.75))
                 KeyboardBadge(symbol: "⇧ Shift")
@@ -7624,11 +7639,11 @@ struct TextSelectionHintBanner: View {
                     .font(.retraceCaption2Medium)
                     .foregroundColor(.white.opacity(0.5))
                 KeyboardBadge(symbol: "⊹ Drag")
-                Text("OR")
+                Text(L10n(.uiOR))
                     .font(.retraceCaption2Bold)
                     .foregroundColor(.white.opacity(0.55))
                     .padding(.horizontal, 2)
-                Text("Box Selection")
+                Text(L10n(.uiBoxSelection))
                     .font(.retraceCaption)
                     .foregroundColor(.white.opacity(0.75))
                 KeyboardBadge(symbol: "⌘ Cmd")
@@ -7643,6 +7658,7 @@ struct TextSelectionHintBanner: View {
 
 /// Persistent banner shown while a display is pinned in the stack.
 struct PinnedDisplayBanner: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let displayLabel: String
 
     var body: some View {
@@ -7651,7 +7667,7 @@ struct PinnedDisplayBanner: View {
                 .font(.retraceHeadline)
                 .foregroundColor(.white.opacity(0.9))
 
-            Text("Pinned Display:")
+            Text(L10n(.uiPinnedDisplay))
                 .font(.retraceCaption)
                 .foregroundColor(.white.opacity(0.7))
 
@@ -7674,6 +7690,7 @@ struct PinnedDisplayBanner: View {
 }
 
 private struct SearchResultNavigationToast: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let state: SearchViewModel.ResultNavigationState
     let onNavigatePrevious: () -> Void
     let onNavigateNext: () -> Void
@@ -7713,7 +7730,7 @@ private struct SearchResultNavigationToast: View {
             if state.isLoadingMore {
                 HStack(spacing: 6 * scale) {
                     SpinnerView(size: 12 * scale, lineWidth: 1.8, color: .white.opacity(0.85))
-                    Text("Loading more")
+                    Text(L10n(.uiLoadingMore2))
                         .font(.system(size: 14 * scale, weight: .medium))
                         .foregroundColor(.white.opacity(0.76))
                 }
@@ -7776,6 +7793,7 @@ private struct SearchResultNavigationButton: View {
 /// Banner shown when highlighted OCR text is near the timeline tape region.
 /// Suggests hiding controls or opening the context menu for better visibility/actions.
 struct SearchHighlightControlsHintBanner: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let onDismiss: () -> Void
 
     var body: some View {
@@ -7784,17 +7802,17 @@ struct SearchHighlightControlsHintBanner: View {
                 .font(.retraceHeadline)
                 .foregroundColor(.white.opacity(0.9))
 
-            Text("Highlighted text is under timeline controls.")
+            Text(L10n(.uiHighlightedTextIsUnderTimelineControls))
                 .font(.retraceCaptionMedium)
                 .foregroundColor(.white.opacity(0.9))
 
-            Text("Press")
+            Text(L10n(.uiPress))
                 .font(.retraceCaption)
                 .foregroundColor(.white.opacity(0.7))
 
             KeyboardBadge(symbol: "⌘ H")
 
-            Text("to hide/show controls, or right-click.")
+            Text(L10n(.uiToHideShowControlsOrRightClick))
                 .font(.retraceCaption)
                 .foregroundColor(.white.opacity(0.7))
         }
@@ -7802,6 +7820,7 @@ struct SearchHighlightControlsHintBanner: View {
 }
 
 struct TimelineTapeRightClickHintBanner: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let onDismiss: () -> Void
 
     var body: some View {
@@ -7810,7 +7829,7 @@ struct TimelineTapeRightClickHintBanner: View {
                 .font(.retraceHeadline)
                 .foregroundColor(.white.opacity(0.9))
 
-            Text("Hint: You can also right-click the timeline tape to open the same tape menu!")
+            Text(L10n(.uiHintYouCanAlsoRightClickThe))
                 .font(.retraceCaptionMedium)
                 .foregroundColor(.white.opacity(0.9))
 
@@ -7975,6 +7994,7 @@ private struct TimelineHintDismissButton: View {
 
 /// Persistent banner that explains why the current frame is redacted.
 private struct RedactionReasonBanner: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let reason: String
     let appBundleID: String?
 
@@ -7989,7 +8009,7 @@ private struct RedactionReasonBanner: View {
                     .foregroundColor(Color.orange.opacity(0.95))
             }
 
-            Text("Redacted")
+            Text(L10n(.uiRedacted))
                 .font(.retraceCaptionMedium)
                 .foregroundColor(.white.opacity(0.95))
 
@@ -8008,7 +8028,7 @@ private struct RedactionReasonBanner: View {
         .frame(maxWidth: 680)
         .timelineGlassSurface(.banner, cornerRadius: 10, borderColor: Color.orange.opacity(0.35))
         .allowsHitTesting(false)
-        .help("Current frame is redacted")
+        .help(L10n(.uiCurrentFrameIsRedacted))
     }
 }
 
@@ -8216,7 +8236,7 @@ struct RightClickOverlay: ViewModifier {
                     target.onCopyHyperlink = monitorState.onCopyHyperlink
 
                     let menu = NSMenu()
-                    let copyItem = NSMenuItem(title: "Copy Link", action: #selector(HyperlinkMenuTarget.copyLinkAction(_:)), keyEquivalent: "")
+                    let copyItem = NSMenuItem(title: L10n(.uiCopyLink), action: #selector(HyperlinkMenuTarget.copyLinkAction(_:)), keyEquivalent: "")
                     copyItem.target = target
                     menu.addItem(copyItem)
                     NSMenu.popUpContextMenu(menu, with: event, for: contentView)
@@ -8414,6 +8434,7 @@ class ContextMenuDismissNSView: NSView {
 
 /// Context menu for right-clicking on timeline segments (Add Tag, Add Comment, Hide, Delete)
 struct TimelineSegmentContextMenu: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
     @Binding var isPresented: Bool
     let location: CGPoint
@@ -8469,7 +8490,7 @@ struct TimelineSegmentContextMenu: View {
                 // Add Comment button (opens a dedicated comment overlay)
                 TimelineMenuButton(
                     icon: "text.bubble",
-                    title: "Add Comment",
+                    title: L10n(.uiAddComment),
                     shortcut: "⌥C",
                     onHoverChanged: { isHovering in
                         if isHovering { showFilterSubmenu = false }
@@ -8509,7 +8530,7 @@ struct TimelineSegmentContextMenu: View {
                 // Hide button
                 TimelineMenuButton(
                     icon: "eye.slash",
-                    title: "Hide",
+                    title: L10n(.uiHide),
                     shortcut: "⌥H",
                     onHoverChanged: { isHovering in
                         if isHovering { showFilterSubmenu = false }
@@ -8534,7 +8555,7 @@ struct TimelineSegmentContextMenu: View {
                 // Delete button
                 TimelineMenuButton(
                     icon: "trash",
-                    title: "Delete",
+                    title: L10n(.uiDelete),
                     shortcut: "⌫",
                     isDestructive: true,
                     onHoverChanged: { isHovering in
@@ -8681,6 +8702,7 @@ typealias TimelineMenuButton = RetraceMenuButton
 /// Specialized tag row for the timeline context menu.
 /// Shows compact selected-tag badges, and only shows the shortcut hint in the neutral "Add Tag" state.
 struct TimelineTagMenuButton: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let selectedTags: [Tag]
     var onHoverChanged: ((Bool) -> Void)? = nil
     let action: () -> Void
@@ -8715,7 +8737,7 @@ struct TimelineTagMenuButton: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    Text("Add Tag")
+                    Text(L10n(.uiAddTag))
                         .font(RetraceMenuStyle.font)
                         .foregroundColor(foregroundColor)
                         .lineLimit(1)
@@ -8874,6 +8896,7 @@ struct TagSubmenu: View {
 
 /// Dedicated overlay for creating rich comments and browsing the existing thread for the selected block.
 struct CommentSubmenu: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
     let onClose: () -> Void
     @State private var commentKeyboardMonitor: Any?
@@ -9082,7 +9105,7 @@ struct CommentSubmenu: View {
             isPresented: isDeleteConfirmationPresented,
             presenting: pendingDeleteComment
         ) { comment in
-            Button("Cancel", role: .cancel) {
+            Button(L10n(.uiCancel), role: .cancel) {
                 pendingDeleteComment = nil
             }
             Button(isDeletingComment ? "Deleting..." : "Delete", role: .destructive) {
@@ -9090,7 +9113,7 @@ struct CommentSubmenu: View {
             }
             .disabled(isDeletingComment)
         } message: { _ in
-            Text("This removes the comment from all segments in this selected block. If it has no remaining links, it will be deleted permanently.")
+            Text(L10n(.uiThisRemovesTheCommentFromAllSegments))
         }
     }
 
@@ -9120,7 +9143,7 @@ struct CommentSubmenu: View {
                     HStack(spacing: 6) {
                         Image(systemName: "list.bullet")
                             .font(.system(size: 10, weight: .semibold))
-                        Text("All Comments")
+                        Text(L10n(.uiAllComments))
                             .font(.system(size: 11, weight: .semibold))
                         Text("⌥A")
                             .font(.system(size: 10, weight: .semibold))
@@ -9128,7 +9151,7 @@ struct CommentSubmenu: View {
                             .padding(.leading, 2)
                     }
                 }
-                .help("Open All Comments (Option+A)")
+                .help(L10n(.uiOpenAllCommentsOptionA))
             }
         }
     }
@@ -9146,7 +9169,7 @@ struct CommentSubmenu: View {
                     HStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Loading thread...")
+                        Text(L10n(.uiLoadingThread))
                             .font(.system(size: 12, weight: .medium))
                             .foregroundColor(.retraceSecondary)
                     }
@@ -9191,11 +9214,11 @@ struct CommentSubmenu: View {
                         .fill(Color.white.opacity(0.06))
                 )
 
-            Text("No comments yet.")
+            Text(L10n(.uiNoCommentsYet))
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(.retracePrimary.opacity(0.95))
 
-            Text("Start the thread below.")
+            Text(L10n(.uiStartTheThreadBelow))
                 .font(.system(size: 12, weight: .medium))
                 .foregroundColor(.retraceSecondary)
         }
@@ -9323,7 +9346,7 @@ struct CommentSubmenu: View {
                 Image(systemName: "plus")
                     .font(.system(size: 10, weight: .bold))
 
-                Text("Add tag")
+                Text(L10n(.uiAddTag2))
                     .font(.system(size: 11, weight: .semibold))
             }
         }
@@ -9381,7 +9404,7 @@ struct CommentSubmenu: View {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Loading all comments...")
+                    Text(L10n(.uiLoadingAllComments))
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(.retraceSecondary)
                 }
@@ -9398,7 +9421,7 @@ struct CommentSubmenu: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 80, alignment: .center)
             } else if viewModel.commentTimelineRows.isEmpty {
-                Text("No related comments found.")
+                Text(L10n(.uiNoRelatedCommentsFound))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(.retraceSecondary)
                     .frame(maxWidth: .infinity, minHeight: 80, alignment: .center)
@@ -9410,7 +9433,7 @@ struct CommentSubmenu: View {
                                 HStack(spacing: 8) {
                                     ProgressView()
                                         .controlSize(.small)
-                                    Text("Loading older...")
+                                    Text(L10n(.uiLoadingOlder))
                                         .font(.system(size: 11, weight: .medium))
                                         .foregroundColor(.retraceSecondary)
                                 }
@@ -9430,7 +9453,7 @@ struct CommentSubmenu: View {
                                 HStack(spacing: 8) {
                                     ProgressView()
                                         .controlSize(.small)
-                                    Text("Loading newer...")
+                                    Text(L10n(.uiLoadingNewer))
                                         .font(.system(size: 11, weight: .medium))
                                         .foregroundColor(.retraceSecondary)
                                 }
@@ -9486,7 +9509,7 @@ struct CommentSubmenu: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(.retraceSecondary.opacity(0.85))
 
-            TextField("Search comments", text: commentSearchBinding)
+            TextField(L10n(.uiSearchComments), text: commentSearchBinding)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundColor(.retracePrimary)
@@ -9530,7 +9553,7 @@ struct CommentSubmenu: View {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
-                Text("Searching comments...")
+                Text(L10n(.uiSearchingComments))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(.retraceSecondary)
             }
@@ -9547,7 +9570,7 @@ struct CommentSubmenu: View {
                         .foregroundColor(.retraceSecondary)
                 }
 
-                Button("Retry") {
+                Button(L10n(.uiRetry)) {
                     viewModel.retryCommentSearch()
                 }
                 .buttonStyle(.plain)
@@ -9556,7 +9579,7 @@ struct CommentSubmenu: View {
             }
             .frame(maxWidth: .infinity, minHeight: 80, alignment: .center)
         } else if viewModel.commentSearchResults.isEmpty {
-            Text("No matching comments.")
+            Text(L10n(.uiNoMatchingComments))
                 .font(.system(size: 12, weight: .medium))
                 .foregroundColor(.retraceSecondary)
                 .frame(maxWidth: .infinity, minHeight: 80, alignment: .center)
@@ -9576,7 +9599,7 @@ struct CommentSubmenu: View {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .controlSize(.small)
-                                Text("Loading more...")
+                                Text(L10n(.uiLoadingMore))
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundColor(.retraceSecondary)
                             }
@@ -9639,7 +9662,7 @@ struct CommentSubmenu: View {
                 CommentChromeEditorSurface(
                     isFocused: isCommentFocused,
                     textIsEmpty: viewModel.newCommentText.isEmpty,
-                    placeholder: "Write a comment... Markdown supported."
+                    placeholder: L10n(.uiWriteACommentMarkdownSupported)
                 ) {
                     CommentMarkdownEditor(
                         text: $viewModel.newCommentText,
@@ -10101,7 +10124,7 @@ struct CommentSubmenu: View {
 
     private var linkPopoverContent: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Insert Link")
+            Text(L10n(.uiInsertLink))
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(.retracePrimary)
 
@@ -10129,7 +10152,7 @@ struct CommentSubmenu: View {
             HStack(spacing: 8) {
                 Spacer()
 
-                Button("Cancel") {
+                Button(L10n(.uiCancel)) {
                     isLinkPopoverPresented = false
                     isCommentFocused = true
                 }
@@ -10137,7 +10160,7 @@ struct CommentSubmenu: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(.retraceSecondary)
 
-                Button("Insert") {
+                Button(L10n(.uiInsert)) {
                     insertLinkFromPopover()
                 }
                 .buttonStyle(.plain)
@@ -11513,6 +11536,7 @@ struct TagSubmenuRow: View {
 private let filterPanelSettingsStore = UserDefaults(suiteName: AppPaths.settingsSuiteName) ?? .standard
 
 struct FilterPanel: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
     @StateObject private var advancedFilterDraftState = TimelineAdvancedFilterDraftState()
     @GestureState private var dragOffset: CGSize = .zero
@@ -11692,7 +11716,7 @@ struct FilterPanel: View {
         VStack(alignment: .leading, spacing: 0) {
             // Header
             HStack {
-                Text("Filter Timeline")
+                Text(L10n(.uiFilterTimeline))
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(.white)
 
@@ -11756,7 +11780,7 @@ struct FilterPanel: View {
                     VStack(alignment: .leading, spacing: 12) {
                         // Apps
                         CompactAppsFilterDropdown(
-                            label: "APPS",
+                            label: L10n(.uiAPPS),
                             selectedApps: viewModel.pendingFilterCriteria.selectedApps,
                             isExcludeMode: viewModel.pendingFilterCriteria.appFilterMode == .exclude,
                             isOpen: viewModel.activeFilterDropdown == .apps,
@@ -11776,7 +11800,7 @@ struct FilterPanel: View {
 
                         // Visibility
                         CompactFilterDropdown(
-                            label: "VISIBILITY",
+                            label: L10n(.uiVISIBILITY),
                             value: hiddenFilterLabel,
                             icon: "eye",
                             isActive: viewModel.pendingFilterCriteria.hiddenFilter != .hide,
@@ -11801,7 +11825,7 @@ struct FilterPanel: View {
                     VStack(alignment: .leading, spacing: 12) {
                         // Tags
                         CompactFilterDropdown(
-                            label: "TAGS",
+                            label: L10n(.uiTAGS),
                             value: tagsLabel,
                             icon: "tag",
                             isActive: viewModel.pendingFilterCriteria.selectedTags != nil && !viewModel.pendingFilterCriteria.selectedTags!.isEmpty,
@@ -11822,7 +11846,7 @@ struct FilterPanel: View {
 
                         // Comments
                         CompactFilterDropdown(
-                            label: "COMMENTS",
+                            label: L10n(.uiCOMMENTS),
                             value: commentFilterLabel,
                             icon: "text.bubble",
                             isActive: viewModel.pendingFilterCriteria.commentFilter != .allFrames,
@@ -11846,7 +11870,7 @@ struct FilterPanel: View {
 
                 // Date row (full width)
                 CompactFilterDropdown(
-                    label: "DATE",
+                    label: L10n(.uiDATE),
                     value: dateRangeLabel,
                     icon: "calendar",
                     isActive: !viewModel.pendingFilterCriteria.effectiveDateRanges.isEmpty,
@@ -12544,6 +12568,7 @@ final class TimelineAdvancedFilterDraftState: ObservableObject {
 
 /// Collapsible section for advanced text filters (Window Name and Browser URL)
 struct AdvancedFiltersSection: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     @ObservedObject var viewModel: SimpleTimelineViewModel
     @ObservedObject var draftState: TimelineAdvancedFilterDraftState
     @State private var isExpanded: Bool = false
@@ -12628,7 +12653,7 @@ struct AdvancedFiltersSection: View {
                 }
             }) {
                 HStack {
-                    Text("ADVANCED")
+                    Text(L10n(.uiADVANCED))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(isAdvancedActive ? .white.opacity(0.8) : .white.opacity(0.4))
                         .tracking(0.5)
@@ -12677,14 +12702,14 @@ struct AdvancedFiltersSection: View {
                 VStack(alignment: .leading, spacing: 12) {
                     // Window Name filter
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("Window Name")
+                        Text(L10n(.uiWindowName))
                             .font(.system(size: 12, weight: .medium))
                             .foregroundColor(.white.opacity(0.6))
 
                         HStack(spacing: 10) {
                             FocusableTextInput(
                                 text: $draftState.windowInputText,
-                                placeholder: "Search titles...",
+                                placeholder: L10n(.uiSearchTitles),
                                 onSubmit: {
                                     draftState.commitWindowNameDraft()
                                 },
@@ -12742,14 +12767,14 @@ struct AdvancedFiltersSection: View {
 
                     // Browser URL filter
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("Browser URL")
+                        Text(L10n(.uiBrowserURL))
                             .font(.system(size: 12, weight: .medium))
                             .foregroundColor(.white.opacity(0.6))
 
                         HStack(spacing: 10) {
                             FocusableTextInput(
                                 text: $draftState.browserInputText,
-                                placeholder: "Search URLs...",
+                                placeholder: L10n(.uiSearchURLs),
                                 onSubmit: {
                                     draftState.commitBrowserUrlDraft()
                                 },
@@ -13028,6 +13053,7 @@ struct CompactFilterDropdown: View {
 
 /// Compact apps filter dropdown with app icons (matches search dialog behavior)
 struct CompactAppsFilterDropdown: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let label: String
     let selectedApps: Set<String>?
     let isExcludeMode: Bool
@@ -13105,7 +13131,7 @@ struct CompactAppsFilterDropdown: View {
                                 .frame(width: iconSize, height: iconSize)
                                 .foregroundColor(.white.opacity(0.5))
 
-                            Text("All Apps")
+                            Text(L10n(.uiAllApps))
                                 .font(.system(size: 12))
                                 .foregroundColor(.white.opacity(0.9))
                         }

@@ -274,7 +274,7 @@ extension SettingsView {
     /// Show the app picker panel with multiple selection support
     func showAppPickerMultiple(completion: @escaping ([ExcludedAppInfo]) -> Void) {
         let panel = NSOpenPanel()
-        panel.title = "Select Apps to Exclude"
+        panel.title = L10n(.uiSelectAppsToExclude)
         panel.message = "Choose applications that should not be recorded (Cmd+Click to select multiple)"
         panel.prompt = "Exclude Apps"
         panel.allowsMultipleSelection = true
@@ -297,7 +297,7 @@ extension SettingsView {
     /// Show the app picker panel (single selection - kept for compatibility)
     func showAppPicker(completion: @escaping (ExcludedAppInfo?) -> Void) {
         let panel = NSOpenPanel()
-        panel.title = "Select an App to Exclude"
+        panel.title = L10n(.uiSelectAnAppToExclude)
         panel.message = "Choose an application that should not be recorded"
         panel.prompt = "Exclude App"
         panel.allowsMultipleSelection = false

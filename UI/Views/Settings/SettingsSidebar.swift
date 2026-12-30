@@ -31,7 +31,7 @@ extension SettingsView {
                 .contentShape(Rectangle())
                 .keyboardShortcut("[", modifiers: .command)
 
-                Text("Settings")
+                Text(L10n(.uiSettings))
                     .font(.retraceTitle3)
                     .foregroundColor(.retracePrimary)
             }
@@ -48,7 +48,7 @@ extension SettingsView {
                         .font(.system(size: 12))
                         .foregroundColor(.retraceSecondary)
 
-                    Text("Search")
+                    Text(L10n(.uiSearch))
                         .font(.retraceCaptionMedium)
                         .foregroundColor(.retraceSecondary)
                         .lineLimit(1)
@@ -113,7 +113,7 @@ extension SettingsView {
                 }
 
                 #if DEBUG
-                Text("Debug Build")
+                Text(L10n(.uiDebugBuild))
                     .font(.system(size: 9))
                     .foregroundColor(.orange.opacity(0.7))
                 #endif
@@ -144,7 +144,7 @@ extension SettingsView {
                 }
                 .frame(width: 32, height: 32)
 
-                Text(tab.rawValue)
+                Text(tab.displayName)
                     .font(isSelected ? .retraceCalloutBold : .retraceCalloutMedium)
                     .foregroundColor(isSelected ? .retracePrimary : .retraceSecondary)
 
@@ -352,7 +352,7 @@ extension SettingsView {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(shellViewModel.selectedTab.rawValue)
+                    Text(shellViewModel.selectedTab.displayName)
                         .font(.retraceMediumNumber)
                         .foregroundColor(.retracePrimary)
 
@@ -371,7 +371,7 @@ extension SettingsView {
                         HStack(spacing: 6) {
                             Image(systemName: "waveform.path.ecg")
                                 .font(.system(size: 12))
-                            Text("System Monitor")
+                            Text(L10n(.uiSystemMonitor))
                                 .font(.retraceCaption2)
                         }
                         .foregroundColor(.white.opacity(0.7))
@@ -389,7 +389,7 @@ extension SettingsView {
                         HStack(spacing: 6) {
                             Image(systemName: "arrow.counterclockwise")
                                 .font(.system(size: 12))
-                            Text("Reset to Defaults")
+                            Text(L10n(.uiResetToDefaults))
                                 .font(.retraceCaption2)
                         }
                         .foregroundColor(.white.opacity(0.7))
@@ -399,13 +399,13 @@ extension SettingsView {
                         .cornerRadius(8)
                     }
                     .buttonStyle(.plain)
-                    .alert("Reset \(shellViewModel.selectedTab.rawValue) Settings?", isPresented: $shellViewModel.showingSectionResetConfirmation) {
-                        Button("Cancel", role: .cancel) {}
-                        Button("Reset", role: .destructive) {
+                    .alert(L10n(.uiReset0Settings, "\(shellViewModel.selectedTab.displayName)"), isPresented: $shellViewModel.showingSectionResetConfirmation) {
+                        Button(L10n(.uiCancel), role: .cancel) {}
+                        Button(L10n(.uiReset), role: .destructive) {
                             shellViewModel.selectedTab.resetAction(for: self)?()
                         }
                     } message: {
-                        Text("This will reset all \(shellViewModel.selectedTab.rawValue.lowercased()) settings to their defaults.")
+                        Text(L10n(.uiDisplayThisWillResetAllSettingsTo, String(describing: shellViewModel.selectedTab.displayName.lowercased())))
                     }
                 }
             }

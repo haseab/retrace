@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 
 struct RetentionAppsChip<PopoverContent: View>: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let selectedApps: Set<String>
     @Binding var isPopoverShown: Bool
     @ViewBuilder var popoverContent: () -> PopoverContent
@@ -51,7 +52,7 @@ struct RetentionAppsChip<PopoverContent: View>: View {
                 } else {
                     Image(systemName: "app.fill")
                         .font(.system(size: 12))
-                    Text("None")
+                    Text(L10n(.uiNone))
                         .font(.retraceCaptionMedium)
                 }
 

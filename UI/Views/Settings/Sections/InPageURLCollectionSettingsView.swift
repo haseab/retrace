@@ -14,11 +14,11 @@ import UniformTypeIdentifiers
 extension SettingsView {
     @ViewBuilder
     var inPageURLCollectionCard: some View {
-        ModernSettingsCard(title: "In-Page URLs", icon: "link.badge.plus") {
+        ModernSettingsCard(title: L10n(.uiInPageURLs), icon: "link.badge.plus") {
             VStack(alignment: .leading, spacing: 16) {
                 ModernToggleRow(
-                    title: "Collect in-page URLs",
-                    subtitle: "Collect visible links from browser pages using AppleScript automation.",
+                    title: L10n(.uiCollectInPageURLs),
+                    subtitle: L10n(.uiCollectVisibleLinksFromBrowserPagesUsing),
                     isOn: $collectInPageURLsExperimental,
                     badge: "Experimental"
                 )
@@ -44,7 +44,7 @@ extension SettingsView {
                         .background(Color.white.opacity(0.1))
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Step 1: Grant automation access one app at a time")
+                        Text(L10n(.uiStep1GrantAutomationAccessOneApp))
                             .font(.retraceCalloutMedium)
                             .foregroundColor(.retracePrimary)
 
@@ -53,13 +53,13 @@ extension SettingsView {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundColor(.retraceWarning)
                                     .font(.system(size: 12))
-                                Text("Accessibility is required for stable browser/window context.")
+                                Text(L10n(.uiAccessibilityIsRequiredForStableBrowserWindow))
                                     .font(.retraceCaption)
                                     .foregroundColor(.retraceSecondary)
                             }
 
                             ModernPermissionRow(
-                                label: "Accessibility",
+                                label: L10n(.uiAccessibility),
                                 status: .notDetermined,
                                 enableAction: { requestAccessibilityPermission() },
                                 openSettingsAction: { openAccessibilitySettings() }
@@ -71,12 +71,12 @@ extension SettingsView {
                                 HStack(spacing: 8) {
                                     ProgressView()
                                         .controlSize(.small)
-                                    Text("Scanning installed Safari/Chromium browsers...")
+                                    Text(L10n(.uiScanningInstalledSafariChromiumBrowsers))
                                         .font(.retraceCaption)
                                         .foregroundColor(.retraceSecondary)
                                 }
                             } else {
-                                Text("No supported Safari/Chromium browsers found on this Mac.")
+                                Text(L10n(.uiNoSupportedSafariChromiumBrowsersFoundOn))
                                     .font(.retraceCaption)
                                     .foregroundColor(.retraceSecondary)
                             }
@@ -132,22 +132,22 @@ extension SettingsView {
                         .background(Color.white.opacity(0.1))
 
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Step 2: Enable JavaScript from Apple Events")
+                        Text(L10n(.uiStep2EnableJavaScriptFromAppleEvents))
                             .font(.retraceCalloutMedium)
                             .foregroundColor(.retracePrimary)
-                        Text("Expand the browser you want setup instructions for.")
+                        Text(L10n(.uiExpandTheBrowserYouWantSetupInstructions))
                             .font(.retraceCaption)
                             .foregroundColor(.retraceSecondary)
 
                         VStack(spacing: 10) {
                             InPageURLInstructionsDisclosure(
-                                title: "Safari Instructions",
+                                title: L10n(.uiSafariInstructions),
                                 isExpanded: $isSafariInPageInstructionsExpanded
                             ) {
                                 VStack(alignment: .leading, spacing: 10) {
-                                    Text("1. Open Safari.")
-                                    Text("2. If the Develop menu is missing, enable it in Safari Settings > Advanced.")
-                                    Text("3. Open Develop > Developer Settings...")
+                                    Text(L10n(.ui1OpenSafari))
+                                    Text(L10n(.ui2IfTheDevelopMenuIsMissing))
+                                    Text(L10n(.ui3OpenDevelopDeveloperSettings))
 
                                     InPageURLInstructionAssetView(
                                         assetName: "SafariInPageURLMenu",
@@ -155,7 +155,7 @@ extension SettingsView {
                                         logName: "safari in-page URL menu instructions"
                                     )
 
-                                    Text("4. In the Developer tab, turn on Allow JavaScript from Apple Events.")
+                                    Text(L10n(.ui4InTheDeveloperTabTurnOn))
 
                                     InPageURLInstructionAssetView(
                                         assetName: "SafariInPageURLToggle",
@@ -163,7 +163,7 @@ extension SettingsView {
                                         logName: "safari in-page URL toggle instructions"
                                     )
 
-                                    Text("5. When Safari shows the warning dialog, click Allow.")
+                                    Text(L10n(.ui5WhenSafariShowsTheWarningDialog))
 
                                     InPageURLInstructionAssetView(
                                         assetName: "SafariInPageURLAllow",
@@ -178,17 +178,17 @@ extension SettingsView {
                             }
 
                             InPageURLInstructionsDisclosure(
-                                title: "Chrome / Arc / Edge / Brave / Chromium Instructions",
+                                title: L10n(.uiChromeArcEdgeBraveChromiumInstructions),
                                 isExpanded: $isChromeInPageInstructionsExpanded
                             ) {
                                 VStack(alignment: .leading, spacing: 10) {
                                     if inPageURLTargets.contains(where: { $0.bundleID == "com.vivaldi.Vivaldi" }) {
-                                        Text("In Vivaldi, enable Settings > Privacy and Security > Apple Events > Allow JavaScript from Apple Events.")
+                                        Text(L10n(.uiInVivaldiEnableSettingsPrivacyAndSecurity))
                                             .font(.retraceCaption2)
                                             .foregroundColor(.retraceSecondary)
                                     }
 
-                                    Text("For Chrome, Arc, Edge, Brave, Chromium, Opera, Comet, Dia, and Thorium, open View > Developer > Allow JavaScript from Apple Events.")
+                                    Text(L10n(.uiForChromeArcEdgeBraveChromiumOpera))
                                         .font(.retraceCaption2)
                                         .foregroundColor(.retraceSecondary)
 
@@ -215,25 +215,25 @@ extension SettingsView {
                         let browserTargets = grantedTargets.filter { !Self.isInPageURLChromiumWebAppBundleID($0.bundleID) }
                         let chromeAppTargets = grantedTargets.filter { Self.isInPageURLChromiumWebAppBundleID($0.bundleID) }
 
-                        Text("Step 3: Test granted browsers and Chrome apps")
+                        Text(L10n(.uiStep3TestGrantedBrowsersAndChrome))
                             .font(.retraceCalloutMedium)
                             .foregroundColor(.retracePrimary)
-                        Text("Test URL: \(Self.inPageURLTestURLString)")
+                        Text(L10n(.uiTestURL0, "\(Self.inPageURLTestURLString)"))
                             .font(.retraceCaption)
                             .foregroundColor(.retraceSecondary)
-                        Text("Standard browsers open the test page. PWAs stay on their current page and only verify that a URL can be scraped.")
+                        Text(L10n(.uiStandardBrowsersOpenTheTestPagePWAs))
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary)
 
                         if grantedTargets.isEmpty {
-                            Text("No granted automation permissions found yet. Complete Step 1 first.")
+                            Text(L10n(.uiNoGrantedAutomationPermissionsFoundYetComplete))
                                 .font(.retraceCaption2)
                                 .foregroundColor(.retraceSecondary)
                         } else {
                             VStack(alignment: .leading, spacing: 10) {
                                 if !browserTargets.isEmpty {
                                     inPageURLVerificationSection(
-                                        title: "Browsers",
+                                        title: L10n(.uiBrowsers),
                                         subtitle: nil,
                                         targets: browserTargets
                                     )
@@ -241,8 +241,8 @@ extension SettingsView {
 
                                 if !chromeAppTargets.isEmpty {
                                     inPageURLVerificationSection(
-                                        title: "Chrome Apps",
-                                        subtitle: "These inherit the host browser's JavaScript from Apple Events setting.",
+                                        title: L10n(.uiChromeApps),
+                                        subtitle: L10n(.uiTheseInheritTheHostBrowserSJavaScript),
                                         targets: chromeAppTargets
                                     )
                                 }
@@ -485,7 +485,7 @@ extension SettingsView {
 
             Spacer()
 
-            Text("Does Not Support")
+            Text(L10n(.uiDoesNotSupport2))
                 .font(.retraceCaption2Bold)
                 .foregroundColor(.retraceSecondary)
                 .padding(.horizontal, 10)

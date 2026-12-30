@@ -12,9 +12,17 @@ import Carbon
 import UniformTypeIdentifiers
 
 extension SettingsView {
+    var languageCard: some View {
+        LanguageSettingsCard { action, outcome in
+            UIMetricsRecorder.recordDictionary(coordinator: coordinatorWrapper.coordinator, type: .interfaceLanguage,
+                payload: ["action": action, "outcome": outcome])
+        }
+    }
+
     var generalSettings: some View {
         VStack(alignment: .leading, spacing: 20) {
             updatesCard
+            languageCard
             keyboardShortcutsCard
             startupCard
             appearanceCard
@@ -25,10 +33,10 @@ extension SettingsView {
 
     @ViewBuilder
     var keyboardShortcutsCard: some View {
-        ModernSettingsCard(title: "Keyboard Shortcuts (Global)", icon: "command") {
+        ModernSettingsCard(title: L10n(.uiKeyboardShortcutsGlobal), icon: "command") {
             VStack(spacing: 12) {
                 settingsShortcutRecorderRow(
-                    label: "Open Timeline",
+                    label: L10n(.uiOpenTimeline),
                     kind: .timeline,
                     shortcut: $timelineShortcut,
                     isRecording: $isRecordingTimelineShortcut,
@@ -39,7 +47,7 @@ extension SettingsView {
                     .background(Color.retraceBorder)
 
                 settingsShortcutRecorderRow(
-                    label: "Open Dashboard",
+                    label: L10n(.uiOpenDashboard),
                     kind: .dashboard,
                     shortcut: $dashboardShortcut,
                     isRecording: $isRecordingDashboardShortcut,
@@ -50,7 +58,7 @@ extension SettingsView {
                     .background(Color.retraceBorder)
 
                 settingsShortcutRecorderRow(
-                    label: "Toggle Recording",
+                    label: L10n(.uiToggleRecording),
                     kind: .recording,
                     shortcut: $recordingShortcut,
                     isRecording: $isRecordingRecordingShortcut,
@@ -61,7 +69,7 @@ extension SettingsView {
                     .background(Color.retraceBorder)
 
                 settingsShortcutRecorderRow(
-                    label: "System Monitor",
+                    label: L10n(.uiSystemMonitor),
                     kind: .systemMonitor,
                     shortcut: $systemMonitorShortcut,
                     isRecording: $isRecordingSystemMonitorShortcut,
@@ -72,7 +80,7 @@ extension SettingsView {
                     .background(Color.retraceBorder)
 
                 settingsShortcutRecorderRow(
-                    label: "Quick Comment",
+                    label: L10n(.uiQuickComment),
                     kind: .comment,
                     shortcut: $commentShortcut,
                     isRecording: $isRecordingCommentShortcut,
@@ -112,11 +120,11 @@ extension SettingsView {
 
     @ViewBuilder
     var updatesCard: some View {
-        ModernSettingsCard(title: "Updates", icon: "arrow.down.circle") {
+        ModernSettingsCard(title: L10n(.uiUpdates), icon: "arrow.down.circle") {
             // Current version display
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Current Version")
+                    Text(L10n(.uiCurrentVersion))
                         .font(.retraceCaption2)
                         .foregroundColor(.retraceSecondary)
                     Group {
@@ -133,7 +141,7 @@ extension SettingsView {
                     .font(.retraceCalloutMedium)
                     .foregroundColor(.retracePrimary)
                     if BuildInfo.isDevBuild && BuildInfo.buildDate != "unknown" {
-                        Text("Built \(BuildInfo.buildDate)")
+                        Text(L10n(.uiBuilt0, "\(BuildInfo.buildDate)"))
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary.opacity(0.7))
                     }
@@ -146,16 +154,16 @@ extension SettingsView {
 
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Check for Updates")
+                    Text(L10n(.uiCheckForUpdates))
                         .font(.retraceCalloutMedium)
                         .foregroundColor(.retracePrimary)
 
                     if let lastCheck = UpdaterManager.shared.lastUpdateCheckDate {
-                        Text("Last checked: \(lastCheck.formatted(date: .abbreviated, time: .shortened))")
+                        Text(L10n(.uiDisplayLastChecked, String(describing: lastCheck.formatted(date: .abbreviated, time: .shortened))))
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary)
                     } else {
-                        Text("Automatically checks for updates")
+                        Text(L10n(.uiAutomaticallyChecksForUpdates))
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary)
                     }
@@ -174,14 +182,14 @@ extension SettingsView {
             }
 
             ModernToggleRow(
-                title: "Automatically Check for Updates",
-                subtitle: "Check for new updates in the background",
+                title: L10n(.uiAutomaticallyCheckForUpdates),
+                subtitle: L10n(.uiCheckForNewUpdatesInTheBackground),
                 isOn: $updaterManager.automaticUpdateChecksEnabled
             )
 
             ModernToggleRow(
-                title: "Automatically Download and Install Updates",
-                subtitle: "Download and install updates in the background",
+                title: L10n(.uiAutomaticallyDownloadAndInstallUpdates),
+                subtitle: L10n(.uiDownloadAndInstallUpdatesInTheBackground),
                 isOn: $updaterManager.automaticallyDownloadsUpdatesEnabled
             )
         }
@@ -189,10 +197,10 @@ extension SettingsView {
 
     @ViewBuilder
     var startupCard: some View {
-        ModernSettingsCard(title: "Startup", icon: "power") {
+        ModernSettingsCard(title: L10n(.uiStartup), icon: "power") {
             ModernToggleRow(
-                title: "Launch at Login",
-                subtitle: "Start Retrace automatically when you log in",
+                title: L10n(.uiLaunchAtLogin),
+                subtitle: L10n(.uiStartRetraceAutomaticallyWhenYouLogIn),
                 isOn: $launchAtLogin
             )
             .onChange(of: launchAtLogin) { newValue in
@@ -200,8 +208,8 @@ extension SettingsView {
             }
 
             ModernToggleRow(
-                title: "Show Dock Icon",
-                subtitle: "Show Retrace in the Dock and app switcher",
+                title: L10n(.uiShowDockIcon),
+                subtitle: L10n(.uiShowRetraceInTheDockAndApp),
                 isOn: $showDockIcon
             )
             .onChange(of: showDockIcon) { newValue in
@@ -209,8 +217,8 @@ extension SettingsView {
             }
 
             ModernToggleRow(
-                title: "Show Menu Bar Icon",
-                subtitle: "Quick access from your menu bar",
+                title: L10n(.uiShowMenuBarIcon),
+                subtitle: L10n(.uiQuickAccessFromYourMenuBar),
                 isOn: $showMenuBarIcon
             )
             .onChange(of: showMenuBarIcon) { newValue in
@@ -221,17 +229,17 @@ extension SettingsView {
 
     @ViewBuilder
     var appearanceCard: some View {
-        ModernSettingsCard(title: "Appearance", icon: "paintbrush") {
+        ModernSettingsCard(title: L10n(.uiAppearance), icon: "paintbrush") {
             VStack(alignment: .leading, spacing: 24) {
                 // Font Style Section
                 VStack(alignment: .leading, spacing: 16) {
                     HStack {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Font Style")
+                            Text(L10n(.uiFontStyle))
                                 .font(.retraceCalloutMedium)
                                 .foregroundColor(.retracePrimary)
 
-                            Text("Choose your preferred font style")
+                            Text(L10n(.uiChooseYourPreferredFontStyle))
                                 .font(.retraceCaption2)
                                 .foregroundColor(.retraceSecondary)
                         }
@@ -247,7 +255,7 @@ extension SettingsView {
                                 HStack(spacing: 4) {
                                     Image(systemName: "arrow.counterclockwise")
                                         .font(.system(size: 10))
-                                    Text("Reset to Default")
+                                    Text(L10n(.uiResetToDefault))
                                         .font(.retraceCaption2)
                                 }
                                 .foregroundColor(.white.opacity(0.7))
@@ -269,11 +277,11 @@ extension SettingsView {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Accent Color")
+                            Text(L10n(.uiAccentColor))
                                 .font(.retraceCalloutMedium)
                                 .foregroundColor(.retracePrimary)
 
-                            Text("Choose your preferred color theme")
+                            Text(L10n(.uiChooseYourPreferredColorTheme))
                                 .font(.retraceCaption2)
                                 .foregroundColor(.retraceSecondary)
                         }
@@ -289,7 +297,7 @@ extension SettingsView {
                                 HStack(spacing: 4) {
                                     Image(systemName: "arrow.counterclockwise")
                                         .font(.system(size: 10))
-                                    Text("Reset to Default")
+                                    Text(L10n(.uiResetToDefault))
                                         .font(.retraceCaption2)
                                 }
                                 .foregroundColor(.white.opacity(0.7))
@@ -312,8 +320,8 @@ extension SettingsView {
                 }
 
                 ModernToggleRow(
-                    title: "Timeline colored button borders",
-                    subtitle: "Show accent-colored borders on timeline control buttons",
+                    title: L10n(.uiTimelineColoredButtonBorders),
+                    subtitle: L10n(.uiShowAccentColoredBordersOnTimelineControl),
                     isOn: $timelineColoredBorders
                 )
 
@@ -322,7 +330,7 @@ extension SettingsView {
 
                 VStack(alignment: .leading, spacing: 16) {
                     HStack {
-                        Text("Dashboard app usage layout")
+                        Text(L10n(.uiDashboardAppUsageLayout))
                             .font(.retraceCalloutMedium)
                             .foregroundColor(.retracePrimary)
                         Spacer()
@@ -343,7 +351,7 @@ extension SettingsView {
                     }
 
                     HStack {
-                        Text("Choose how App Usage appears in Dashboard.")
+                        Text(L10n(.uiChooseHowAppUsageAppearsInDashboard))
                             .font(.retraceCaption2)
                             .foregroundColor(.retraceSecondary.opacity(0.7))
 
@@ -362,7 +370,7 @@ extension SettingsView {
                                 HStack(spacing: 4) {
                                     Image(systemName: "arrow.counterclockwise")
                                         .font(.system(size: 10))
-                                    Text("Reset to Default")
+                                    Text(L10n(.uiResetToDefault))
                                         .font(.retraceCaption2)
                                 }
                                 .foregroundColor(.white.opacity(0.7))
@@ -378,7 +386,7 @@ extension SettingsView {
                 // Scrubbing Animation Section
                 VStack(alignment: .leading, spacing: 16) {
                     HStack {
-                        Text("Scrubbing animation")
+                        Text(L10n(.uiScrubbingAnimation))
                             .font(.retraceCalloutMedium)
                             .foregroundColor(.retracePrimary)
                         Spacer()
@@ -411,7 +419,7 @@ extension SettingsView {
                                 HStack(spacing: 4) {
                                     Image(systemName: "arrow.counterclockwise")
                                         .font(.system(size: 10))
-                                    Text("Reset to Default")
+                                    Text(L10n(.uiResetToDefault))
                                         .font(.retraceCaption2)
                                 }
                                 .foregroundColor(.white.opacity(0.7))
@@ -428,7 +436,7 @@ extension SettingsView {
                 // Scroll Sensitivity Section
                 VStack(alignment: .leading, spacing: 16) {
                     HStack {
-                        Text("Scroll sensitivity")
+                        Text(L10n(.uiScrollSensitivity))
                             .font(.retraceCalloutMedium)
                             .foregroundColor(.retracePrimary)
                         Spacer()
@@ -457,7 +465,7 @@ extension SettingsView {
                                 HStack(spacing: 4) {
                                     Image(systemName: "arrow.counterclockwise")
                                         .font(.system(size: 10))
-                                    Text("Reset to Default")
+                                    Text(L10n(.uiResetToDefault))
                                         .font(.retraceCaption2)
                                 }
                                 .foregroundColor(.white.opacity(0.7))
@@ -473,7 +481,7 @@ extension SettingsView {
                 // Scroll Orientation Section
                 VStack(alignment: .leading, spacing: 16) {
                     HStack {
-                        Text("Timeline scroll orientation")
+                        Text(L10n(.uiTimelineScrollOrientation))
                             .font(.retraceCalloutMedium)
                             .foregroundColor(.retracePrimary)
                         Spacer()
@@ -507,7 +515,7 @@ extension SettingsView {
                                 HStack(spacing: 4) {
                                     Image(systemName: "arrow.counterclockwise")
                                         .font(.system(size: 10))
-                                    Text("Reset to Default")
+                                    Text(L10n(.uiResetToDefault))
                                         .font(.retraceCaption2)
                                 }
                                 .foregroundColor(.white.opacity(0.7))
@@ -588,12 +596,12 @@ extension SettingsView {
             }) {
                 Group {
                     if isRecording.wrappedValue {
-                        Text("Press keys...")
+                        Text(L10n(.uiPressKeys))
                             .font(.retraceCaption2)
                             .foregroundColor(.white)
                             .frame(minWidth: 100, minHeight: 24)
                     } else if shortcut.wrappedValue.isEmpty {
-                        Text("None")
+                        Text(L10n(.uiNone))
                             .font(.retraceCaption2)
                             .foregroundColor(.white.opacity(0.5))
                             .frame(minWidth: 60, minHeight: 24)

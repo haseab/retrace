@@ -19,6 +19,7 @@ extension SettingsView {
         case "general.updates": updatesCard
         case "general.startup": startupCard
         case "general.appearance": appearanceCard
+        case "general.language": languageCard
         case "capture.rate": captureRateCard
         case "capture.menuBarIcon": menuBarIconCard
         case "capture.compression": compressionCard
@@ -72,7 +73,7 @@ extension SettingsView {
                         )
                         .frame(height: 24)
 
-                        Text("esc")
+                        Text(L10n(.uiEsc2))
                             .font(.system(size: 10, weight: .medium))
                             .foregroundColor(.white.opacity(0.3))
                             .padding(.horizontal, 6)
@@ -91,10 +92,10 @@ extension SettingsView {
 
                     if shellViewModel.settingsSearchQuery.isEmpty {
                         VStack(spacing: 8) {
-                            Text("Search settings...")
+                            Text(L10n(.uiSearchSettings))
                                 .font(.retraceCalloutMedium)
                                 .foregroundColor(.retraceSecondary)
-                            Text("Type to find settings like \"OCR\", \"retention\", \"privacy\"")
+                            Text(L10n(.uiDisplayTypeToFindSettingsLikeOcr))
                                 .font(.retraceCaption2)
                                 .foregroundColor(.retraceSecondary.opacity(0.6))
                         }
@@ -105,7 +106,7 @@ extension SettingsView {
                             Image(systemName: "magnifyingglass")
                                 .font(.system(size: 32))
                                 .foregroundColor(.retraceSecondary.opacity(0.4))
-                            Text("No settings found for \"\(shellViewModel.settingsSearchQuery)\"")
+                            Text(L10n(.uiDisplayNoSettingsFoundFor, String(describing: shellViewModel.settingsSearchQuery)))
                                 .font(.retraceCalloutMedium)
                                 .foregroundColor(.retraceSecondary)
                         }
@@ -133,7 +134,7 @@ extension SettingsView {
                                                 shellViewModel.selectedTab = entry.tab
                                             }) {
                                                 HStack(spacing: 4) {
-                                                    Text("Go to")
+                                                    Text(L10n(.uiGoTo))
                                                         .font(.system(size: 10, weight: .medium))
                                                     Image(systemName: "arrow.right")
                                                         .font(.system(size: 8, weight: .semibold))

@@ -175,6 +175,7 @@ enum DashboardWindowGrouping {
 
 /// List-style view for app usage data with expandable window details
 struct AppUsageListView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     let apps: [AppUsageData]
     let totalTime: TimeInterval
     var layoutSize: AppUsageLayoutSize = .normal
@@ -274,7 +275,7 @@ struct AppUsageListView: View {
                 .padding(.leading, layoutSize.windowRowIndent)
             } else if windows.isEmpty {
                 HStack {
-                    Text("No window data available")
+                    Text(L10n(.uiNoWindowDataAvailable))
                         .font(layoutSize.windowNameFont)
                         .foregroundColor(.retraceSecondary.opacity(0.6))
                         .italic()
@@ -398,14 +399,14 @@ struct AppUsageListView: View {
             HStack(spacing: 4) {
                 Image(systemName: "plus.circle")
                     .font(.system(size: 10, weight: .medium))
-                Text("Load More")
+                Text(L10n(.uiLoadMore))
                     .font(layoutSize.windowNameFont)
                 if !isLoading {
                     Text("(\(min(windowLoadIncrement, remainingCount)) more)")
                         .font(.system(size: 10))
                         .foregroundColor(.retraceSecondary.opacity(0.7))
                 } else {
-                    Text("(loading)")
+                    Text(L10n(.uiLoading))
                         .font(.system(size: 10))
                         .foregroundColor(.retraceSecondary.opacity(0.7))
                 }
@@ -439,7 +440,7 @@ struct AppUsageListView: View {
     private func windowLoadingFooter(layoutSize: AppUsageLayoutSize) -> some View {
         HStack(spacing: 6) {
             SpinnerView(size: 12, lineWidth: 2, color: .retraceSecondary)
-            Text("Loading more")
+            Text(L10n(.uiLoadingMore2))
                 .font(layoutSize.windowNameFont)
                 .foregroundColor(.retraceSecondary.opacity(0.8))
         }
@@ -735,7 +736,7 @@ struct AppUsageListView: View {
                 .padding(.leading, layoutSize.websiteTabSectionLeading)
             } else if tabs.isEmpty {
                 HStack {
-                    Text("No tab data for this site")
+                    Text(L10n(.uiNoTabDataForThisSite))
                         .font(.system(size: 10))
                         .foregroundColor(.retraceSecondary.opacity(0.5))
                         .italic()
@@ -818,7 +819,7 @@ struct AppUsageListView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Open details")
+        .help(L10n(.uiOpenDetails))
         .contextMenu {
             DashboardUsageMenu(target: app.isBrowser ? .tab(app: app, window: tab) : .window(app: app, window: tab),
                                onAction: onUsageAction)
@@ -848,7 +849,7 @@ struct AppUsageListView: View {
             HStack(spacing: 6) {
                 Image(systemName: "plus.circle")
                     .font(.system(size: 11, weight: .medium))
-                Text("Show more")
+                Text(L10n(.uiShowMore))
                     .font(.system(size: 11, weight: .medium))
                 Text("(\(min(5, remainingCount)))")
                     .font(.system(size: 11))
@@ -892,7 +893,7 @@ struct AppUsageListView: View {
             HStack(spacing: 6) {
                 Image(systemName: "plus.circle")
                     .font(.retraceCaption2Medium)
-                Text("Load More")
+                Text(L10n(.uiLoadMore))
                     .font(.retraceCaption2Medium)
                 Text("(\(min(loadMoreIncrement, apps.count - displayedCount)) more)")
                     .font(.retraceCaption2)
@@ -1110,12 +1111,12 @@ struct AppUsageListView: View {
 
             // Label
             VStack(alignment: .leading, spacing: 2) {
-                Text("Total Screen Time")
+                Text(L10n(.uiTotalScreenTime))
                     .font(.retraceCalloutMedium)
                     .foregroundColor(.retracePrimary)
                     .lineLimit(1)
 
-                Text("Selected range")
+                Text(L10n(.uiSelectedRange))
                     .font(.retraceCaption2)
                     .foregroundColor(.retraceSecondary)
             }

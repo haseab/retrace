@@ -12,6 +12,7 @@ import Carbon
 import UniformTypeIdentifiers
 
 public struct SettingsView: View {
+    @ObservedObject private var interfaceLanguage = InterfaceLanguage.shared
     enum ManagedShortcutKind: Hashable {
         case timeline
         case dashboard

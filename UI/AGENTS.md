@@ -8,6 +8,11 @@ You are the **UI** agent responsible for building the SwiftUI interface for Retr
 
 ```
 UI/
+├── Localization/
+│   ├── InterfaceCopy.swift             # Stable UI keys and English source strings
+│   ├── InterfaceLanguage.swift         # Active snapshot and language preferences
+│   ├── LanguageStore.swift             # Kit export, pack validation and local caches
+│   └── LanguageSettingsCard.swift      # Settings controls and optional Apple Translation
 ├── Assets.xcassets/
 │   ├── AppIcon.appiconset/             # App icon assets
 │   ├── CreatorProfile.imageset/        # Creator profile image shown in onboarding/milestones
@@ -180,6 +185,7 @@ UI/
     ├── MenuBar/                          # Menu bar interaction tests
     ├── Search/                           # Search/deeplink/overlay XCTestCase files
     ├── Settings/                         # Settings-focused XCTestCase files, including shell/view-model coverage
+    │   └── InterfaceLanguageTests.swift  # Kit round trips, live changes and fallback
     │   └── SemanticSearchSettingsModelTests.swift # Download-then-enable without a card, stop/reset, metrics-neutral reset, status polling pace
     ├── Support/                          # Shared XCTest helpers and support-only tests
     │   └── FocusableTextInputSupportTests.swift # Borderless text-input keyboard shortcut, right-click deferral, and menu-filter coverage
@@ -860,3 +866,7 @@ CLI installation displays Command Conflict for unrelated command entries and dis
 Smarter Search history bars show independent completion estimates from a bounded five-minute window of historical coverage. Estimates warm up for 15 seconds and reset on pauses, settings changes, read failures and monitoring gaps. A falling ready count resets only its own rate. Changes to the eligible total update remaining work. Idle bars report no recent progress or a wait for active text history. The visible power note links to Background Processing through the fixed power_settings_opened daily-metrics action.
 
 Only successful, current-generation coverage reads may add ETA samples. Cached counts remain visible during read failures but cannot acquire a new sample timestamp or inflate the recovery rate.
+
+## Interface language
+
+Use L10n with an InterfaceCopy case for display text. Keep case names stable and edit the English raw value when wording changes. Insert dynamic values with numbered placeholders after lookup. Never add user content, paths, capture text, identifiers, analytics payloads or routing constants to the catalog. Subscribe display views to InterfaceLanguage.shared for live changes. LanguageStore owns file operations. Keep the Apple Translation integration optional on macOS 15 and later.
